@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: teletap
+  labels:
+    # teletap is privileged and uses the node's network and PIDs.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: teletap
+  namespace: teletap
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: teletap
+rules:
+- apiGroups: [""]
+  resources: [pods, services]
+  verbs: [get, list]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: teletap
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: teletap
+subjects:
+- kind: ServiceAccount
+  name: teletap
+  namespace: teletap
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: teletap
+  namespace: teletap
+spec:
+  selector:
+    matchLabels:
+      app: teletap
+  template:
+    metadata:
+      labels:
+        app: teletap
+    spec:
+      serviceAccountName: teletap
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+      - operator: Exists
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: teletap
+        ports:
+        - name: api
+          containerPort: 9050
+        image: ghcr.io/tsaarni/teletap:latest
+        imagePullPolicy: IfNotPresent
+        env:
+        # Loopback of the node: reachable only with kubectl port-forward.
+        - name: TELETAP_LISTEN
+          value: "127.0.0.1:9050"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - name: containerd
+          mountPath: /run/containerd/containerd.sock
+      volumes:
+      - name: containerd
+        hostPath:
+          path: /run/containerd/containerd.sock
+          type: Socket

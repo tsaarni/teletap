@@ -1,0 +1,441 @@
+// Package api is teletap's REST API, one instance per node. Responses are
+// JSON, /events JSON lines and /pcap pcap. Errors are {"error": "..."} with a
+// 4xx/5xx status. openapi.yaml describes the API in full.
+//
+//	GET    /                node, version, kernel, features
+//	GET    /openapi.yaml    this API in OpenAPI (openapi.yaml)
+//	GET    /pods            pods on this node
+//	GET    /faults          faults in order, with status on this node
+//	PUT    /faults          replace all faults (ordered list of specs)
+//	DELETE /faults          remove all faults, returns them
+//	GET    /faults/{name}
+//	PUT    /faults/{name}   create or update a fault (spec)
+//	DELETE /faults/{name}   returns the removed fault
+//	POST   /kill            reset TCP connections: {pods, peers, ports}
+//	GET    /sockets         sockets of pods with owning process
+//	GET    /conntrack       conntrack entries (Service NAT)
+//	DELETE /conntrack       delete them
+//	GET    /events          stream TCP events and packet drops
+//	GET    /counters        per-pod event and drop totals
+//	GET    /pcap            stream a pcap of one pod's eth0
+//
+// Query parameters select the same way everywhere, each repeatable:
+//
+//	pods=SELECTOR    local pods (default: all with their own network)
+//	peers=SELECTOR   the other end
+//	ports=N          a port on either end
+//	proto=tcp|udp|icmp|icmp6
+//	duration=SEC     for streams: stop after SEC seconds (default 0 = until the client disconnects)
+package api
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"teletap/internal/fault"
+	"teletap/internal/inspect"
+	"teletap/internal/pods"
+	"teletap/internal/trace"
+)
+
+//go:embed openapi.yaml
+var openapi []byte
+
+type Server struct {
+	Pods         *pods.Resolver
+	Faults       *fault.Manager
+	Tracer       *trace.Tracer // nil when BPF tracing is unavailable
+	TracingError string        // why tracing is unavailable
+	Version      string
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	for pattern, h := range s.routes() {
+		mux.HandleFunc(pattern, h)
+	}
+	return logRequests(mux)
+}
+
+// routes are the API's endpoints, as described in openapi.yaml.
+func (s *Server) routes() map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"GET /{$}":              s.info,
+		"GET /openapi.yaml":     serveOpenAPI,
+		"GET /pods":             s.listPods,
+		"GET /faults":           s.listFaults,
+		"PUT /faults":           s.replaceFaults,
+		"DELETE /faults":        s.clearFaults,
+		"GET /faults/{name}":    s.getFault,
+		"PUT /faults/{name}":    s.putFault,
+		"DELETE /faults/{name}": s.deleteFault,
+		"POST /kill":            s.kill,
+		"GET /pcap":             s.pcap,
+		"GET /sockets":          s.sockets,
+		"GET /conntrack":        s.conntrack,
+		"DELETE /conntrack":     s.conntrack,
+		"GET /events":           s.events,
+		"GET /counters":         s.counters,
+	}
+}
+
+func serveOpenAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml")
+	w.Write(openapi)
+}
+
+// Info is what a node's teletap is and can do.
+type Info struct {
+	Node     string   `json:"node"`
+	Version  string   `json:"version"`
+	Kernel   string   `json:"kernel"`
+	Features Features `json:"features"`
+}
+
+type Features struct {
+	Tracing      bool   `json:"tracing"` // /events, /counters
+	TracingError string `json:"tracing_error,omitempty"`
+}
+
+func (s *Server) info(w http.ResponseWriter, r *http.Request) {
+	var u unix.Utsname
+	unix.Uname(&u)
+	writeJSON(w, 200, Info{
+		Node:     s.Pods.Node,
+		Version:  s.Version,
+		Kernel:   unix.ByteSliceToString(u.Release[:]),
+		Features: Features{Tracing: s.Tracer != nil, TracingError: s.TracingError},
+	})
+}
+
+func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
+	ps, err := s.Pods.List(r.Context())
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, ps)
+}
+
+func (s *Server) listFaults(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.Faults.List())
+}
+
+func (s *Server) getFault(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.Faults.Get(r.PathValue("name"))
+	if !ok {
+		writeErr(w, 404, fmt.Errorf("fault %q not found", r.PathValue("name")))
+		return
+	}
+	writeJSON(w, 200, f)
+}
+
+func (s *Server) putFault(w http.ResponseWriter, r *http.Request) {
+	var spec fault.Spec
+	if !decode(w, r, &spec) {
+		return
+	}
+	name := r.PathValue("name")
+	if spec.Name != "" && spec.Name != name {
+		writeErr(w, 400, fmt.Errorf("name %q in body does not match path", spec.Name))
+		return
+	}
+	spec.Name = name
+	f, err := s.Faults.Put(spec)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, f)
+}
+
+func (s *Server) replaceFaults(w http.ResponseWriter, r *http.Request) {
+	var specs []fault.Spec
+	if !decode(w, r, &specs) {
+		return
+	}
+	faults, err := s.Faults.Replace(specs)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, faults)
+}
+
+func (s *Server) deleteFault(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.Faults.Delete(r.PathValue("name"))
+	if !ok {
+		writeErr(w, 404, fmt.Errorf("fault %q not found", r.PathValue("name")))
+		return
+	}
+	writeJSON(w, 200, f)
+}
+
+func (s *Server) clearFaults(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.Faults.Clear())
+}
+
+// kill resets the TCP connections of pods to peers: {pods, peers, ports}.
+func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
+	var sel pods.Selection
+	if !decode(w, r, &sel) {
+		return
+	}
+	killed, err := s.Faults.Kill(r.Context(), sel)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, killed)
+}
+
+// pcap streams a pcap of one pod's eth0. pod=SELECTOR must match exactly one
+// pod on this node, 404 if none, as it may be on another node. peers, ports
+// and proto filter the packets. count=N stops after N packets.
+func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	pod, err := s.Pods.One(r.Context(), q.Get("pod"))
+	if err != nil {
+		code := 400
+		if errors.Is(err, pods.ErrNoMatch) {
+			code = 404
+		}
+		writeErr(w, code, err)
+		return
+	}
+	mt, err := s.Pods.MatchQuery(r.Context(), q["peers"], q["ports"])
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	flt, err := inspect.NewFilter(mt, q.Get("proto"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	count, _ := strconv.Atoi(q.Get("count"))
+	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer cancel()
+	c, err := inspect.OpenCapture(pod)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer c.Close()
+	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery)
+	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
+	w.WriteHeader(200)
+	if err := c.Stream(ctx, w, flusher(w), flt, count); err != nil {
+		slog.Error("capture failed", "pod", pod.Ref(), "err", err)
+	}
+}
+
+// sockets lists the sockets of pods. states=NAME keeps TCP states such as
+// ESTABLISHED or LISTEN.
+func (s *Server) sockets(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ps, mt, err := s.selection(r.Context(), q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	rows, err := inspect.Sockets(r.Context(), s.Pods, ps, mt, q.Get("proto"), q["states"])
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+// conntrack lists (GET) or deletes (DELETE) the node's conntrack entries of
+// the pods (all entries without pods=) with the peers and ports.
+func (s *Server) conntrack(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ps, mt, err := s.selection(r.Context(), q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	onlyPods := len(q["pods"]) > 0
+	if onlyPods && len(ps) == 0 {
+		writeJSON(w, 200, []inspect.ConntrackRow{})
+		return
+	}
+	rows, err := inspect.Conntrack(ps, onlyPods, mt, r.Method == http.MethodDelete)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	writeJSON(w, 200, rows)
+}
+
+// selection resolves pods, peers and ports query parameters to local pods
+// with their own network and the match for the other end.
+func (s *Server) selection(ctx context.Context, q url.Values) ([]*pods.Pod, pods.Match, error) {
+	sel := pods.Selection{Pods: q["pods"], Peers: q["peers"]}
+	for _, p := range q["ports"] {
+		v, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || v == 0 {
+			return nil, pods.Match{}, fmt.Errorf("invalid port %q", p)
+		}
+		sel.Ports = append(sel.Ports, uint16(v))
+	}
+	if err := sel.Validate(); err != nil {
+		return nil, pods.Match{}, err
+	}
+	local, err := s.Pods.List(ctx)
+	if err != nil {
+		return nil, pods.Match{}, err
+	}
+	ps, mt, err := s.Pods.Resolve(ctx, sel, local)
+	if err != nil {
+		return nil, pods.Match{}, err
+	}
+	hostNet := func(p *pods.Pod) bool { return p.HostNetwork }
+	return slices.DeleteFunc(slices.Clone(ps), hostNet), mt, nil
+}
+
+// events streams TCP events and packet drops as JSON lines. types=NAME keeps
+// connect, state, retransmit, reset_sent, reset_received or drop.
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	if s.Tracer == nil {
+		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
+		return
+	}
+	q := r.URL.Query()
+	ps, mt, err := s.selection(r.Context(), q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	podSet := refSet(ps, len(q["pods"]) > 0)
+	types := map[string]bool{}
+	for _, t := range q["types"] {
+		types[t] = true
+	}
+	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	defer cancel()
+
+	ch := s.Tracer.Subscribe()
+	defer s.Tracer.Unsubscribe(ch)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(200)
+	flush := flusher(w)
+	flush()
+	enc := json.NewEncoder(w)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case e := <-ch:
+			if podSet != nil && !podSet[e.Pod] || len(types) > 0 && !types[e.Type] || !e.Matches(mt) {
+				continue
+			}
+			if enc.Encode(e) != nil {
+				return
+			}
+			flush()
+		}
+	}
+}
+
+// counters returns per-pod event totals since teletap started.
+func (s *Server) counters(w http.ResponseWriter, r *http.Request) {
+	if s.Tracer == nil {
+		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
+		return
+	}
+	q := r.URL.Query()
+	ps, _, err := s.selection(r.Context(), q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, 200, s.Tracer.Counters(refSet(ps, len(q["pods"]) > 0)))
+}
+
+// refSet is the set of pod references, or nil (all) if not selective.
+func refSet(ps []*pods.Pod, selective bool) map[string]bool {
+	if !selective {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, p := range ps {
+		set[p.Ref()] = true
+	}
+	return set
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, 400, fmt.Errorf("invalid request body: %w", err))
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+// flusher returns a function that flushes w to the client, for streaming.
+func flusher(w http.ResponseWriter) func() {
+	if f, ok := w.(http.Flusher); ok {
+		return f.Flush
+	}
+	return func() {}
+}
+
+// withDuration limits ctx to the duration in seconds given as a query
+// parameter. Empty or 0 means no limit.
+func withDuration(ctx context.Context, v string) (context.Context, context.CancelFunc, error) {
+	d := 0.0
+	if v != "" {
+		var err error
+		if d, err = strconv.ParseFloat(v, 64); err != nil || d < 0 {
+			return nil, nil, fmt.Errorf("invalid duration %q", v)
+		}
+	}
+	if d == 0 {
+		ctx, cancel := context.WithCancel(ctx)
+		return ctx, cancel, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(d*float64(time.Second)))
+	return ctx, cancel, nil
+}
+
+func logRequests(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slog.Debug("request", "method", r.Method, "uri", r.URL.RequestURI())
+		h.ServeHTTP(w, r)
+	})
+}

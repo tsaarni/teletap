@@ -1,0 +1,72 @@
+# teletap
+
+teletap breaks and watches the network of Kubernetes pods. Use it to test how your application handles network problems.
+
+teletap can:
+
+- slow down traffic, drop packets and limit bandwidth (tc netem)
+- refuse connections (nftables reject)
+- drop TCP handshakes, or stop a download after some bytes (eBPF program on tc, with netem)
+- send DNS errors (eBPF program on tc that answers the queries)
+- close open connections (sock_diag socket destroy, like `ss -K`)
+- show sockets and the processes that own them (sock_diag and `/proc`)
+- show connection tracking entries (netfilter conntrack)
+- report TCP events and dropped packets, with the reason the kernel gives (eBPF tracepoints)
+- capture packets to a pcap file (AF_PACKET socket)
+
+You choose pods and peers by Service name, by labels or by IP address. teletap finds the pods on its node through the container runtime (CRI). It asks the Kubernetes API for Services and pods on other nodes. A fault stays on a pod when the pod restarts or moves.
+
+teletap has no authentication. Use it only in test clusters.
+
+## Install
+
+Run this command:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/tsaarni/teletap/main/deploy/teletap.yaml
+```
+
+The command creates the namespace `teletap`. It runs one teletap pod on each node. The pods are privileged. teletap can read pods, Services and EndpointSlices.
+
+teletap needs containerd on the nodes. It looks for the socket at `/run/containerd/containerd.sock`. If your nodes use another path, change `TELETAP_CRI_SOCKET` and the `hostPath` in the manifest.
+
+To remove teletap, run `kubectl delete -f` with the same URL. teletap removes all faults when it stops.
+
+## Use
+
+Each node has its own teletap. It changes only the pods on its own node. Connect to one of them:
+
+```bash
+kubectl -n teletap port-forward ds/teletap 9050
+```
+
+List the pods on that node:
+
+```bash
+curl localhost:9050/pods
+```
+
+Add 100 ms delay to traffic from the client pods to the Service `echo`:
+
+```bash
+curl -X PUT localhost:9050/faults/slow \
+  -d '{"pods": "demo/app=client", "peers": "demo/echo", "action": {"netem": {"delay_ms": 100}}}'
+```
+
+Remove the delay:
+
+```bash
+curl -X DELETE localhost:9050/faults/slow
+```
+
+The [API reference](https://editor.swagger.io/?url=https://raw.githubusercontent.com/tsaarni/teletap/main/internal/api/openapi.yaml) describes all endpoints. teletap also serves it at `/openapi.yaml`. The source is in [internal/api/openapi.yaml](internal/api/openapi.yaml).
+
+To use all nodes at the same time, use the Python driver in [skill/](skill/SKILL.md).
+
+## Try it in kind
+
+This command creates a kind cluster, installs teletap and starts a demo application:
+
+```bash
+make cluster deploy demo
+```

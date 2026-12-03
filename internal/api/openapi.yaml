@@ -1,0 +1,778 @@
+openapi: 3.1.0
+info:
+  title: teletap
+  version: "1"
+  summary: Network fault injection, inspection and tracing of Kubernetes pods.
+  description: |
+    teletap runs as one privileged pod per node (DaemonSet) and acts only on the
+    pods of its own node. Every node has its own API: to work on a whole cluster,
+    call every node and merge the results (the Python driver does this).
+
+    The API listens on the node's loopback, `127.0.0.1:9050`. Reach it with
+    `kubectl -n teletap port-forward pod/<teletap pod> 9050`. There is no
+    authentication: for test clusters only.
+
+    ## Selecting traffic
+
+    Faults, kill and the inspection endpoints select traffic the same way, from
+    the point of view of the pods on this node:
+
+    - `pods`: the local pods acted on.
+    - `peers`: the other end. Any peer if not given.
+    - `ports`: a port on either end (TCP/UDP). Any port if not given. For a
+      Service, its port and targetPort are both matched.
+
+    Each is a list of selectors. JSON bodies also take one selector as a
+    string. Repeat a query parameter for several selectors.
+
+    | Selector | Means |
+    |---|---|
+    | `demo/echo` | Service `echo` in namespace `demo`: its pods, and as a peer its ClusterIPs and endpoints, so traffic matches before and after kube-proxy NAT. A Pod of that name if no Service has it. |
+    | `demo/app=client,tier=x` | Pods with these labels |
+    | `echo`, `app=client` | Same, in namespace `default` |
+    | `10.0.0.5`, `10.0.0.0/16` | Addresses (peers only) |
+
+    A selector matching no pods on this node is not an error: they may run on
+    another node.
+
+    ## Errors
+
+    Errors are `{"error": "..."}` with one of these statuses:
+
+    - 400: invalid request.
+    - 404: not found. For `/pcap`, the pod may be on another node.
+    - 500: internal error.
+    - 501: tracing is not available on this node.
+  license:
+    name: Apache-2.0
+externalDocs:
+  url: https://github.com/tsaarni/teletap
+servers:
+  - url: http://localhost:9050
+    description: kubectl port-forward to one node's teletap
+
+tags:
+  - name: node
+  - name: faults
+    description: |
+      Faults are kept in memory, in order, and reconciled every 2 seconds against
+      the pods on this node, so they follow pod restarts, rollouts and IP changes.
+      They are removed when teletap stops.
+  - name: inspection
+  - name: tracing
+    description: Needs a kernel with BTF and BPF support (5.17 or newer). See `GET /`.
+
+paths:
+  /:
+    get:
+      tags: [node]
+      summary: Node, version and features
+      operationId: getInfo
+      responses:
+        "200":
+          description: This node's teletap.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Info" }
+              example:
+                node: worker
+                version: v0.1.0
+                kernel: 6.8.0-117-generic
+                features: { tracing: true }
+
+  /openapi.yaml:
+    get:
+      tags: [node]
+      summary: This API description
+      operationId: getOpenAPI
+      responses:
+        "200":
+          description: OpenAPI document.
+          content:
+            application/yaml: {}
+
+  /pods:
+    get:
+      tags: [node]
+      summary: Pods on this node
+      operationId: listPods
+      responses:
+        "200":
+          description: Ready pod sandboxes on this node.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Pod" }
+
+  /faults:
+    get:
+      tags: [faults]
+      summary: List faults
+      operationId: listFaults
+      responses:
+        "200":
+          description: All faults, in order, with their status on this node.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FaultList" }
+    put:
+      tags: [faults]
+      summary: Replace all faults
+      description: |
+        Sets the complete, ordered list of faults. Faults that are not in the list
+        are removed. Unchanged faults stay installed untouched.
+      operationId: replaceFaults
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { $ref: "#/components/schemas/FaultSpec" }
+      responses:
+        "200":
+          description: The faults now set.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FaultList" }
+        "400": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [faults]
+      summary: Remove all faults
+      operationId: clearFaults
+      responses:
+        "200":
+          description: The removed faults, as they were.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FaultList" }
+
+  /faults/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [faults]
+      summary: Get a fault
+      operationId: getFault
+      responses:
+        "200":
+          description: The fault.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fault" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [faults]
+      summary: Create or update a fault
+      description: A new fault goes last in order. An existing one keeps its place.
+      operationId: putFault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FaultSpec" }
+            examples:
+              delay:
+                summary: Delay traffic from client pods to the echo Service
+                value:
+                  pods: demo/app=client
+                  peers: demo/echo
+                  action: { netem: { delay_ms: 100, jitter_ms: 20 } }
+              reject:
+                summary: Refuse connections to the echo Service
+                value:
+                  pods: demo/app=client
+                  peers: demo/echo
+                  action: { reject: true }
+              syn:
+                summary: Drop SYNs, so connects hang
+                value:
+                  pods: demo/app=client
+                  peers: demo/echo
+                  match: { tcp_flags: [syn] }
+                  action: { netem: { loss_pct: 100 } }
+              stall:
+                summary: Stop downloads from echo after 100 kB
+                value:
+                  pods: demo/echo
+                  peers: demo/app=client
+                  match: { after_bytes: 100000 }
+                  action: { netem: { loss_pct: 100 } }
+              ingress:
+                summary: Delay requests arriving at echo
+                value:
+                  pods: demo/echo
+                  peers: demo/app=client
+                  direction: ingress
+                  action: { netem: { delay_ms: 50 } }
+              nxdomain:
+                summary: Answer NXDOMAIN for a name
+                value:
+                  pods: demo/app=client
+                  peers: kube-system/kube-dns
+                  match: { dns_names: [echo.demo.svc.cluster.local] }
+                  action: { dns_answer: nxdomain }
+      responses:
+        "200":
+          description: The fault, installed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fault" }
+        "400": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [faults]
+      summary: Remove a fault
+      operationId: deleteFault
+      responses:
+        "200":
+          description: The removed fault, as it was.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fault" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /kill:
+    post:
+      tags: [faults]
+      summary: Reset TCP connections
+      description: |
+        Destroys the TCP sockets (IPv4) of the pods with a matching remote end, like
+        `ss -K`: the application gets ECONNABORTED and the peer a reset.
+      operationId: kill
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/Selection"
+                - required: [pods]
+            example: { pods: demo/app=client, peers: demo/echo }
+      responses:
+        "200":
+          description: The connections reset, or tried to.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/KilledConn" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /sockets:
+    get:
+      tags: [inspection]
+      summary: Sockets of pods
+      description: Sockets with their owning process, lsof style, and TCP info.
+      operationId: listSockets
+      parameters:
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/peers"
+        - $ref: "#/components/parameters/ports"
+        - name: proto
+          in: query
+          schema: { type: string, enum: [tcp, udp] }
+        - name: states
+          in: query
+          description: TCP states to keep, such as ESTABLISHED or LISTEN.
+          schema: { type: array, items: { type: string } }
+          explode: true
+      responses:
+        "200":
+          description: Sockets.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Socket" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /conntrack:
+    parameters:
+      - $ref: "#/components/parameters/pods"
+      - $ref: "#/components/parameters/peers"
+      - $ref: "#/components/parameters/ports"
+    get:
+      tags: [inspection]
+      summary: Conntrack entries
+      description: |
+        The node's connection tracking entries, where kube-proxy translates
+        Service addresses. Without `pods`, all entries of the node.
+      operationId: listConntrack
+      responses:
+        "200":
+          description: Entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ConntrackEntry" }
+        "400": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [inspection]
+      summary: Delete conntrack entries
+      description: The next packets of these connections go through Service load balancing again.
+      operationId: deleteConntrack
+      responses:
+        "200":
+          description: The deleted entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ConntrackEntry" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /pcap:
+    get:
+      tags: [inspection]
+      summary: Capture packets
+      description: |
+        Streams a pcap of one pod's eth0. Packets dropped by egress netem are not
+        seen (captured after the qdisc).
+      operationId: capture
+      parameters:
+        - name: pod
+          in: query
+          required: true
+          description: Selector matching exactly one pod on this node.
+          schema: { type: string }
+        - $ref: "#/components/parameters/peers"
+        - $ref: "#/components/parameters/ports"
+        - name: proto
+          in: query
+          schema: { type: string, enum: [tcp, udp, icmp, icmp6] }
+        - $ref: "#/components/parameters/duration"
+        - name: count
+          in: query
+          description: Stop after this many packets.
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: pcap stream (Ethernet).
+          content:
+            application/vnd.tcpdump.pcap:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/Error" }
+        "404":
+          description: No such pod on this node. It may be on another node.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /events:
+    get:
+      tags: [tracing]
+      summary: Stream TCP events and packet drops
+      description: |
+        One JSON object per line, as they happen, until `duration` or the client
+        disconnects.
+      operationId: streamEvents
+      parameters:
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/peers"
+        - $ref: "#/components/parameters/ports"
+        - name: types
+          in: query
+          schema:
+            type: array
+            items: { $ref: "#/components/schemas/EventType" }
+          explode: true
+        - $ref: "#/components/parameters/duration"
+      responses:
+        "200":
+          description: JSON lines of events.
+          content:
+            application/x-ndjson:
+              schema: { $ref: "#/components/schemas/Event" }
+              example: |
+                {"time":"2026-12-03T22:55:44.908Z","pod":"demo/client-5794-b4hxc","type":"connect","proto":"tcp","src":{"ip":"10.244.1.8","port":44812},"dst":{"ip":"10.96.150.176","port":80},"connect_ms":50.3}
+                {"time":"2026-12-03T22:55:45.101Z","pod":"demo/client-5794-b4hxc","type":"drop","proto":"tcp","src":{"ip":"10.244.1.8","port":44812},"dst":{"ip":"10.96.150.176","port":80},"reason":"QDISC_DROP"}
+        "400": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
+  /counters:
+    get:
+      tags: [tracing]
+      summary: Event totals per pod
+      description: Since teletap started.
+      operationId: getCounters
+      parameters:
+        - $ref: "#/components/parameters/pods"
+      responses:
+        "200":
+          description: Totals.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Counters" }
+        "501": { $ref: "#/components/responses/Error" }
+
+components:
+  parameters:
+    pods:
+      name: pods
+      in: query
+      description: Local pods (selectors). Default all pods with their own network.
+      schema: { type: array, items: { type: string } }
+      explode: true
+    peers:
+      name: peers
+      in: query
+      description: The other end (selectors). Default any.
+      schema: { type: array, items: { type: string } }
+      explode: true
+    ports:
+      name: ports
+      in: query
+      description: A port on either end. Default any.
+      schema: { type: array, items: { type: integer, minimum: 1, maximum: 65535 } }
+      explode: true
+    duration:
+      name: duration
+      in: query
+      description: Stop the stream after this many seconds. 0 = until the client disconnects.
+      schema: { type: number, minimum: 0, default: 0 }
+
+  responses:
+    Error:
+      description: Error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+      required: [error]
+
+    Selectors:
+      description: One selector or a list of them.
+      oneOf:
+        - type: string
+        - type: array
+          items: { type: string }
+
+    Selection:
+      type: object
+      properties:
+        pods: { $ref: "#/components/schemas/Selectors" }
+        peers: { $ref: "#/components/schemas/Selectors" }
+        ports:
+          type: array
+          items: { type: integer, minimum: 1, maximum: 65535 }
+
+    Addr:
+      type: object
+      description: An IP address and port. The port is left out when there is none.
+      properties:
+        ip: { type: string, examples: ["10.244.1.8"] }
+        port: { type: integer, examples: [8080] }
+      required: [ip]
+
+    Flow:
+      type: object
+      properties:
+        src: { $ref: "#/components/schemas/Addr" }
+        dst: { $ref: "#/components/schemas/Addr" }
+
+    Info:
+      type: object
+      properties:
+        node: { type: string }
+        version: { type: string }
+        kernel: { type: string }
+        features:
+          type: object
+          properties:
+            tracing:
+              type: boolean
+              description: /events and /counters are available.
+            tracing_error:
+              type: string
+              description: Why tracing is unavailable.
+
+    Pod:
+      type: object
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+        node: { type: string }
+        labels: { type: object, additionalProperties: { type: string } }
+        ips: { type: array, items: { type: string } }
+        host_network:
+          type: boolean
+          description: Uses the node's network. Faults and inspection skip it.
+        host_veth:
+          type: string
+          description: Node-side interface of the pod's eth0. Ingress faults go here.
+        pid: { type: integer }
+
+    FaultSpec:
+      description: |
+        A named fault in three parts: which traffic (`pods`, `peers`, `ports`,
+        `direction`), which packets of it (`match`), and what happens to them
+        (`action`). Each packet gets at most one `netem` or `dns_answer` fault, the
+        first matching one in order. `reject` applies before them.
+      allOf:
+        - $ref: "#/components/schemas/Selection"
+        - type: object
+          required: [pods, action]
+          properties:
+            name:
+              type: string
+              description: Unique, without `/` or spaces. In PUT /faults/{name}, defaults to the path.
+            direction:
+              type: string
+              enum: [egress, ingress, both]
+              default: egress
+              description: |
+                Seen from the pods: egress = packets from the pods to the peers,
+                ingress = from the peers to the pods.
+            match: { $ref: "#/components/schemas/Match" }
+            action: { $ref: "#/components/schemas/Action" }
+            disabled:
+              type: boolean
+              description: Keep the fault but do not install it.
+            ttl_s:
+              type: number
+              minimum: 0
+              description: Remove the fault after this many seconds. 0 or absent = never.
+
+    Match:
+      type: object
+      description: |
+        Conditions narrowing the packets, checked by BPF. TCP and DNS conditions
+        cannot be combined. Not allowed with `reject`.
+      properties:
+        tcp_flags:
+          type: array
+          description: TCP segments with any of these.
+          items: { type: string, enum: [syn, synack, fin, rst] }
+        after_bytes:
+          type: integer
+          minimum: 1
+          description: |
+            TCP payload beyond this many bytes per flow and direction. Connections
+            that existed before are counted from when the fault was set.
+        dns_names:
+          type: array
+          maxItems: 64
+          description: |
+            DNS queries over UDP about these names or their subdomains, matched in
+            the question, case-insensitively. Give full names: pods try search
+            domains first.
+          items: { type: string, examples: [echo.demo.svc.cluster.local] }
+
+    Action:
+      type: object
+      description: Exactly one of the properties.
+      properties:
+        netem: { $ref: "#/components/schemas/Netem" }
+        reject:
+          type: boolean
+          description: Refuse TCP with a reset, everything else with ICMP port unreachable.
+        dns_answer:
+          type: string
+          enum: [nxdomain, servfail, refused, nodata]
+          description: Answer DNS queries at once instead of letting them reach the server. Needs `match.dns_names`.
+      minProperties: 1
+      maxProperties: 1
+
+    Netem:
+      type: object
+      description: Linux netem parameters.
+      properties:
+        delay_ms: { type: number, minimum: 0 }
+        jitter_ms: { type: number, minimum: 0, description: Random variation of the delay. }
+        loss_pct: { type: number, minimum: 0, maximum: 100 }
+        loss_burst:
+          type: number
+          minimum: 1
+          description: Mean packets per loss burst (Gilbert-Elliott). Default 1 = independent losses.
+        duplicate_pct: { type: number, minimum: 0, maximum: 100 }
+        corrupt_pct: { type: number, minimum: 0, maximum: 100 }
+        reorder_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Share sent right away while the rest is delayed. Needs `delay_ms`.
+        rate_kbit: { type: integer, minimum: 1, description: Bandwidth limit. }
+        limit: { type: integer, minimum: 1, description: Queue length in packets. Default sized from the delay. }
+
+    Fault:
+      description: A fault spec with its state on this node.
+      allOf:
+        - $ref: "#/components/schemas/FaultSpec"
+        - type: object
+          properties:
+            created: { type: string, format: date-time }
+            expires: { type: string, format: date-time }
+            status: { $ref: "#/components/schemas/FaultStatus" }
+
+    FaultList:
+      type: array
+      items: { $ref: "#/components/schemas/Fault" }
+
+    FaultStatus:
+      type: object
+      properties:
+        node: { type: string }
+        pods:
+          type: array
+          description: Matched pods on this node.
+          items: { type: string }
+        peer_nets:
+          type: array
+          description: Peers resolved to addresses. Empty = any.
+          items: { type: string, examples: ["10.96.150.176/32"] }
+        ports:
+          type: array
+          description: Ports after Service port/targetPort expansion. Empty = any.
+          items: { type: integer }
+        installs:
+          type: array
+          items: { $ref: "#/components/schemas/Install" }
+        matched:
+          type: integer
+          description: Packets meeting the match conditions.
+        answered:
+          type: integer
+          description: DNS queries answered by `dns_answer`.
+        error:
+          type: string
+          description: Why the fault could not be resolved or installed. The last good state is kept.
+
+    Install:
+      type: object
+      description: |
+        One place the fault is installed, with its counters. For netem these are
+        the packets passed and dropped by netem, for reject the packets rejected.
+      properties:
+        pod: { type: string }
+        interface:
+          type: string
+          description: eth0 in the pod, or the node-side veth for ingress.
+        direction: { type: string, enum: [egress, ingress] }
+        packets: { type: integer }
+        bytes: { type: integer }
+        drops: { type: integer }
+        queued: { type: integer }
+
+    KilledConn:
+      type: object
+      properties:
+        pod: { type: string }
+        local: { $ref: "#/components/schemas/Addr" }
+        remote: { $ref: "#/components/schemas/Addr" }
+        state: { type: string }
+        error: { type: string }
+
+    Socket:
+      type: object
+      properties:
+        pod: { type: string }
+        container: { type: string }
+        command: { type: string }
+        pid: { type: integer, description: In the node's PID namespace. }
+        fd: { type: integer }
+        proto: { type: string, enum: [tcp, udp] }
+        local: { $ref: "#/components/schemas/Addr" }
+        remote:
+          description: Null when not connected.
+          oneOf:
+            - $ref: "#/components/schemas/Addr"
+            - type: "null"
+        state: { type: string }
+        recv_q: { type: integer }
+        send_q: { type: integer }
+        tcp: { $ref: "#/components/schemas/TCPInfo" }
+
+    TCPInfo:
+      type: object
+      properties:
+        rtt_ms: { type: number }
+        rttvar_ms: { type: number }
+        min_rtt_ms: { type: number }
+        cwnd: { type: integer }
+        retrans: { type: integer, description: Currently unacknowledged retransmits. }
+        total_retrans: { type: integer, description: Over the connection's lifetime. }
+        lost: { type: integer }
+        bytes_sent: { type: integer }
+        bytes_acked: { type: integer }
+        bytes_received: { type: integer }
+        bytes_retrans: { type: integer }
+        delivery_rate_bps: { type: integer }
+
+    ConntrackEntry:
+      type: object
+      properties:
+        pods:
+          type: array
+          description: Local pods taking part.
+          items: { type: string }
+        proto: { type: string }
+        state: { type: string }
+        original:
+          $ref: "#/components/schemas/Flow"
+          description: As sent by the initiator.
+        reply:
+          $ref: "#/components/schemas/Flow"
+          description: As the answers are sent.
+        dnat:
+          $ref: "#/components/schemas/Addr"
+          description: The destination was translated to this.
+        snat:
+          $ref: "#/components/schemas/Addr"
+          description: The source was translated to this.
+        timeout_s: { type: integer }
+        packets: { $ref: "#/components/schemas/Directions" }
+        bytes: { $ref: "#/components/schemas/Directions" }
+
+    Directions:
+      type: object
+      description: Counters per direction. Need nf_conntrack_acct.
+      properties:
+        original: { type: integer }
+        reply: { type: integer }
+
+    EventType:
+      type: string
+      enum: [connect, state, retransmit, reset_sent, reset_received, drop]
+
+    Event:
+      type: object
+      properties:
+        time: { type: string, format: date-time }
+        pod: { type: string }
+        type: { $ref: "#/components/schemas/EventType" }
+        proto: { type: string }
+        src:
+          $ref: "#/components/schemas/Addr"
+          description: For socket events the pod's end. No port if not bound yet.
+        dst: { $ref: "#/components/schemas/Addr" }
+        state: { type: string, description: TCP state, for state, retransmit and reset events. }
+        old_state: { type: string }
+        connect_ms: { type: number, description: SYN to established, for connect. }
+        reason:
+          type: string
+          description: Kernel drop reason, such as QDISC_DROP, NETFILTER_DROP or NO_SOCKET.
+
+    Counters:
+      type: object
+      properties:
+        pod: { type: string }
+        connects: { type: integer }
+        retransmits: { type: integer }
+        resets_sent: { type: integer }
+        resets_received: { type: integer }
+        drops:
+          type: object
+          description: Dropped packets by kernel reason.
+          additionalProperties: { type: integer }
