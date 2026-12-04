@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -102,43 +103,78 @@ func TestEventNote(t *testing.T) {
 	}
 }
 
-// TestForwardNotes: only the pod's events and the changes of faults
-// affecting it are forwarded.
-func TestForwardNotes(t *testing.T) {
-	events, changes := make(chan *trace.Event, 4), make(chan fault.Change, 4)
-	out := make(chan inspect.Note, 8)
+// TestForward: only the notes kept are forwarded, until ctx is done, even
+// when blocked sending.
+func TestForward(t *testing.T) {
+	events := make(chan *trace.Event, 4)
+	out := make(chan inspect.Note) // unbuffered: the second note blocks
 	ev := func(pod string) *trace.Event {
 		return &trace.Event{Pod: pod, Type: "retransmit", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 1}}
 	}
-	f := testFaults()[0]
-	events <- ev("demo/b")
-	events <- ev("demo/a")
-	changes <- fault.Change{Kind: "removed", Fault: f, Pods: []string{"demo/b"}}
-	changes <- fault.Change{Kind: "installed", Fault: f, Pods: []string{"demo/b", "demo/a"}}
+	for _, pod := range []string{"demo/b", "demo/a", "demo/a"} {
+		events <- ev(pod)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { forwardNotes(ctx, "demo/a", events, changes, out); close(done) }()
-	var got []string
-	for range 2 {
-		select {
-		case n := <-out:
-			got = append(got, n.Message)
-		case <-time.After(5 * time.Second):
-			t.Fatal("no note")
+	go func() {
+		forward(ctx, events, out, func(e *trace.Event) (inspect.Note, bool) { return eventNote(e), e.Pod == "demo/a" })
+		close(done)
+	}()
+	select {
+	case n := <-out:
+		if n.Message != "retransmit tcp 10.0.0.1:1 -> *" {
+			t.Errorf("note %q", n.Message)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no note")
+	}
+	for len(events) > 0 { // the second demo/a event taken
+		time.Sleep(time.Millisecond)
 	}
 	cancel()
 	<-done
-	if len(out) != 0 {
-		t.Errorf("extra note %+v", <-out)
+}
+
+// TestAnnotatorStart: the fault and tracer annotators say what they record.
+func TestAnnotatorStart(t *testing.T) {
+	s := &Server{Faults: fault.New(nil, nil), TracingError: "no BTF"}
+	a := s.faultAnnotator("demo/a")
+	defer a.Close()
+	if got := a.Start(); strings.Join(got, "|") != "faults at start: none|"+faultChangesNote {
+		t.Errorf("faults: %q", got)
 	}
-	want := map[string]bool{
-		"retransmit tcp 10.0.0.1:1 -> *": true,
-		"fault slow installed: netem delay 100ms loss 5%; egress; installed egress eth0": true,
+	if got := s.tracerAnnotator("demo/a"); got.Events != nil || got.Close != nil ||
+		strings.Join(got.Start(), "|") != "TCP events and process comments: not recorded, tracing is unavailable: no BTF" {
+		t.Errorf("tracer: %q", got.Start())
 	}
-	for _, m := range got {
-		if !want[m] {
-			t.Errorf("note %q", m)
+}
+
+// TestProcessComments: the owner is looked up for the pod's end, by
+// direction, and never retried.
+func TestProcessComments(t *testing.T) {
+	var queries []string
+	a := processComments(func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
+		queries = append(queries, fmt.Sprint(proto, " ", local, " ", remote))
+		if local.Port() == 5353 {
+			return inspect.Process{PID: 7, Comm: "nslookup", Container: "app"}, true
 		}
+		return inspect.Process{}, false
+	})
+	ap := netip.MustParseAddrPort
+	for _, tc := range []struct {
+		f    inspect.Flow
+		want string
+	}{
+		{inspect.Flow{Proto: 17, Src: ap("10.96.0.10:53"), Dst: ap("10.244.1.10:5353")}, "process app/nslookup pid 7"},
+		{inspect.Flow{Proto: 6, Src: ap("10.244.1.10:40001"), Dst: ap("10.244.1.7:8080"), Out: true}, ""},
+	} {
+		c, retry := a.Flow(tc.f)
+		if strings.Join(c, "|") != tc.want || retry {
+			t.Errorf("%+v: %q, retry %v", tc.f, c, retry)
+		}
+	}
+	want := "17 10.244.1.10:5353 10.96.0.10:53|6 10.244.1.10:40001 10.244.1.7:8080"
+	if strings.Join(queries, "|") != want {
+		t.Errorf("queries %q", queries)
 	}
 }

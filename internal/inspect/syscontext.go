@@ -37,11 +37,11 @@ type Counter struct {
 	Value uint64
 }
 
-// counterDeltas describes what changed between start and end, one line per
+// CounterDeltas describes what changed between start and end, one line per
 // group, e.g. "fault slow: egress eth0 netem dropped 37". A group only at the
 // end counts from zero; a counter that went down was reset and counts from
 // zero too.
-func counterDeltas(start, end []CounterGroup) []string {
+func CounterDeltas(start, end []CounterGroup) []string {
 	var lines []string
 	before := map[string]CounterGroup{}
 	for _, g := range start {
@@ -82,6 +82,17 @@ func counterDeltas(start, end []CounterGroup) []string {
 		}
 	}
 	return lines
+}
+
+// networkCounters annotates the final statistics with the changes of
+// netCounters during the capture.
+func networkCounters(pid int, iface string) Annotator {
+	var start []CounterGroup
+	read := func() []CounterGroup { return []CounterGroup{netCounters(pid, iface)} }
+	return Annotator{
+		Start: func() []string { start = read(); return nil },
+		End:   func() []string { return CounterDeltas(start, read()) },
+	}
 }
 
 // netCounters are curated TCP counters of the netns of pid (0: the node's)
@@ -151,6 +162,13 @@ func parseProcNet(r io.Reader) map[string]uint64 {
 		names = nil
 	}
 	return out
+}
+
+// KernelRelease is the kernel's release, as in uname -r.
+func KernelRelease() string {
+	var u unix.Utsname
+	unix.Uname(&u)
+	return unix.ByteSliceToString(u.Release[:])
 }
 
 // clockComment tells whether the node's clock is synchronized (NTP), which

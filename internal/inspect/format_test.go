@@ -148,8 +148,11 @@ func TestEncoders(t *testing.T) {
 	f, _ := NewFilter(pods.Match{Ports: []uint16{80}}, "tcp")
 	c.ifc.MTU, c.ifc.Offloads = 1500, []string{"tso", "tx-csum"}
 	p := packet{ts: time.Unix(1, 2500), data: make([]byte, 60), origLen: 1514, pkttype: unix.PACKET_OUTGOING, drops: 3}
-	o := StreamOptions{Snaplen: 128, Meta: Meta{Node: "worker", Kernel: "6.8", Version: "v1", Request: "pod=demo/server",
-		Faults: []string{"fault slow: netem delay 100ms; egress"}}}
+	o := StreamOptions{Snaplen: 128, Node: "worker", Version: "v1", Request: "pod=demo/server",
+		Annotators: []Annotator{{
+			Start: func() []string { return []string{"fault slow: netem delay 100ms; egress"} },
+			End:   func() []string { return []string{"fault slow: no change"} },
+		}}}
 
 	var b bytes.Buffer
 	o.Format = FormatPcap
@@ -175,10 +178,10 @@ func TestEncoders(t *testing.T) {
 	if binary.LittleEndian.Uint32(idb) != 1 || binary.LittleEndian.Uint32(idb[12:]) != 128 {
 		t.Errorf("pcapng: IDB % x", idb[:16])
 	}
-	for _, s := range []string{"node worker", "Linux 6.8", "teletap v1", "request: pod=demo/server",
+	for _, s := range []string{"node worker", "Linux " + KernelRelease(), "teletap v1", "request: pod=demo/server",
 		"pod demo/server; IPs 10.244.1.5; host veth veth1", "demo/server on worker",
 		"\x00tcp and (port 80)", "veth peer veth1", "ICMP errors", "fault slow: netem delay 100ms; egress",
-		"mtu 1500; offloads: tso tx-csum", "clock ", "capture stopped: count"} {
+		"mtu 1500; offloads: tso tx-csum", "clock ", "capture stopped: count", "fault slow: no change"} {
 		if !bytes.Contains(out, []byte(s)) {
 			t.Errorf("pcapng: no %q", s)
 		}

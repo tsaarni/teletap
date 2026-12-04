@@ -25,14 +25,13 @@ type encoder interface {
 	note(n *Note) error                       // an event between the packets, if it passes the filter
 	stats(st *streamStats) error              // periodic interface statistics
 	end(st *streamStats, reason string) error // final statistics, with why the capture stopped
-	close()                                   // release resources, after the last block
 }
 
 func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
 	if o.Format == FormatPcap {
 		return &pcapEncoder{w: w, snaplen: o.Snaplen}
 	}
-	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o, flows: newFlowComments(o.Meta)}
+	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o}
 }
 
 // pcapEncoder writes legacy pcap with microsecond timestamps.
@@ -57,7 +56,6 @@ func (e *pcapEncoder) begin() error {
 func (e *pcapEncoder) note(*Note) error               { return nil }
 func (e *pcapEncoder) stats(*streamStats) error       { return nil }
 func (e *pcapEncoder) end(*streamStats, string) error { return nil }
-func (e *pcapEncoder) close()                         {}
 
 func (e *pcapEncoder) packet(p *packet) error {
 	b := binary.LittleEndian.AppendUint32(e.buf[:0], uint32(p.ts.Unix()))
@@ -69,107 +67,62 @@ func (e *pcapEncoder) packet(p *packet) error {
 	return err
 }
 
-// pcapngEncoder writes pcapng with the pod, node and request in the headers
-// and the direction of each packet.
+// pcapngEncoder writes pcapng with the pod, node and request in the headers,
+// the direction of each packet and the annotators' context.
 type pcapngEncoder struct {
 	w     *pcapng.Writer
 	c     *Capture
 	f     *Filter
 	o     StreamOptions
 	ifc   int
-	start []CounterGroup      // counters at begin, for the changes at end
-	named map[netip.Addr]bool // IPs looked up for names (found or not) and the pod's own
-	flows *flowComments       // nil: no per-flow comments
+	track *tracker
 }
 
-// maxNamed bounds the IPs a capture remembers for names. Further new IPs are
-// not looked up.
-const maxNamed = 1 << 16
-
 func (e *pcapngEncoder) begin() error {
-	e.start = e.counters()
-	if err := e.w.SectionHeader(sectionOptions(e.c.pod, e.o.Meta)...); err != nil {
+	kernel := KernelRelease()
+	if err := e.w.SectionHeader(e.sectionOptions(kernel)...); err != nil {
 		return err
 	}
-	opts := interfaceOptions(e.c.pod, e.c.ifc, e.f, e.o.Meta)
+	opts := interfaceOptions(e.c.pod, e.c.ifc, e.f, e.o.Node, kernel)
 	var err error
-	e.ifc, err = e.w.Interface(pcapng.LinkTypeEthernet, uint32(e.o.Snaplen), opts...)
-	if err != nil {
+	if e.ifc, err = e.w.Interface(pcapng.LinkTypeEthernet, uint32(e.o.Snaplen), opts...); err != nil {
 		return err
 	}
-	return e.ownNames()
+	var own []netip.Addr
+	for _, ip := range e.c.pod.IPs {
+		if a, err := netip.ParseAddr(ip); err == nil {
+			own = append(own, a.Unmap())
+		}
+	}
+	e.track = newTracker(e.o.Annotators, own)
+	return e.ownNames(own)
 }
 
 // ownNames writes the names of the pod's own IPs, known without a lookup.
 // A hostNetwork pod's IPs are the node's: no names.
-func (e *pcapngEncoder) ownNames() error {
-	e.named = map[netip.Addr]bool{}
-	var recs []pcapng.NameRecord
-	for _, ip := range e.c.pod.IPs {
-		a, err := netip.ParseAddr(ip)
-		if err != nil {
-			continue
-		}
-		e.named[a.Unmap()] = true
-		if !e.c.pod.HostNetwork {
-			recs = append(recs, pcapng.NameRecord{Addr: a, Name: pods.PodName(e.c.pod.Namespace, e.c.pod.Name)})
-		}
-	}
-	if len(recs) == 0 {
-		return nil
-	}
-	return e.w.Names(recs...)
-}
-
-// peerNames looks up the packet's addresses (outer source and destination)
-// not seen before in this capture and writes the names found, if any. Each
-// IP is looked up once.
-func (e *pcapngEncoder) peerNames(frame []byte) error {
-	if e.o.Meta.Names == nil || len(e.named) >= maxNamed {
-		return nil
-	}
-	v6, ip, ok := ipPacket(frame)
-	if !ok {
-		return nil
-	}
-	src, dst, _, _, ok := parseIP(v6, ip)
-	if !ok {
+func (e *pcapngEncoder) ownNames(own []netip.Addr) error {
+	if e.c.pod.HostNetwork || len(own) == 0 {
 		return nil
 	}
 	var recs []pcapng.NameRecord
-	for _, b := range []net.IP{src, dst} {
-		a, _ := netip.AddrFromSlice(b)
-		if a = a.Unmap(); e.named[a] {
-			continue
-		}
-		e.named[a] = true
-		if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLoopback() {
-			continue // never a pod or Service
-		}
-		if name, ok := e.o.Meta.Names(a); ok {
-			recs = append(recs, pcapng.NameRecord{Addr: a, Name: name})
-		}
-	}
-	if len(recs) == 0 {
-		return nil
+	for _, a := range own {
+		recs = append(recs, pcapng.NameRecord{Addr: a, Name: pods.PodName(e.c.pod.Namespace, e.c.pod.Name)})
 	}
 	return e.w.Names(recs...)
 }
 
 func (e *pcapngEncoder) packet(p *packet) error {
-	if err := e.peerNames(p.data); err != nil {
-		return err
+	names, comments := e.track.packet(p)
+	if len(names) > 0 {
+		if err := e.w.Names(names...); err != nil {
+			return err
+		}
 	}
 	opts := []pcapng.Option{pcapng.Uint32(pcapng.EpbFlags, epbFlags(p.pkttype))}
 	if p.drops > 0 {
 		opts = append(opts, pcapng.Uint64(pcapng.EpbDropCount, p.drops))
 	}
-	if e.flows != nil {
-		for _, c := range e.flows.comments(p) {
-			opts = append(opts, pcapng.Comment(c))
-		}
-	}
-	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, opts...)
+	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, appendComments(opts, comments)...)
 }
 
 // note writes n as a systemd journal entry: MESSAGE, then n's fields.
@@ -181,31 +134,29 @@ func (e *pcapngEncoder) note(n *Note) error {
 	return e.w.Journal(n.Time, fields...)
 }
 
-func (e *pcapngEncoder) close() { e.flows.close() }
-
 func (e *pcapngEncoder) stats(st *streamStats) error {
 	now := time.Now()
 	return e.w.Stats(e.ifc, now, statsOptions(st, now)...)
 }
 
-// end writes the final statistics with the stop reason and the counter
-// changes during the capture as comments.
+// end writes the final statistics with the stop reason and the annotators'
+// comments.
 func (e *pcapngEncoder) end(st *streamStats, reason string) error {
 	now := time.Now()
 	opts := append(statsOptions(st, now), pcapng.Comment("capture stopped: "+reason))
-	for _, line := range counterDeltas(e.start, e.counters()) {
-		opts = append(opts, pcapng.Comment(line))
+	for _, a := range e.o.Annotators {
+		if a.End != nil {
+			opts = appendComments(opts, a.End())
+		}
 	}
 	return e.w.Stats(e.ifc, now, opts...)
 }
 
-// counters are the caller's counters and the pod's network counters.
-func (e *pcapngEncoder) counters() []CounterGroup {
-	var gs []CounterGroup
-	if e.o.Meta.Counters != nil {
-		gs = e.o.Meta.Counters()
+func appendComments(opts []pcapng.Option, cs []string) []pcapng.Option {
+	for _, c := range cs {
+		opts = append(opts, pcapng.Comment(c))
 	}
-	return append(gs, netCounters(e.c.pid, e.c.ifc.Name))
+	return opts
 }
 
 // statsOptions are the ISB counters. isb_filteraccept - isb_usrdeliv is the
@@ -248,74 +199,27 @@ const readerNote = "Captured on the pod's eth0. Egress is captured after the net
 	"when they leave. Ingress faults sit on the host veth, before eth0: " +
 	"packets show here after their faults."
 
-// flowNote tells about the per-flow comments the capture makes, or is "" if
-// none.
-func flowNote(m Meta) string {
-	var what []string
-	if m.ClusterIP != nil {
-		what = append(what, "the Service DNAT from conntrack when one end is a Service ClusterIP "+
-			"(on the flow's second packet if the first was captured before kube-proxy's NAT entry "+
-			"existed)")
-	}
-	if m.Owner != nil {
-		what = append(what, "the pod's process owning the socket, recorded when the connection "+
-			"started or the socket was bound, or for sockets already open when teletap started, "+
-			"a process holding it then")
-	}
-	if len(what) == 0 {
-		return ""
-	}
-	return "The first packet of each TCP or UDP flow seen in the capture may have comments: " +
-		strings.Join(what, ", and ") + " (Wireshark display filter: frame.comment)."
-}
-
-func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
+// sectionOptions describe the node, the request and the pod, then the
+// annotators' comments.
+func (e *pcapngEncoder) sectionOptions(kernel string) []pcapng.Option {
 	opts := []pcapng.Option{
-		pcapng.String(pcapng.ShbHardware, "node "+m.Node),
-		pcapng.String(pcapng.ShbOS, "Linux "+m.Kernel),
-		pcapng.String(pcapng.ShbUserAppl, "teletap "+m.Version),
+		pcapng.String(pcapng.ShbHardware, "node "+e.o.Node),
+		pcapng.String(pcapng.ShbOS, "Linux "+kernel),
+		pcapng.String(pcapng.ShbUserAppl, "teletap "+e.o.Version),
 	}
-	if m.Request != "" {
-		opts = append(opts, pcapng.Comment("request: "+m.Request))
+	if e.o.Request != "" {
+		opts = append(opts, pcapng.Comment("request: "+e.o.Request))
 	}
-	opts = append(opts, pcapng.Comment(podComment(pod)))
-	if len(m.Faults) == 0 {
-		opts = append(opts, pcapng.Comment("faults at start: none"))
-	}
-	for _, f := range m.Faults {
-		opts = append(opts, pcapng.Comment(f))
-	}
+	opts = append(opts, pcapng.Comment(podComment(e.c.pod)))
 	if c := clockComment(); c != "" {
 		opts = append(opts, pcapng.Comment(c))
 	}
-	for _, c := range notesComments(m) {
-		opts = append(opts, pcapng.Comment(c))
-	}
-	if n := flowNote(m); n != "" {
-		opts = append(opts, pcapng.Comment(n))
+	for _, a := range e.o.Annotators {
+		if a.Start != nil {
+			opts = appendComments(opts, a.Start())
+		}
 	}
 	return append(opts, pcapng.Comment(readerNote))
-}
-
-// notesComments tell where the events are, or why there are none.
-func notesComments(m Meta) []string {
-	var out []string
-	if m.EventsError != "" {
-		out = append(out, "TCP events and process comments: not recorded, tracing is unavailable: "+m.EventsError)
-	}
-	if m.Notes == nil {
-		return out
-	}
-	if m.EventsError != "" {
-		return append(out, "Fault changes during the capture are systemd journal entries "+
-			"between the packets (Wireshark display filter: systemd_journal).")
-	}
-	return append(out, "TCP events (connects, state changes, retransmits, resets, kernel drops) "+
-		"matching the filter and fault changes during the capture are systemd journal entries "+
-		"between the packets (Wireshark display filter: systemd_journal). Event times are "+
-		"the kernel's monotonic clock, converted to wall clock when teletap started, and packet "+
-		"times the realtime clock: expect small skew. Events are written as they arrive, so "+
-		"they can be slightly out of order with the packets.")
 }
 
 // podComment describes the pod in one line.
@@ -341,10 +245,10 @@ func podComment(pod *pods.Pod) string {
 	return b.String()
 }
 
-func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, m Meta) []pcapng.Option {
+func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, node, kernel string) []pcapng.Option {
 	opts := []pcapng.Option{
 		pcapng.String(pcapng.IfName, ifc.Name),
-		pcapng.String(pcapng.IfDescription, pod.Ref()+" on "+m.Node),
+		pcapng.String(pcapng.IfDescription, pod.Ref()+" on "+node),
 	}
 	for _, a := range ifc.Addrs {
 		ones, _ := a.Mask.Size()
@@ -364,7 +268,7 @@ func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, m Meta) []pcapng.
 		// Type 0: libpcap filter syntax.
 		opts = append(opts, pcapng.Option{Code: pcapng.IfFilter, Value: append([]byte{0}, expr...)})
 	}
-	opts = append(opts, pcapng.String(pcapng.IfOS, "Linux "+m.Kernel))
+	opts = append(opts, pcapng.String(pcapng.IfOS, "Linux "+kernel))
 	if pod.HostVeth != "" {
 		opts = append(opts, pcapng.String(pcapng.IfHardware, "veth peer "+pod.HostVeth))
 	}

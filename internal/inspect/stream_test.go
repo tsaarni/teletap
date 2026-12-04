@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -370,11 +371,11 @@ func TestStreamNames(t *testing.T) {
 	}}
 	var lookups []string
 	names := map[string]string{"10.0.0.2": "b.demo.pod", "fd00::3": "echo.demo.svc"}
-	o := StreamOptions{Count: 5, Meta: Meta{Names: func(a netip.Addr) (string, bool) {
+	o := StreamOptions{Count: 5, Annotators: []Annotator{{Name: func(a netip.Addr) (string, bool) {
 		lookups = append(lookups, a.String()) // the writer only: no lock needed
 		name, ok := names[a.String()]
 		return name, ok
-	}}}
+	}}}}
 	c := testCapture()
 	c.pod.IPs = []string{"10.0.0.1", "fd00::1"}
 	w := &testWriter{}
@@ -440,7 +441,7 @@ func TestCounterDeltas(t *testing.T) {
 		"pod network: RetransSegs 3, TCPTimeouts 1", // went down: reset, counts from zero
 		"fault gone: removed during capture",
 	}
-	if got := counterDeltas(start, end); strings.Join(got, "\n") != strings.Join(want, "\n") {
+	if got := CounterDeltas(start, end); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
@@ -513,8 +514,26 @@ func TestOffloadComment(t *testing.T) {
 	}
 }
 
+// forwardTo is an annotator whose Events forwards notes.
+func forwardTo(notes <-chan Note) Annotator {
+	return Annotator{Events: func(ctx context.Context, out chan<- Note) {
+		for {
+			select {
+			case n := <-notes:
+				select {
+				case out <- n:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}}
+}
+
 // TestStreamNotes: notes are written between the packets as they arrive, if
-// they pass the filter; legacy pcap gets none.
+// they pass the filter; legacy pcap uses no annotators but closes them.
 func TestStreamNotes(t *testing.T) {
 	ap := netip.MustParseAddrPort
 	ts := time.UnixMicro(1_000_002)
@@ -550,7 +569,7 @@ func TestStreamNotes(t *testing.T) {
 		}
 		waitWritten(2 + i + kept)
 	}
-	o := StreamOptions{Count: 4, Meta: Meta{Notes: notes}}
+	o := StreamOptions{Count: 4, Annotators: []Annotator{forwardTo(notes)}}
 	var got []string
 	for _, b := range runStream(t, context.Background(), src, w, o, fast) {
 		switch b.typ {
@@ -573,52 +592,87 @@ func TestStreamNotes(t *testing.T) {
 	}
 
 	// Legacy pcap: packets only.
-	notes = make(chan Note, len(in))
-	for _, n := range in {
-		notes <- n
-	}
+	used, closed := false, false
 	w = &testWriter{}
-	o = StreamOptions{Format: FormatPcap, Count: 2, Meta: Meta{Notes: notes}}
+	o = StreamOptions{Format: FormatPcap, Count: 2, Annotators: []Annotator{{
+		Start:  func() []string { used = true; return nil },
+		Events: func(context.Context, chan<- Note) { used = true },
+		Close:  func() { closed = true },
+	}}}
 	runStream(t, context.Background(), &fakeSource{pkts: [][]byte{frame(80, 100)}, loop: true}, w, o, fast)
-	if w.buf.Len() != 24+2*(16+100) {
-		t.Errorf("pcap: %d bytes", w.buf.Len())
+	if w.buf.Len() != 24+2*(16+100) || used || !closed {
+		t.Errorf("pcap: %d bytes, annotators used %v, closed %v", w.buf.Len(), used, closed)
 	}
 }
 
-// TestNotesComments: the SHB says where events are, or why there are none.
-func TestNotesComments(t *testing.T) {
-	notes := make(chan Note)
-	for _, tc := range []struct {
-		m    Meta
-		want []string
-	}{
-		{Meta{}, nil},
-		{Meta{Notes: notes}, []string{"TCP events (connects"}},
-		{Meta{Notes: notes, EventsError: "no BTF"}, []string{
-			"TCP events and process comments: not recorded, tracing is unavailable: no BTF", "Fault changes during the capture"}},
-	} {
-		var b bytes.Buffer
-		enc := newEncoder(&b, testCapture(), port80, StreamOptions{Snaplen: 100, Meta: tc.m})
-		if err := enc.begin(); err != nil {
-			t.Fatal(err)
+// TestStreamAnnotators: Start comments go in the section header between the
+// pod's and the reader's, Flow comments into the packet's EPB, End comments
+// into the final statistics; Close is called at the end.
+func TestStreamAnnotators(t *testing.T) {
+	nat := &fakeNAT{entries: map[string]string{
+		"6 10.244.1.10:40000 10.96.0.20:80": "10.244.1.7:8080 10.244.1.10:40000",
+	}}
+	closed := 0
+	a := testNAT(nat)
+	a.End = func() []string { return []string{"nat: done"} }
+	b := Annotator{Start: func() []string { return []string{"b1", "b2"} }, Close: func() { closed++ }}
+	src := &fakeSource{pkts: [][]byte{tcp4(podIP, clusterIP, 40000, 80)}, loop: true}
+	blocks := runStream(t, context.Background(), src, &testWriter{}, StreamOptions{Count: 2, Annotators: []Annotator{a, b}}, fast)
+	epbs := byType(blocks, 6)
+	if len(epbs) != 2 || strings.Join(epbs[0].comments(), "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" ||
+		len(epbs[1].comments()) != 0 {
+		t.Errorf("EPB comments %q", [][]string{epbs[0].comments(), epbs[1].comments()})
+	}
+	shb := blocks[0].comments()
+	if n := len(shb); n < 4 || shb[n-4] != natNote || shb[n-3] != "b1" || shb[n-2] != "b2" || shb[n-1] != readerNote {
+		t.Errorf("SHB comments %q", shb)
+	}
+	if c := blocks[len(blocks)-1].comments(); !slices.Contains(c, "nat: done") {
+		t.Errorf("ISB comments %q", c)
+	}
+	if !nat.closed || closed != 1 {
+		t.Errorf("closed: NAT %v, other %d times", nat.closed, closed)
+	}
+}
+
+// TestStreamEvents: when the capture stops (count), the Events goroutines are
+// cancelled, even when blocked sending, and have returned before any Close;
+// a failure to begin still closes the annotators.
+func TestStreamEvents(t *testing.T) {
+	var mu sync.Mutex
+	var log []string
+	record := func(s string) { mu.Lock(); log = append(log, s); mu.Unlock() }
+	spam := func(name string) Annotator {
+		return Annotator{
+			Events: func(ctx context.Context, out chan<- Note) {
+				defer record(name + " returned")
+				for {
+					select {
+					case out <- Note{Time: time.Unix(1, 0), Message: name}:
+					case <-ctx.Done():
+						return
+					}
+				}
+			},
+			Close: func() { record(name + " closed") },
 		}
-		cs := readNg(t, b.Bytes())[0].comments()
-		var got []string
-		for _, c := range cs {
-			if strings.Contains(c, "TCP events") || strings.Contains(c, "Fault changes") {
-				got = append(got, c)
-			}
-		}
-		if len(got) != len(tc.want) {
-			t.Fatalf("%+v: comments %q", tc.m, got)
-		}
-		for i, w := range tc.want {
-			if !strings.Contains(got[i], w) {
-				t.Errorf("%+v: comment %q, want %q", tc.m, got[i], w)
-			}
-		}
-		if skew := strings.Contains(strings.Join(got, " "), "skew"); skew != (tc.m.Notes != nil && tc.m.EventsError == "") {
-			t.Errorf("%+v: clock skew note %v", tc.m, skew)
-		}
+	}
+	src := &fakeSource{pkts: [][]byte{frame(80, 100)}, loop: true}
+	blocks := runStream(t, context.Background(), src, &testWriter{}, StreamOptions{Count: 3,
+		Annotators: []Annotator{spam("a"), spam("b")}}, fast)
+	if len(byType(blocks, 6)) != 3 {
+		t.Errorf("%d packets", len(byType(blocks, 6)))
+	}
+	if len(log) != 4 || !strings.HasSuffix(log[0], "returned") || !strings.HasSuffix(log[1], "returned") ||
+		!strings.HasSuffix(log[2], "closed") || !strings.HasSuffix(log[3], "closed") {
+		t.Errorf("log %q", log)
+	}
+
+	log = nil
+	w := &testWriter{err: errors.New("broken pipe")}
+	err := testCapture().stream(context.Background(), src, w, nil, port80,
+		StreamOptions{Annotators: []Annotator{spam("a")}}, fast)
+	if err == nil || strings.Join(log, "|") != "a closed" {
+		t.Errorf("begin failed: err %v, log %q", err, log)
 	}
 }

@@ -1,15 +1,12 @@
 package inspect
 
 import (
-	"bytes"
 	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
-
-	"teletap/internal/pcapng"
 )
 
 // fakeNAT answers from entries: original "src dst" -> reply "src dst". Each
@@ -49,17 +46,22 @@ const (
 	backendIP = "10.244.1.7"
 )
 
-func testFlowComments(nat *fakeNAT) *flowComments {
+func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+func testNAT(nat *fakeNAT) Annotator {
 	names := map[string]string{backendIP: "echo-x.demo.pod", clusterIP: "echo.demo.svc"}
-	return &flowComments{
-		flows:     map[flowKey]flowState{},
-		clusterIP: func(a netip.Addr) bool { return a.String() == clusterIP || a.String() == "fd00:96::20" },
-		names: func(a netip.Addr) (string, bool) {
+	return newNAT(nat,
+		func(a netip.Addr) bool { return a.String() == clusterIP || a.String() == "fd00:96::20" },
+		func(a netip.Addr) (string, bool) {
 			n, ok := names[a.String()]
 			return n, ok
-		},
-		nat: nat,
-	}
+		})
+}
+
+// testComments returns the comments the tracker makes for packet p.
+func (t *tracker) testComments(p *packet) []string {
+	_, c := t.packet(p)
+	return c
 }
 
 // TestFlowNAT: a NAT lookup only for flows with a ClusterIP end, on the
@@ -67,37 +69,37 @@ func testFlowComments(nat *fakeNAT) *flowComments {
 // (either direction), which then carries the comment; then no more lookups.
 func TestFlowNAT(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{}}
-	fc := testFlowComments(nat)
+	tr := newTracker([]Annotator{testNAT(nat)}, nil)
 	syn := flowPkt(tcp4(podIP, clusterIP, 40000, 80), true)
 	synAck := flowPkt(tcp4(clusterIP, podIP, 80, 40000), false)
 
-	if c := fc.comments(syn); c != nil {
+	if c := tr.testComments(syn); c != nil {
 		t.Errorf("SYN before the NAT entry: %q", c)
 	}
 	// kube-proxy creates the entry when the SYN reaches the host netns.
 	nat.entries["6 10.244.1.10:40000 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:40000"
-	if c := fc.comments(synAck); strings.Join(c, "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" {
+	if c := tr.testComments(synAck); strings.Join(c, "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" {
 		t.Errorf("retry: %q", c)
 	}
 	for range 3 {
-		if c := fc.comments(syn); c != nil {
+		if c := tr.testComments(syn); c != nil {
 			t.Errorf("later packet: %q", c)
 		}
 	}
 	// Missed twice: given up.
 	other := flowPkt(tcp4(podIP, clusterIP, 40001, 80), true)
 	for range 3 {
-		fc.comments(other)
+		tr.testComments(other)
 	}
 	nat.entries["6 10.244.1.10:40001 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:40001"
-	if c := fc.comments(other); c != nil {
+	if c := tr.testComments(other); c != nil {
 		t.Errorf("after giving up: %q", c)
 	}
 	// Not a ClusterIP: no lookup.
-	fc.comments(flowPkt(tcp4(podIP, backendIP, 40002, 8080), true))
-	fc.comments(flowPkt(v4(ipv4(udp, podIP, "8.8.8.8", 0, ports(5353, 53))), true))
+	tr.testComments(flowPkt(tcp4(podIP, backendIP, 40002, 8080), true))
+	tr.testComments(flowPkt(v4(ipv4(udp, podIP, "8.8.8.8", 0, ports(5353, 53))), true))
 	// Not TCP or UDP: not tracked.
-	fc.comments(flowPkt(v4(ipv4(icmp4, podIP, clusterIP, 0, icmp(8, 0, nil))), true))
+	tr.testComments(flowPkt(v4(ipv4(icmp4, podIP, clusterIP, 0, icmp(8, 0, nil))), true))
 
 	want := []string{
 		"6 10.244.1.10:40000 10.96.0.20:80", "6 10.244.1.10:40000 10.96.0.20:80",
@@ -116,12 +118,12 @@ func TestFlowNATReply(t *testing.T) {
 		"6 10.244.1.10:40000 10.96.0.20:80":   "10.244.1.7:8080 10.244.0.1:50000",
 		"17 [fd00::10]:5353 [fd00:96::20]:53": "[fd00::7]:53 [fd00::10]:5353",
 	}}
-	fc := testFlowComments(nat)
-	c := fc.comments(flowPkt(tcp4(clusterIP, podIP, 80, 40000), false))
+	tr := newTracker([]Annotator{testNAT(nat)}, nil)
+	c := tr.testComments(flowPkt(tcp4(clusterIP, podIP, 80, 40000), false))
 	if got := strings.Join(c, "|"); got != "DNAT -> echo-x.demo.pod 10.244.1.7:8080|SNAT -> 10.244.0.1:50000" {
 		t.Errorf("got %q", got)
 	}
-	c = fc.comments(flowPkt(v6(ipv6(udp, "fd00::10", "fd00:96::20", ports(5353, 53))), true))
+	c = tr.testComments(flowPkt(v6(ipv6(udp, "fd00::10", "fd00:96::20", ports(5353, 53))), true))
 	if got := strings.Join(c, "|"); got != "DNAT -> [fd00::7]:53" {
 		t.Errorf("IPv6: %q", got)
 	}
@@ -131,149 +133,105 @@ func TestFlowNATReply(t *testing.T) {
 // finish theirs.
 func TestFlowCap(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{}}
-	fc := testFlowComments(nat)
-	fc.comments(flowPkt(tcp4(podIP, clusterIP, 1, 80), true)) // a miss, retry pending
-	for i := len(fc.flows); i < maxFlows; i++ {
-		fc.flows[flowKey{proto: tcp, a: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), uint16(i))}] = flowState{}
+	tr := newTracker([]Annotator{testNAT(nat)}, nil)
+	tr.testComments(flowPkt(tcp4(podIP, clusterIP, 1, 80), true)) // a miss, retry pending
+	for i := len(tr.flows); i < maxFlows; i++ {
+		tr.flows[flowKey{proto: tcp, a: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), uint16(i))}] = 0
 	}
-	fc.comments(flowPkt(tcp4(podIP, clusterIP, 2, 80), true))
+	tr.testComments(flowPkt(tcp4(podIP, clusterIP, 2, 80), true))
 	nat.entries["6 10.244.1.10:1 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:1"
-	if c := fc.comments(flowPkt(tcp4(clusterIP, podIP, 80, 1), false)); len(c) != 1 {
+	if c := tr.testComments(flowPkt(tcp4(clusterIP, podIP, 80, 1), false)); len(c) != 1 {
 		t.Errorf("pending retry at the cap: %q", c)
 	}
-	if len(nat.queries) != 2 || len(fc.flows) != maxFlows {
-		t.Errorf("queries %q, %d flows", nat.queries, len(fc.flows))
+	if len(nat.queries) != 2 || len(tr.flows) != maxFlows {
+		t.Errorf("queries %q, %d flows", nat.queries, len(tr.flows))
 	}
 }
 
-func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
-
-// fakeOwners answers process lookups from "proto local remote" keys, logging
-// each query.
-type fakeOwners struct {
-	owners  map[string]Process
-	queries []string
-}
-
-func (f *fakeOwners) owner(proto uint8, local, remote netip.AddrPort) (Process, bool) {
-	q := fmt.Sprintf("%d %s %s", proto, local, remote)
-	f.queries = append(f.queries, q)
-	o, ok := f.owners[q]
-	return o, ok
-}
-
-// TestFlowOwner: the process lookup runs once per flow, on its first packet,
-// for the pod's end (by direction); a miss is not retried.
-func TestFlowOwner(t *testing.T) {
-	f := &fakeOwners{owners: map[string]Process{
-		"17 10.244.1.10:5353 10.96.0.10:53":   {PID: 7, Comm: "nslookup", Container: "app"},
-		"6 10.244.1.10:8080 10.244.2.3:40000": {PID: 99, Comm: "echo"},
-	}}
-	fc := &flowComments{flows: map[flowKey]flowState{}, owner: f.owner}
-	query := flowPkt(v4(ipv4(udp, podIP, "10.96.0.10", 0, ports(5353, 53))), true)
-	reply := flowPkt(v4(ipv4(udp, "10.96.0.10", podIP, 0, ports(53, 5353))), false)
-	if c := fc.comments(reply); strings.Join(c, "|") != "process app/nslookup pid 7" {
-		t.Errorf("inbound first: %q", c)
+// TestFlowRetry: each Flow annotator is called on a flow's first packet, and
+// those asking for a retry once more on its next one; comments are in
+// annotator order.
+func TestFlowRetry(t *testing.T) {
+	var calls []string
+	ann := func(name string, results ...[]string) Annotator {
+		n := 0
+		return Annotator{Flow: func(f Flow) ([]string, bool) {
+			calls = append(calls, fmt.Sprintf("%s %d %s %s %v", name, f.Proto, f.Src, f.Dst, f.Out))
+			n++
+			if n > len(results) {
+				return nil, true // always wants another try
+			}
+			return results[n-1], n < len(results)
+		}}
 	}
-	if c := fc.comments(query); c != nil {
-		t.Errorf("second packet: %q", c)
-	}
-	syn := flowPkt(tcp4("10.244.2.3", podIP, 40000, 8080), false)
-	if c := fc.comments(syn); strings.Join(c, "|") != "process echo pid 99" {
-		t.Errorf("unknown container: %q", c)
-	}
-	// Not found: no comment, no retry.
-	out := flowPkt(tcp4(podIP, backendIP, 40001, 8080), true)
-	if c := fc.comments(out); c != nil {
-		t.Errorf("miss: %q", c)
-	}
-	f.owners["6 10.244.1.10:40001 10.244.1.7:8080"] = Process{PID: 9, Comm: "curl"}
-	if c := fc.comments(flowPkt(tcp4(backendIP, podIP, 8080, 40001), false)); c != nil {
-		t.Errorf("after a miss: %q", c)
-	}
-	want := []string{
-		"17 10.244.1.10:5353 10.96.0.10:53", "6 10.244.1.10:8080 10.244.2.3:40000",
-		"6 10.244.1.10:40001 10.244.1.7:8080",
-	}
-	if strings.Join(f.queries, "\n") != strings.Join(want, "\n") {
-		t.Errorf("queries\n%s\nwant\n%s", strings.Join(f.queries, "\n"), strings.Join(want, "\n"))
-	}
-}
-
-// TestFlowOwnerNAT: both comments on a flow to a ClusterIP, the process on
-// the first packet and the NAT on the retry.
-func TestFlowOwnerNAT(t *testing.T) {
-	nat := &fakeNAT{entries: map[string]string{}}
-	fc := testFlowComments(nat)
-	fc.owner = (&fakeOwners{owners: map[string]Process{
-		"6 10.244.1.10:40000 10.96.0.20:80": {PID: 8, Comm: "curl", Container: "app"},
-	}}).owner
-	c := fc.comments(flowPkt(tcp4(podIP, clusterIP, 40000, 80), true))
-	if strings.Join(c, "|") != "process app/curl pid 8" {
-		t.Errorf("SYN: %q", c)
-	}
-	nat.entries["6 10.244.1.10:40000 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:40000"
-	c = fc.comments(flowPkt(tcp4(clusterIP, podIP, 80, 40000), false))
-	if strings.Join(c, "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" {
-		t.Errorf("SYN-ACK: %q", c)
-	}
-}
-
-// TestPacketComments: the comments go into the packet's EPB as opt_comments,
-// and the section header tells about them when lookups are on.
-func TestPacketComments(t *testing.T) {
-	nat := &fakeNAT{entries: map[string]string{
-		"6 10.244.1.10:40000 10.96.0.20:80": "10.244.1.7:8080 10.244.1.10:40000",
-	}}
-	var buf bytes.Buffer
-	e := &pcapngEncoder{
-		w: pcapng.NewWriter(&buf), c: testCapture(), f: port80,
-		o:     StreamOptions{Snaplen: MaxSnaplen, Meta: Meta{ClusterIP: func(netip.Addr) bool { return false }}},
-		flows: testFlowComments(nat),
-	}
-	if err := e.begin(); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := e.packet(flowPkt(tcp4(podIP, clusterIP, 40000, 80), true)); err != nil {
-			t.Fatal(err)
+	tr := newTracker([]Annotator{
+		{Name: func(netip.Addr) (string, bool) { return "", false }}, // no Flow: no bit
+		ann("a", []string{"a"}),                  // done on the first packet
+		ann("b", []string{"b1"}, []string{"b2"}), // a comment, then a retry with another
+		ann("c"),                                 // misses: retried once only
+	}, nil)
+	out := flowPkt(tcp4(podIP, backendIP, 40000, 8080), true)
+	in := flowPkt(tcp4(backendIP, podIP, 8080, 40000), false)
+	for i, want := range []string{"a|b1", "b2", "", ""} {
+		p := out
+		if i%2 == 1 {
+			p = in
+		}
+		if c := strings.Join(tr.testComments(p), "|"); c != want {
+			t.Errorf("packet %d: %q, want %q", i+1, c, want)
 		}
 	}
-	e.close()
-	blocks := readNg(t, buf.Bytes())
-	epbs := byType(blocks, 6)
-	if len(epbs) != 2 || strings.Join(epbs[0].comments(), "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" ||
-		len(epbs[1].comments()) != 0 {
-		t.Errorf("EPB comments %q", [][]string{epbs[0].comments(), epbs[1].comments()})
+	want := []string{
+		"a 6 10.244.1.10:40000 10.244.1.7:8080 true",
+		"b 6 10.244.1.10:40000 10.244.1.7:8080 true",
+		"c 6 10.244.1.10:40000 10.244.1.7:8080 true",
+		"b 6 10.244.1.7:8080 10.244.1.10:40000 false",
+		"c 6 10.244.1.7:8080 10.244.1.10:40000 false",
 	}
-	if !nat.closed {
-		t.Error("NAT lookups not closed")
-	}
-	if c := strings.Join(blocks[0].comments(), "\n"); !strings.Contains(c, "the Service DNAT") ||
-		strings.Contains(c, "process") {
-		t.Errorf("SHB comments without the flow note:\n%s", c)
-	}
-
-	// Lookups off: no note, no flow tracking.
-	if newFlowComments(Meta{}) != nil {
-		t.Error("flow comments without lookups")
-	}
-	if flowNote(Meta{}) != "" {
-		t.Error("flow note without lookups")
-	}
-	owner := func(uint8, netip.AddrPort, netip.AddrPort) (Process, bool) { return Process{}, false }
-	if fc := newFlowComments(Meta{Owner: owner}); fc == nil || fc.owner == nil || fc.nat != nil {
-		t.Errorf("process lookups only: %+v", fc)
-	}
-	if n := flowNote(Meta{Owner: owner}); !strings.Contains(n, "process") || strings.Contains(n, "DNAT") {
-		t.Errorf("flow note with process lookups only: %q", n)
+	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Errorf("calls\n%s\nwant\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
 	}
 }
 
-func optionBytes(opts []pcapng.Option) []byte {
-	var b []byte
-	for _, o := range opts {
-		b = append(b, o.Value...)
+// TestTrackerNames: each address is looked up once, by the first Name
+// annotator that knows it; the pod's own, ICMP peers and special addresses
+// are not; beyond maxAddrs, new ones aren't.
+func TestTrackerNames(t *testing.T) {
+	var lookups []string
+	lookup := func(names map[string]string) func(netip.Addr) (string, bool) {
+		return func(a netip.Addr) (string, bool) {
+			lookups = append(lookups, a.String())
+			n, ok := names[a.String()]
+			return n, ok
+		}
 	}
-	return b
+	tr := newTracker([]Annotator{
+		{Name: lookup(map[string]string{backendIP: "first"})},
+		{Name: lookup(map[string]string{backendIP: "second", clusterIP: "echo.demo.svc"})},
+	}, []netip.Addr{netip.MustParseAddr(podIP)})
+	var got []string
+	for _, f := range [][]byte{
+		tcp4(podIP, backendIP, 1, 2),
+		tcp4(backendIP, podIP, 2, 1),
+		v4(ipv4(icmp4, clusterIP, podIP, 0, icmp(0, 0, nil))),
+		v4(ipv4(udp, podIP, "224.0.0.251", 0, ports(5353, 5353))),
+	} {
+		names, _ := tr.packet(flowPkt(f, true))
+		for _, r := range names {
+			got = append(got, r.Addr.String()+"="+r.Name)
+		}
+	}
+	if strings.Join(got, " ") != "10.244.1.7=first 10.96.0.20=echo.demo.svc" {
+		t.Errorf("names %q", got)
+	}
+	if strings.Join(lookups, " ") != "10.244.1.7 10.96.0.20 10.96.0.20" {
+		t.Errorf("lookups %q", lookups)
+	}
+	for i := len(tr.addrs); i < maxAddrs; i++ {
+		tr.addrs[netip.AddrFrom4([4]byte{192, 0, byte(i >> 8), byte(i)})] = true
+	}
+	lookups = nil
+	if names, _ := tr.packet(flowPkt(tcp4(podIP, "10.244.2.2", 1, 2), true)); names != nil || lookups != nil {
+		t.Errorf("at the cap: %v, lookups %q", names, lookups)
+	}
 }

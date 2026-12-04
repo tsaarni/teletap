@@ -47,8 +47,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"teletap/internal/fault"
 	"teletap/internal/inspect"
 	"teletap/internal/netinfo"
@@ -121,16 +119,9 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, Info{
 		Node:     s.Pods.Node,
 		Version:  s.Version,
-		Kernel:   kernelRelease(),
+		Kernel:   inspect.KernelRelease(),
 		Features: Features{Tracing: s.Tracer != nil, TracingError: s.TracingError},
 	})
-}
-
-// kernelRelease is the kernel's release, as in uname -r.
-func kernelRelease() string {
-	var u unix.Utsname
-	unix.Uname(&u)
-	return unix.ByteSliceToString(u.Release[:])
 }
 
 func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
@@ -252,7 +243,6 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	ref := pod.Ref()
 	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen}
 	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
 		writeErr(w, 400, err)
@@ -279,26 +269,8 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	if opts.Format == inspect.FormatPcapng {
-		// Subscribe before listing the faults at start, so no change falls
-		// between them.
-		notes := s.captureNotes(ctx, ref)
-		opts.Meta = inspect.Meta{
-			Node:     s.Pods.Node,
-			Kernel:   kernelRelease(),
-			Version:  s.Version,
-			Request:  queryText(r.URL.RawQuery),
-			Notes:    notes,
-			Faults:   faultLines(s.Faults.List(), ref),
-			Names:    s.Pods.NameOf,
-			Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
-			// Per-flow comments: the Service DNAT for flows to ClusterIPs,
-			// and the pod's process owning the socket.
-			ClusterIP: s.Pods.IsClusterIP,
-			Owner:     s.flowOwner(ctx, pod),
-		}
-		if s.Tracer == nil {
-			opts.Meta.EventsError = s.TracingError
-		}
+		opts.Node, opts.Version, opts.Request = s.Pods.Node, s.Version, queryText(r.URL.RawQuery)
+		opts.Annotators = s.annotators(ctx, pod)
 	}
 	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
 	w.Header().Set("Content-Type", opts.Format.ContentType())
@@ -313,9 +285,138 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// flowOwner returns the lookup of the pod's process owning a flow's socket,
-// from the tracer, with the container named by its cgroup. nil without
-// tracing.
+// annotators add the pod's faults, TCP events, peer names, Service NAT and
+// socket owners to a pcapng capture. The capture closes them.
+func (s *Server) annotators(ctx context.Context, pod *pods.Pod) []inspect.Annotator {
+	ref := pod.Ref()
+	as := []inspect.Annotator{
+		s.faultAnnotator(ref),
+		s.tracerAnnotator(ref),
+		{Name: s.Pods.NameOf},
+		inspect.NAT(s.Pods.IsClusterIP, s.Pods.NameOf), // its comments before the process
+	}
+	if owner := s.flowOwner(ctx, pod); owner != nil {
+		as = append(as, processComments(owner))
+	}
+	return as
+}
+
+// faultChangesNote tells where the fault changes are.
+const faultChangesNote = "Fault changes during the capture are systemd journal entries " +
+	"between the packets (Wireshark display filter: systemd_journal)."
+
+// faultAnnotator records the faults affecting the pod at start, their
+// changes during the capture and the changes of their counters. It subscribes
+// now, before the faults at start are listed, so no change falls between.
+func (s *Server) faultAnnotator(ref string) inspect.Annotator {
+	changes := s.Faults.Subscribe()
+	var start []inspect.CounterGroup
+	return inspect.Annotator{
+		Start: func() []string {
+			all := s.Faults.List()
+			start = faultCounters(all, ref)
+			lines := faultLines(all, ref)
+			if len(lines) == 0 {
+				lines = []string{"faults at start: none"}
+			}
+			return append(lines, faultChangesNote)
+		},
+		Events: func(ctx context.Context, out chan<- inspect.Note) {
+			forward(ctx, changes, out, func(c fault.Change) (inspect.Note, bool) {
+				return faultNote(c, ref), slices.Contains(c.Pods, ref)
+			})
+		},
+		End:   func() []string { return inspect.CounterDeltas(start, faultCounters(s.Faults.List(), ref)) },
+		Close: func() { s.Faults.Unsubscribe(changes) },
+	}
+}
+
+// eventsNote tells where the TCP events are.
+const eventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
+	"matching the filter are systemd journal entries between the packets (Wireshark display " +
+	"filter: systemd_journal). Event times are the kernel's monotonic clock, converted to wall " +
+	"clock when teletap started, and packet times the realtime clock: expect small skew. Events " +
+	"are written as they arrive, so they can be slightly out of order with the packets."
+
+// tracerAnnotator records the pod's TCP events and the changes of its tracer
+// counters, or tells why there are none.
+func (s *Server) tracerAnnotator(ref string) inspect.Annotator {
+	if s.Tracer == nil {
+		return inspect.Annotator{Start: func() []string {
+			return []string{"TCP events and process comments: not recorded, tracing is unavailable: " + s.TracingError}
+		}}
+	}
+	events := s.Tracer.Subscribe()
+	counters := func() []inspect.CounterGroup { return tracerCounters(s.Tracer.Counters(map[string]bool{ref: true})) }
+	var start []inspect.CounterGroup
+	return inspect.Annotator{
+		Start: func() []string { start = counters(); return []string{eventsNote} },
+		Events: func(ctx context.Context, out chan<- inspect.Note) {
+			forward(ctx, events, out, func(e *trace.Event) (inspect.Note, bool) {
+				if e.Pod != ref {
+					return inspect.Note{}, false
+				}
+				return eventNote(e), true
+			})
+		},
+		End:   func() []string { return inspect.CounterDeltas(start, counters()) },
+		Close: func() { s.Tracer.Unsubscribe(events) },
+	}
+}
+
+// forward sends the notes made of what arrives on in to out until ctx is
+// done; note's false skips one. A capture that falls behind blocks this, not
+// the tracer or the fault manager: they drop for slow subscribers.
+func forward[T any](ctx context.Context, in <-chan T, out chan<- inspect.Note, note func(T) (inspect.Note, bool)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case v := <-in:
+			n, ok := note(v)
+			if !ok {
+				continue
+			}
+			select {
+			case out <- n:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+// processNote tells about the process comments.
+const processNote = "The first packet of each TCP or UDP flow seen in the capture may have a " +
+	"comment with the pod's process owning the socket, recorded when the connection started or " +
+	"the socket was bound, or for sockets already open when teletap started, a process holding " +
+	"it then (Wireshark display filter: frame.comment)."
+
+// processComments annotates the first packet of each flow with the pod's
+// process owning its socket, from owner (local: the pod's end). A miss is not
+// retried.
+func processComments(owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool)) inspect.Annotator {
+	return inspect.Annotator{
+		Start: func() []string { return []string{processNote} },
+		Flow: func(f inspect.Flow) ([]string, bool) {
+			// The pod's end: the source of what it sends, the destination
+			// of what it receives.
+			local, remote := f.Dst, f.Src
+			if f.Out {
+				local, remote = f.Src, f.Dst
+			}
+			if p, ok := owner(f.Proto, local, remote); ok {
+				return []string{p.String()}, false
+			}
+			return nil, false
+		},
+	}
+}
+
+// flowOwner returns the lookup of the pod's process owning a flow's socket:
+// the one connected to remote, or else the one listening or bound on local's
+// port. From the tracer, with the container named by its cgroup. nil without
+// tracing or owners, or for a hostNetwork pod.
 func (s *Server) flowOwner(
 	ctx context.Context, pod *pods.Pod,
 ) func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
@@ -334,58 +435,6 @@ func (s *Server) flowOwner(
 			return inspect.Process{}, false
 		}
 		return inspect.Process{PID: o.PID, Comm: o.Comm, Container: names.Name(o.CgroupID)}, true
-	}
-}
-
-// captureNotes subscribes to the tracer's events (if tracing is available)
-// and the fault changes, and forwards those of the pod as notes until ctx is
-// done; then it unsubscribes. The capture applies its peers, ports and proto
-// filter to the events. A capture that falls behind blocks this goroutine,
-// not the tracer or the fault manager: they drop for slow subscribers.
-func (s *Server) captureNotes(ctx context.Context, ref string) <-chan inspect.Note {
-	out := make(chan inspect.Note, 256)
-	var events chan *trace.Event // nil without tracing: never ready
-	if s.Tracer != nil {
-		events = s.Tracer.Subscribe()
-	}
-	changes := s.Faults.Subscribe()
-	go func() {
-		forwardNotes(ctx, ref, events, changes, out)
-		if events != nil {
-			s.Tracer.Unsubscribe(events)
-		}
-		s.Faults.Unsubscribe(changes)
-	}()
-	return out
-}
-
-// forwardNotes sends the events and fault changes of pod ref to out until
-// ctx is done.
-func forwardNotes(
-	ctx context.Context, ref string, events <-chan *trace.Event, changes <-chan fault.Change,
-	out chan<- inspect.Note,
-) {
-	for {
-		var n inspect.Note
-		select {
-		case <-ctx.Done():
-			return
-		case e := <-events:
-			if e.Pod != ref {
-				continue
-			}
-			n = eventNote(e)
-		case c := <-changes:
-			if !slices.Contains(c.Pods, ref) {
-				continue
-			}
-			n = faultNote(c, ref)
-		}
-		select {
-		case out <- n:
-		case <-ctx.Done():
-			return
-		}
 	}
 }
 
@@ -464,16 +513,6 @@ func addrPort(a *netinfo.Addr) netip.AddrPort {
 		return netip.AddrPort{}
 	}
 	return netip.AddrPortFrom(ip.Unmap(), a.Port)
-}
-
-// captureCounters are the fault and tracer counters of one pod, read at the
-// start and end of a capture.
-func (s *Server) captureCounters(ref string) []inspect.CounterGroup {
-	gs := faultCounters(s.Faults.List(), ref)
-	if s.Tracer != nil {
-		gs = append(gs, tracerCounters(s.Tracer.Counters(map[string]bool{ref: true}))...)
-	}
-	return gs
 }
 
 // podFaults are the faults affecting the pod. Selected by Status.Pods, not by

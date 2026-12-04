@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,16 +23,17 @@ import (
 //     PACKET_STATISTICS every statsEvery (checked after each packet and on
 //     the read timeout) and after a user drop. Drops not yet reported, kernel
 //     and user, go with the next queued packet (epb_dropcount).
-//   - The writer encodes and writes queued packets, notes (Meta.Notes: TCP
-//     events, fault changes) as they arrive and interface statistics every
-//     isbEvery. It is the only writer to the client. A write error stops the
-//     reader. It also makes the per-flow comments (flows.go), so their
+//   - The writer encodes and writes queued packets, notes from the
+//     annotators' Events goroutines as they arrive and interface statistics
+//     every isbEvery. It is the only writer to the client. A write error
+//     stops the reader. It also calls the other annotator functions, so their
 //     lookups never hold up reading.
 //
 // When the reader stops (ctx done, count packets queued, a read error) it
 // closes the queue; the writer writes what is left and returns, and the final
 // statistics with the stop reason are written. When the client is gone they
-// would not reach it, so then the reason only goes to the log.
+// would not reach it, so then the reason only goes to the log. The Events
+// goroutines are stopped once the writer is done, then the annotators closed.
 
 // tuning are the stream's limits; tests shorten them.
 type tuning struct {
@@ -106,6 +109,16 @@ func (c *Capture) stream(
 	if flush == nil {
 		flush = func() {}
 	}
+	for _, a := range o.Annotators {
+		if a.Close != nil {
+			defer a.Close()
+		}
+	}
+	if o.Format == FormatPcap {
+		o.Annotators = nil // no place for them
+	} else {
+		o.Annotators = append(slices.Clip(o.Annotators), networkCounters(c.pid, c.ifc.Name))
+	}
 	st := &streamStats{start: time.Now()}
 	enc := newEncoder(w, c, f, o)
 	if err := enc.begin(); err != nil {
@@ -116,12 +129,20 @@ func (c *Capture) stream(
 	q := newQueue(tn.queueBytes)
 	rctx, stop := context.WithCancel(ctx)
 	defer stop()
+	notes := make(chan Note, 256)
+	var events sync.WaitGroup
+	for _, a := range o.Annotators {
+		if a.Events != nil {
+			events.Go(func() { a.Events(rctx, notes) })
+		}
+	}
 	werr := make(chan error, 1)
-	go func() { werr <- writeLoop(q, o.Meta.Notes, enc, flush, st, tn.isbEvery, stop) }()
+	go func() { werr <- writeLoop(q, notes, enc, flush, st, tn.isbEvery, stop) }()
 	reason, err := readLoop(rctx, src, q, f, o, st, tn.statsEvery)
 	close(q.ch)
 	wErr := <-werr // the writer has written what was queued
-	enc.close()
+	stop()
+	events.Wait()
 
 	switch {
 	case err != nil:
@@ -221,7 +242,7 @@ func readLoop(
 
 // writeLoop writes queued packets, notes as they arrive and statistics every
 // isbEvery, until the queue is closed and empty. On a write error it stops
-// the reader and returns the error. notes may be nil.
+// the reader and returns the error.
 func writeLoop(
 	q *queue, notes <-chan Note, enc encoder, flush func(), st *streamStats, isbEvery time.Duration,
 	stop func(),

@@ -85,58 +85,10 @@ type StreamOptions struct {
 	Format  Format
 	Snaplen int // bytes kept per packet, 1..MaxSnaplen; 0 = MaxSnaplen
 	Count   int // stop after this many packets, 0 = unlimited
-	Meta    Meta
-}
-
-// Meta is context recorded in pcapng headers and statistics. The caller
-// gathers what inspect can't see (faults, tracer) as plain values and a
-// function, so inspect doesn't depend on them.
-type Meta struct {
-	Node    string
-	Kernel  string   // release, as in uname -r
-	Version string   // teletap's
-	Request string   // the request's query
-	Faults  []string // one line per fault affecting the pod at start
-	// Names, if not nil, returns the name of a peer IP for pcapng name
-	// resolution blocks. It is called from the writer, once per new IP, and
-	// may block briefly.
-	Names func(netip.Addr) (string, bool)
-	// Counters, if not nil, returns the caller's counters for the pod (faults,
-	// tracer). It is called at the start and at the end of the capture; the
-	// changes go into the final statistics block.
-	Counters func() []CounterGroup
-	// Notes, if not nil, are TCP events and fault changes of the pod, written
-	// between the packets as they arrive (pcapng only) if they pass the
-	// filter. Read by the writer until the capture ends.
-	Notes <-chan Note
-	// EventsError, if set, is why TCP events are not in the capture.
-	EventsError string
-	// ClusterIP, if not nil, tells whether an IP is a Service ClusterIP. The
-	// first packet of a flow to or from one gets the Service DNAT from
-	// conntrack as a comment. Called from the writer, once per new flow (both
-	// ends), and may block briefly.
-	ClusterIP func(netip.Addr) bool
-	// Owner, if not nil, returns the process that owned the pod's socket of a
-	// flow (local is the pod's end): the one connected to remote, or else the
-	// one listening or bound on local's port. It turns on comments with the
-	// process on the first packet of a flow. Called from the writer, once per
-	// new flow.
-	Owner func(proto uint8, local, remote netip.AddrPort) (Process, bool)
-}
-
-// Process is the owner of a socket.
-type Process struct {
-	PID       int // in the node's PID namespace
-	Comm      string
-	Container string // "" if unknown
-}
-
-func (p Process) String() string {
-	name := p.Comm
-	if p.Container != "" {
-		name = p.Container + "/" + p.Comm
-	}
-	return fmt.Sprintf("process %s pid %d", name, p.PID)
+	// pcapng only: header fields, and the annotators, in the order their
+	// comments appear.
+	Node, Version, Request string // the node, teletap's version, the request's query
+	Annotators             []Annotator
 }
 
 // Note is an event written into a pcapng capture between the packets, as a
