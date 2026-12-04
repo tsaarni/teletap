@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -16,6 +18,7 @@ const (
 	blockNRB = 0x00000004
 	blockEPB = 0x00000006
 	blockISB = 0x00000005
+	blockSJE = 0x00000009 // systemd Journal Export Block
 )
 
 // Option codes. Codes are per block type, so they overlap.
@@ -178,6 +181,35 @@ func (w *Writer) Stats(ifc int, ts time.Time, opts ...Option) error {
 	b = binary.LittleEndian.AppendUint32(b, uint32(ifc))
 	b = appendTimestamp(b, ts)
 	return w.finish(b, opts)
+}
+
+// Field is one systemd journal field. Names are upper case letters, digits
+// and underscores, e.g. MESSAGE.
+type Field struct {
+	Name, Value string
+}
+
+// Journal writes a systemd Journal Export Block: one journal entry in the
+// journal export format, __REALTIME_TIMESTAMP (ts in microseconds) first,
+// then fields. A value with a newline is written in the binary form (name,
+// newline, 64-bit length, value). The block has no interface: Wireshark
+// shows it as a frame in the packet list, tools that read packets only skip
+// it.
+func (w *Writer) Journal(ts time.Time, fields ...Field) error {
+	b := w.start(blockSJE)
+	b = append(b, "__REALTIME_TIMESTAMP="...)
+	b = strconv.AppendInt(b, ts.UnixMicro(), 10)
+	b = append(b, '\n')
+	for _, f := range fields {
+		if strings.Contains(f.Value, "\n") {
+			b = append(b, f.Name+"\n"...)
+			b = binary.LittleEndian.AppendUint64(b, uint64(len(f.Value)))
+		} else {
+			b = append(b, f.Name+"="...)
+		}
+		b = append(b, f.Value+"\n"...)
+	}
+	return w.finish(pad(b), nil)
 }
 
 // appendTimestamp appends ts in nanoseconds as two 32-bit words, high then

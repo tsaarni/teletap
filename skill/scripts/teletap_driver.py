@@ -842,6 +842,7 @@ class Capture(_Stream):
 PACKET_COLUMNS: tuple[Column, ...] = (
     ("TIME", "time"), ("DIR", "dir"), ("SRC", "src"), ("DST", "dst"), ("SRC_NAME", "src_name"),
     ("DST_NAME", "dst_name"), ("PROTO", "proto"), ("FLAGS", "flags"), ("LEN", "len"),
+    ("INFO", "info"),
 )  # fmt: skip
 
 _SHB_TYPE = b"\x0a\x0d\x0d\x0a"  # pcapng magic: Section Header Block type
@@ -853,6 +854,8 @@ def read_pcap(path: str) -> Table:
 
     A partial last packet (capture still running or cut off) is left out. src_name and
     dst_name are the pod or Service (namespace/name) from pcapng name resolution blocks.
+    TCP events and fault changes (pcapng journal entries) are rows with proto "event", the
+    message in info, and src/dst of the connection, if any.
     """
     with open(path, "rb") as f:
         data = f.read()
@@ -863,8 +866,13 @@ def read_pcap(path: str) -> Table:
         sec, frac = divmod(ns, 1_000_000_000)
         row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{frac:09d}",
                "dir": direction, "src": "", "dst": "", "src_name": None, "dst_name": None,
-               "proto": "", "flags": "", "len": length}  # fmt: skip
-        _decode(pkt, row, names)
+               "proto": "", "flags": "", "len": length, "info": ""}  # fmt: skip
+        if isinstance(pkt, dict):  # journal entry
+            row.update(proto="event", info=pkt.get("MESSAGE", ""), len=None)
+            for k in ("src", "dst"):
+                row[k] = pkt.get(f"TELETAP_{k.upper()}", "")
+        else:
+            _decode(pkt, row, names)
         rows.append(row)
     return Table(rows, PACKET_COLUMNS)
 
@@ -881,10 +889,13 @@ def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
         yield sec * 1_000_000_000 + usec * 1000, "", pkt, length
 
 
-def _pcapng_packets(data: bytes, names: dict[str, str]) -> Iterator[tuple[int, str, bytes, int]]:
+def _pcapng_packets(
+    data: bytes, names: dict[str, str]
+) -> Iterator[tuple[int, str, bytes | dict[str, str], int]]:
     """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length).
 
-    Name Resolution Blocks, which come before the packets they name, go into names.
+    Name Resolution Blocks, which come before the packets they name, go into names. systemd
+    Journal Export Blocks are (time ns, "", fields, 0).
     """
     bo, off, tsresol = "<", 0, []  # byte order from the SHB; units per second per interface
     while off + 12 <= len(data):
@@ -911,6 +922,29 @@ def _pcapng_packets(data: bytes, names: dict[str, str]) -> Iterator[tuple[int, s
                 direction = {1: "in", 2: "out"}.get(flags & 3, "")
             units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
             yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length)
+        elif btype == 9:  # systemd Journal Export Block
+            fields = _journal_fields(body)
+            usec = int(fields.get("__REALTIME_TIMESTAMP", "0") or 0)
+            yield usec * 1000, "", fields, 0
+
+
+def _journal_fields(body: bytes) -> dict[str, str]:
+    """Fields of a journal export format entry: NAME=value lines, or NAME, length, value."""
+    fields, off = {}, 0
+    body = body.rstrip(b"\0")  # padding
+    while off < len(body):
+        end = body.find(b"\n", off)
+        if end < 0:
+            end = len(body)
+        line = body[off:end]
+        if b"=" in line:
+            name, _, value = line.partition(b"=")
+            off = end + 1
+        else:  # binary: NAME\n, little-endian 64-bit length, value, \n
+            name, n = line, _struct.unpack_from("<Q", body, end + 1)[0]
+            value, off = body[end + 9 : end + 9 + n], end + 10 + n
+        fields[name.decode(errors="replace")] = value.decode(errors="replace")
+    return fields
 
 
 def _nrb_names(body: bytes, bo: str, names: dict[str, str]) -> None:

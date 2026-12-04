@@ -395,6 +395,22 @@ paths:
           disconnect), has comments with the stop reason and the changes during the
           capture of the pod's fault counters, traced kernel drop reasons and TCP
           events, and TCP and eth0 drop counters.
+        - Events between the packets, as systemd journal entries (pcapng block
+          type 9): the pod's TCP events (as `/events`) that pass the `peers`,
+          `ports` and `proto` filter, and changes of faults affecting the pod
+          (installed, updated, removed, expired). Wireshark shows them as frames
+          in the packet list with the event as info (display filter
+          `systemd_journal`, or e.g. `frame contains "TELETAP_TYPE=drop"`); tcpdump
+          skips them. MESSAGE is a one-line summary, e.g. `connect tcp
+          10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms` or `fault slow installed:
+          netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
+          `TELETAP_SRC`, `TELETAP_DST`, `TELETAP_STATE`, `TELETAP_OLD_STATE`,
+          `TELETAP_CONNECT_MS`, `TELETAP_REASON` (fault changes: `TELETAP_FAULT`,
+          `TELETAP_CHANGE`). Event times come from the kernel's monotonic clock
+          and packet times from the realtime clock, and events are written when
+          they arrive: expect small skew and reordering against the packets.
+          Without tracing on the node, a section header comment says why and only
+          fault changes are recorded.
 
         `format=pcap` writes legacy pcap (microsecond timestamps, no metadata).
       operationId: capture

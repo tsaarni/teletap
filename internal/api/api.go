@@ -38,7 +38,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -49,6 +51,8 @@ import (
 
 	"teletap/internal/fault"
 	"teletap/internal/inspect"
+	"teletap/internal/netinfo"
+	"teletap/internal/pcapng"
 	"teletap/internal/pods"
 	"teletap/internal/trace"
 )
@@ -249,15 +253,7 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := pod.Ref()
-	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen, Meta: inspect.Meta{
-		Node:     s.Pods.Node,
-		Kernel:   kernelRelease(),
-		Version:  s.Version,
-		Request:  queryText(r.URL.RawQuery),
-		Faults:   faultLines(s.Faults.List(), ref),
-		Names:    s.Pods.NameOf,
-		Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
-	}}
+	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen}
 	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
 		writeErr(w, 400, err)
 		return
@@ -282,6 +278,24 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	if opts.Format == inspect.FormatPcapng {
+		// Subscribe before listing the faults at start, so no change falls
+		// between them.
+		notes := s.captureNotes(ctx, ref)
+		opts.Meta = inspect.Meta{
+			Node:     s.Pods.Node,
+			Kernel:   kernelRelease(),
+			Version:  s.Version,
+			Request:  queryText(r.URL.RawQuery),
+			Notes:    notes,
+			Faults:   faultLines(s.Faults.List(), ref),
+			Names:    s.Pods.NameOf,
+			Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
+		}
+		if s.Tracer == nil {
+			opts.Meta.EventsError = s.TracingError
+		}
+	}
 	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
 	w.Header().Set("Content-Type", opts.Format.ContentType())
 	w.WriteHeader(200)
@@ -293,6 +307,135 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	if err := c.Stream(ctx, w, flusher(w), flt, opts); err != nil {
 		slog.Error("capture failed", "pod", pod.Ref(), "err", err)
 	}
+}
+
+// captureNotes subscribes to the tracer's events (if tracing is available)
+// and the fault changes, and forwards those of the pod as notes until ctx is
+// done; then it unsubscribes. The capture applies its peers, ports and proto
+// filter to the events. A capture that falls behind blocks this goroutine,
+// not the tracer or the fault manager: they drop for slow subscribers.
+func (s *Server) captureNotes(ctx context.Context, ref string) <-chan inspect.Note {
+	out := make(chan inspect.Note, 256)
+	var events chan *trace.Event // nil without tracing: never ready
+	if s.Tracer != nil {
+		events = s.Tracer.Subscribe()
+	}
+	changes := s.Faults.Subscribe()
+	go func() {
+		forwardNotes(ctx, ref, events, changes, out)
+		if events != nil {
+			s.Tracer.Unsubscribe(events)
+		}
+		s.Faults.Unsubscribe(changes)
+	}()
+	return out
+}
+
+// forwardNotes sends the events and fault changes of pod ref to out until
+// ctx is done.
+func forwardNotes(
+	ctx context.Context, ref string, events <-chan *trace.Event, changes <-chan fault.Change,
+	out chan<- inspect.Note,
+) {
+	for {
+		var n inspect.Note
+		select {
+		case <-ctx.Done():
+			return
+		case e := <-events:
+			if e.Pod != ref {
+				continue
+			}
+			n = eventNote(e)
+		case c := <-changes:
+			if !slices.Contains(c.Pods, ref) {
+				continue
+			}
+			n = faultNote(c, ref)
+		}
+		select {
+		case out <- n:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// eventNote is a TCP event as a note, e.g. MESSAGE "connect tcp
+// 10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms" with TELETAP_* fields.
+func eventNote(e *trace.Event) inspect.Note {
+	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: addrPort(e.Src), Dst: addrPort(e.Dst)}
+	msg := e.Type
+	if e.Proto != "" {
+		msg += " " + e.Proto
+	}
+	msg += " " + addrText(e.Src) + " -> " + addrText(e.Dst)
+	detail := e.State
+	switch e.Type {
+	case "connect":
+		detail = strconv.FormatFloat(e.ConnectMs, 'f', 1, 64) + " ms"
+	case "state":
+		detail = e.OldState + " -> " + e.State
+	case "drop":
+		detail = e.Reason
+	}
+	if detail != "" {
+		msg += ": " + detail
+	}
+	n.Message = msg
+	add := func(name, v string) {
+		if v != "" {
+			n.Fields = append(n.Fields, pcapng.Field{Name: "TELETAP_" + name, Value: v})
+		}
+	}
+	add("TYPE", e.Type)
+	add("PROTO", e.Proto)
+	add("SRC", addrText(e.Src))
+	add("DST", addrText(e.Dst))
+	add("STATE", e.State)
+	add("OLD_STATE", e.OldState)
+	if e.Type == "connect" {
+		add("CONNECT_MS", strconv.FormatFloat(e.ConnectMs, 'f', 3, 64))
+	}
+	add("REASON", e.Reason)
+	return n
+}
+
+// faultNote is a fault change as a note, e.g. MESSAGE "fault slow
+// installed: netem delay 50ms; egress; installed egress eth0".
+func faultNote(c fault.Change, ref string) inspect.Note {
+	return inspect.Note{
+		Time:    c.Time,
+		Message: "fault " + c.Fault.Name + " " + c.Kind + ": " + faultDetail(c.Fault, ref),
+		Fields: []pcapng.Field{
+			{Name: "TELETAP_TYPE", Value: "fault"},
+			{Name: "TELETAP_FAULT", Value: c.Fault.Name},
+			{Name: "TELETAP_CHANGE", Value: c.Kind},
+		},
+	}
+}
+
+// addrText is ip:port ([ip]:port for IPv6), the IP alone without a port, "*"
+// if unknown.
+func addrText(a *netinfo.Addr) string {
+	if a == nil {
+		return "*"
+	}
+	if a.Port == 0 {
+		return a.IP
+	}
+	return net.JoinHostPort(a.IP, strconv.Itoa(int(a.Port)))
+}
+
+func addrPort(a *netinfo.Addr) netip.AddrPort {
+	if a == nil {
+		return netip.AddrPort{}
+	}
+	ip, err := netip.ParseAddr(a.IP)
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip.Unmap(), a.Port)
 }
 
 // captureCounters are the fault and tracer counters of one pod, read at the
@@ -322,22 +465,28 @@ func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
 func faultLines(all []*fault.Fault, ref string) []string {
 	var lines []string
 	for _, f := range podFaults(all, ref) {
-		line := "fault " + f.Name + ": " + f.Summary()
-		var where []string
-		for _, in := range f.Status.Installs {
-			if in.Pod == ref {
-				where = append(where, in.Direction+" "+in.Interface)
-			}
-		}
-		if len(where) > 0 {
-			line += "; installed " + strings.Join(where, ", ")
-		}
-		if f.Status.Error != "" {
-			line += "; error: " + f.Status.Error
-		}
-		lines = append(lines, line)
+		lines = append(lines, "fault "+f.Name+": "+faultDetail(f, ref))
 	}
 	return lines
+}
+
+// faultDetail is the fault's spec summary, where it is installed on the pod
+// and its error, if any.
+func faultDetail(f *fault.Fault, ref string) string {
+	line := f.Summary()
+	var where []string
+	for _, in := range f.Status.Installs {
+		if in.Pod == ref {
+			where = append(where, in.Direction+" "+in.Interface)
+		}
+	}
+	if len(where) > 0 {
+		line += "; installed " + strings.Join(where, ", ")
+	}
+	if f.Status.Error != "" {
+		line += "; error: " + f.Status.Error
+	}
+	return line
 }
 
 // faultCounters are the counters of the faults affecting the pod, one group

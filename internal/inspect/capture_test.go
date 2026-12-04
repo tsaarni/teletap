@@ -3,6 +3,7 @@ package inspect
 import (
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"testing"
 
 	"teletap/internal/pods"
@@ -148,6 +149,53 @@ func TestFilterMatch(t *testing.T) {
 			f := newFilter(t, tt.peers, tt.ports, tt.proto)
 			if got := f.match(tt.pkt); got != tt.want {
 				t.Errorf("match = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFilterNote(t *testing.T) {
+	ap := netip.MustParseAddrPort
+	conn := Note{Proto: "tcp", Src: ap("10.0.0.1:40000"), Dst: ap("10.0.0.2:80")}
+	v6conn := Note{Proto: "tcp", Src: ap("[fd00::1]:80"), Dst: ap("[fd00::2]:5000")}
+	noDst := Note{Proto: "tcp", Src: ap("10.0.0.1:40000")} // e.g. not connected yet
+	udpConn := Note{Proto: "udp", Src: ap("10.0.0.1:53"), Dst: ap("10.0.0.2:40000")}
+	sctp := Note{Proto: "sctp", Src: ap("10.0.0.1:80"), Dst: ap("10.0.0.2:80")}
+	faultChange := Note{Message: "fault slow installed"}
+
+	tests := []struct {
+		name  string
+		peers []string
+		ports []uint16
+		proto string
+		n     Note
+		want  bool
+	}{
+		{"no filter", nil, nil, "", conn, true},
+		{"no filter, no flow", nil, nil, "", faultChange, true},
+		{"no flow always kept", []string{"10.9.9.9/32"}, []uint16{1}, "udp", faultChange, true},
+		{"port match (dst)", nil, []uint16{80}, "", conn, true},
+		{"port match (src)", nil, []uint16{40000}, "", conn, true},
+		{"port mismatch", nil, []uint16{443}, "", conn, false},
+		{"proto match", nil, nil, "tcp", conn, true},
+		{"proto mismatch", nil, nil, "udp", conn, false},
+		{"udp port match", nil, []uint16{53}, "udp", udpConn, true},
+		{"peer match", []string{"10.0.0.2/32"}, nil, "", conn, true},
+		{"peer match own end", []string{"10.0.0.0/24"}, nil, "", conn, true},
+		{"peer mismatch", []string{"10.9.9.9/32"}, nil, "", conn, false},
+		{"peer v6 match", []string{"fd00::2/128"}, []uint16{80}, "tcp", v6conn, true},
+		{"peer v6 mismatch", []string{"fd00::9/128"}, nil, "", v6conn, false},
+		{"unknown dst, peer on src", []string{"10.0.0.1/32"}, nil, "", noDst, true},
+		{"unknown dst, other peer", []string{"10.0.0.2/32"}, nil, "", noDst, false},
+		{"other proto, no filter", nil, nil, "", sctp, true},
+		{"other proto, ports: no ports known", nil, []uint16{80}, "", sctp, false},
+		{"other proto, proto filter", nil, nil, "tcp", sctp, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFilter(t, tt.peers, tt.ports, tt.proto)
+			if got := f.matchNote(&tt.n); got != tt.want {
+				t.Errorf("matchNote = %v, want %v", got, tt.want)
 			}
 		})
 	}

@@ -22,6 +22,7 @@ import (
 type encoder interface {
 	begin() error
 	packet(p *packet) error
+	note(n *Note) error                       // an event between the packets, if it passes the filter
 	stats(st *streamStats) error              // periodic interface statistics
 	end(st *streamStats, reason string) error // final statistics, with why the capture stopped
 }
@@ -51,7 +52,8 @@ func (e *pcapEncoder) begin() error {
 	return err
 }
 
-// Legacy pcap has no place for statistics.
+// Legacy pcap has no place for events or statistics.
+func (e *pcapEncoder) note(*Note) error               { return nil }
 func (e *pcapEncoder) stats(*streamStats) error       { return nil }
 func (e *pcapEncoder) end(*streamStats, string) error { return nil }
 
@@ -162,6 +164,15 @@ func (e *pcapngEncoder) packet(p *packet) error {
 	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, opts...)
 }
 
+// note writes n as a systemd journal entry: MESSAGE, then n's fields.
+func (e *pcapngEncoder) note(n *Note) error {
+	if !e.f.matchNote(n) {
+		return nil
+	}
+	fields := append([]pcapng.Field{{Name: "MESSAGE", Value: n.Message}}, n.Fields...)
+	return e.w.Journal(n.Time, fields...)
+}
+
 func (e *pcapngEncoder) stats(st *streamStats) error {
 	now := time.Now()
 	return e.w.Stats(e.ifc, now, statsOptions(st, now)...)
@@ -246,7 +257,31 @@ func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	if c := clockComment(); c != "" {
 		opts = append(opts, pcapng.Comment(c))
 	}
+	for _, c := range notesComments(m) {
+		opts = append(opts, pcapng.Comment(c))
+	}
 	return append(opts, pcapng.Comment(readerNote))
+}
+
+// notesComments tell where the events are, or why there are none.
+func notesComments(m Meta) []string {
+	var out []string
+	if m.EventsError != "" {
+		out = append(out, "TCP events: not recorded, tracing is unavailable: "+m.EventsError)
+	}
+	if m.Notes == nil {
+		return out
+	}
+	if m.EventsError != "" {
+		return append(out, "Fault changes during the capture are systemd journal entries "+
+			"between the packets (Wireshark display filter: systemd_journal).")
+	}
+	return append(out, "TCP events (connects, state changes, retransmits, resets, kernel drops) "+
+		"matching the filter and fault changes during the capture are systemd journal entries "+
+		"between the packets (Wireshark display filter: systemd_journal). Event times are "+
+		"the kernel's monotonic clock, converted to wall clock when teletap started, and packet "+
+		"times the realtime clock: expect small skew. Events are written as they arrive, so "+
+		"they can be slightly out of order with the packets.")
 }
 
 // podComment describes the pod in one line.

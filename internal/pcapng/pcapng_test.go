@@ -142,6 +142,22 @@ func TestNamesEmpty(t *testing.T) {
 	check(t, buf.Bytes(), unhex(t, `04000000 10000000 00000000 10000000`))
 }
 
+func TestJournal(t *testing.T) {
+	var buf bytes.Buffer
+	err := NewWriter(&buf).Journal(time.UnixMicro(12).Add(999), // below 1 µs: cut
+		Field{"MESSAGE", "hi"}, Field{"X", "a\nb"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, buf.Bytes(), unhex(t, `
+		09000000 40000000  // type 9, length 64
+		5f5f5245414c54494d455f54494d455354414d503d31320a  // __REALTIME_TIMESTAMP=12\n
+		4d4553534147453d68690a  // MESSAGE=hi\n
+		580a 0300000000000000 610a620a  // X\n, length 3, a\nb\n: binary form
+		000000  // padding
+		40000000`))
+}
+
 func TestOptionPadding(t *testing.T) {
 	for n := range 9 {
 		b := appendOptions(nil, []Option{{1, bytes.Repeat([]byte{'x'}, n)}})
@@ -274,7 +290,8 @@ func TestOneWritePerBlock(t *testing.T) {
 	w.Packet(0, time.Now(), make([]byte, 100), 100)
 	w.Stats(0, time.Now(), Uint64(IsbIfRecv, 1))
 	w.Names(NameRecord{netip.MustParseAddr("10.0.0.1"), "a.b.pod"})
-	if c.n != 5 {
-		t.Errorf("%d writes for 5 blocks", c.n)
+	w.Journal(time.Now(), Field{"MESSAGE", "x"})
+	if c.n != 6 {
+		t.Errorf("%d writes for 6 blocks", c.n)
 	}
 }

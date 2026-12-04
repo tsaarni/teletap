@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"teletap/internal/netns"
+	"teletap/internal/pcapng"
 	"teletap/internal/pods"
 )
 
@@ -104,6 +105,25 @@ type Meta struct {
 	// tracer). It is called at the start and at the end of the capture; the
 	// changes go into the final statistics block.
 	Counters func() []CounterGroup
+	// Notes, if not nil, are TCP events and fault changes of the pod, written
+	// between the packets as they arrive (pcapng only) if they pass the
+	// filter. Read by the writer until the capture ends.
+	Notes <-chan Note
+	// EventsError, if set, is why TCP events are not in the capture.
+	EventsError string
+}
+
+// Note is an event written into a pcapng capture between the packets, as a
+// systemd journal entry.
+type Note struct {
+	Time    time.Time
+	Message string         // one line, the journal entry's MESSAGE
+	Fields  []pcapng.Field // more journal fields, e.g. TELETAP_TYPE
+	// Proto, Src and Dst are the connection the note is about, for the
+	// capture's filter; Proto "" if none (always written). Unknown addresses
+	// are the zero AddrPort, unknown ports 0.
+	Proto    string
+	Src, Dst netip.AddrPort
 }
 
 // packet is one packet read from the socket.
@@ -295,20 +315,18 @@ type Filter struct {
 // mt.Ports (either end) and the protocol (tcp, udp, icmp, icmp6 or empty).
 func NewFilter(mt pods.Match, proto string) (*Filter, error) {
 	f := &Filter{mt: mt}
-	switch proto {
-	case "tcp":
-		f.proto = unix.IPPROTO_TCP
-	case "udp":
-		f.proto = unix.IPPROTO_UDP
-	case "icmp":
-		f.proto = unix.IPPROTO_ICMP
-	case "icmp6":
-		f.proto = unix.IPPROTO_ICMPV6
-	case "":
-	default:
-		return nil, fmt.Errorf("invalid proto %q", proto)
+	if proto != "" {
+		var ok bool
+		if f.proto, ok = protoNumbers[proto]; !ok {
+			return nil, fmt.Errorf("invalid proto %q", proto)
+		}
 	}
 	return f, nil
+}
+
+// protoNumbers are the protocols a filter selects by name.
+var protoNumbers = map[string]uint8{
+	"tcp": unix.IPPROTO_TCP, "udp": unix.IPPROTO_UDP, "icmp": unix.IPPROTO_ICMP, "icmp6": unix.IPPROTO_ICMPV6,
 }
 
 func (f *Filter) match(pkt []byte) bool {
@@ -333,22 +351,35 @@ func (f *Filter) match(pkt []byte) bool {
 			}
 		}
 	}
+	var sport, dport uint16
+	hasPorts := (proto == unix.IPPROTO_TCP || proto == unix.IPPROTO_UDP) && len(l4) >= 4
+	if hasPorts {
+		sport, dport = binary.BigEndian.Uint16(l4[0:]), binary.BigEndian.Uint16(l4[2:])
+	}
+	return f.matchFlow(proto, src, dst, hasPorts, sport, dport)
+}
+
+// matchFlow applies the filter to a packet's or event's protocol, addresses
+// and, if hasPorts (TCP and UDP), ports.
+func (f *Filter) matchFlow(proto uint8, src, dst net.IP, hasPorts bool, sport, dport uint16) bool {
 	if f.proto != 0 && proto != f.proto {
 		return false
 	}
 	if !f.mt.MatchesAddr(src) && !f.mt.MatchesAddr(dst) {
 		return false
 	}
-	if len(f.mt.Ports) > 0 {
-		if (proto != unix.IPPROTO_TCP && proto != unix.IPPROTO_UDP) || len(l4) < 4 {
-			return false
-		}
-		sport, dport := binary.BigEndian.Uint16(l4[0:]), binary.BigEndian.Uint16(l4[2:])
-		if !f.mt.MatchesPorts(sport, dport) {
-			return false
-		}
+	return len(f.mt.Ports) == 0 || hasPorts && f.mt.MatchesPorts(sport, dport)
+}
+
+// matchNote applies the filter to a note's connection. Notes without one
+// (fault changes) always pass.
+func (f *Filter) matchNote(n *Note) bool {
+	if n.Proto == "" {
+		return true
 	}
-	return true
+	proto := protoNumbers[n.Proto] // others: 0, which no proto filter selects
+	hasPorts := proto == unix.IPPROTO_TCP || proto == unix.IPPROTO_UDP
+	return f.matchFlow(proto, n.Src.Addr().AsSlice(), n.Dst.Addr().AsSlice(), hasPorts, n.Src.Port(), n.Dst.Port())
 }
 
 // keepsICMPErrors tells whether ICMP errors are matched by the packet they

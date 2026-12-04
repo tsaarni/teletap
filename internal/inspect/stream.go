@@ -21,8 +21,10 @@ import (
 //     PACKET_STATISTICS every statsEvery (checked after each packet and on
 //     the read timeout) and after a user drop. Drops not yet reported, kernel
 //     and user, go with the next queued packet (epb_dropcount).
-//   - The writer encodes and writes queued packets, and interface statistics
-//     every isbEvery. A write error stops the reader.
+//   - The writer encodes and writes queued packets, notes (Meta.Notes: TCP
+//     events, fault changes) as they arrive and interface statistics every
+//     isbEvery. It is the only writer to the client. A write error stops the
+//     reader.
 //
 // When the reader stops (ctx done, count packets queued, a read error) it
 // closes the queue; the writer writes what is left and returns, and the final
@@ -114,7 +116,7 @@ func (c *Capture) stream(
 	rctx, stop := context.WithCancel(ctx)
 	defer stop()
 	werr := make(chan error, 1)
-	go func() { werr <- writeLoop(q, enc, flush, st, tn.isbEvery, stop) }()
+	go func() { werr <- writeLoop(q, o.Meta.Notes, enc, flush, st, tn.isbEvery, stop) }()
 	reason, err := readLoop(rctx, src, q, f, o, st, tn.statsEvery)
 	close(q.ch)
 	wErr := <-werr // the writer has written what was queued
@@ -215,11 +217,12 @@ func readLoop(
 	}
 }
 
-// writeLoop writes queued packets, and statistics every isbEvery, until the
-// queue is closed and empty. On a write error it stops the reader and
-// returns the error.
+// writeLoop writes queued packets, notes as they arrive and statistics every
+// isbEvery, until the queue is closed and empty. On a write error it stops
+// the reader and returns the error. notes may be nil.
 func writeLoop(
-	q *queue, enc encoder, flush func(), st *streamStats, isbEvery time.Duration, stop func(),
+	q *queue, notes <-chan Note, enc encoder, flush func(), st *streamStats, isbEvery time.Duration,
+	stop func(),
 ) error {
 	tick := time.NewTicker(isbEvery)
 	defer tick.Stop()
@@ -234,6 +237,8 @@ func writeLoop(
 			if err = enc.packet(p); err == nil {
 				st.written.Add(1)
 			}
+		case n := <-notes:
+			err = enc.note(&n)
 		case <-tick.C:
 			err = enc.stats(st)
 		}

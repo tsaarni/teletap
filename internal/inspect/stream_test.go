@@ -125,6 +125,7 @@ func TestQueuePush(t *testing.T) {
 type ngBlock struct {
 	typ  uint32
 	opts map[uint16][][]byte
+	body []byte // systemd journal entries only
 }
 
 func (b ngBlock) u64(code uint16) uint64 {
@@ -156,6 +157,9 @@ func readNg(t *testing.T, b []byte) []ngBlock {
 			fixed = 20 + (int(binary.LittleEndian.Uint32(body[12:]))+3)/4*4
 		}
 		blk := ngBlock{typ: typ, opts: map[uint16][][]byte{}}
+		if typ == 9 { // no options
+			blk.body, body = body, nil
+		}
 		for o := body[fixed:]; len(o) >= 4; {
 			code, l := binary.LittleEndian.Uint16(o), int(binary.LittleEndian.Uint16(o[2:]))
 			if code == 0 {
@@ -505,6 +509,116 @@ func TestOffloadComment(t *testing.T) {
 		}
 		if csum := strings.Contains(got, "bad"); csum != strings.Contains(tc.want, "tx-csum") {
 			t.Errorf("%+v: checksum note %v", tc.ifc, csum)
+		}
+	}
+}
+
+// TestStreamNotes: notes are written between the packets as they arrive, if
+// they pass the filter; legacy pcap gets none.
+func TestStreamNotes(t *testing.T) {
+	ap := netip.MustParseAddrPort
+	ts := time.UnixMicro(1_000_002)
+	in := []Note{
+		{Time: ts, Message: "fault slow installed: netem delay 50ms; egress",
+			Fields: []pcapng.Field{{Name: "TELETAP_TYPE", Value: "fault"}}},
+		{Time: ts, Message: "retransmit tcp 10.0.0.1:1234 -> 10.0.0.2:80", Proto: "tcp",
+			Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:80")},
+		{Time: ts, Message: "port 22: filtered out", Proto: "tcp", Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:22")},
+	}
+	notes := make(chan Note) // unbuffered: a send returns when the writer has it
+	w := &testWriter{}
+	written := func() int { w.mu.Lock(); defer w.mu.Unlock(); return w.n }
+	waitWritten := func(n int) {
+		for deadline := time.Now().Add(5 * time.Second); written() < n; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d writes, want %d", written(), n)
+			}
+		}
+	}
+	// Before packet i (i = 1..3), packet i-1 is written, then note i-1 is.
+	// Writes so far: SHB, IDB, i packets and the notes kept.
+	kept := 0
+	src := &fakeSource{pkts: [][]byte{frame(80, 100)}, loop: true}
+	src.before = func(i int) {
+		if i == 0 || i > len(in) {
+			return
+		}
+		waitWritten(2 + i + kept)
+		notes <- in[i-1]
+		if in[i-1].Proto == "" || in[i-1].Dst.Port() == 80 {
+			kept++
+		}
+		waitWritten(2 + i + kept)
+	}
+	o := StreamOptions{Count: 4, Meta: Meta{Notes: notes}}
+	var got []string
+	for _, b := range runStream(t, context.Background(), src, w, o, fast) {
+		switch b.typ {
+		case 9:
+			body := strings.TrimRight(string(b.body), "\x00") // padding
+			got = append(got, strings.ReplaceAll(body, "\n", "|"))
+		default:
+			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB"}[b.typ])
+		}
+	}
+	want := []string{
+		"SHB", "IDB", "EPB",
+		"__REALTIME_TIMESTAMP=1000002|MESSAGE=fault slow installed: netem delay 50ms; egress|TELETAP_TYPE=fault|",
+		"EPB",
+		"__REALTIME_TIMESTAMP=1000002|MESSAGE=retransmit tcp 10.0.0.1:1234 -> 10.0.0.2:80|",
+		"EPB", "EPB", "ISB",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("blocks\n%q\nwant\n%q", got, want)
+	}
+
+	// Legacy pcap: packets only.
+	notes = make(chan Note, len(in))
+	for _, n := range in {
+		notes <- n
+	}
+	w = &testWriter{}
+	o = StreamOptions{Format: FormatPcap, Count: 2, Meta: Meta{Notes: notes}}
+	runStream(t, context.Background(), &fakeSource{pkts: [][]byte{frame(80, 100)}, loop: true}, w, o, fast)
+	if w.buf.Len() != 24+2*(16+100) {
+		t.Errorf("pcap: %d bytes", w.buf.Len())
+	}
+}
+
+// TestNotesComments: the SHB says where events are, or why there are none.
+func TestNotesComments(t *testing.T) {
+	notes := make(chan Note)
+	for _, tc := range []struct {
+		m    Meta
+		want []string
+	}{
+		{Meta{}, nil},
+		{Meta{Notes: notes}, []string{"TCP events (connects"}},
+		{Meta{Notes: notes, EventsError: "no BTF"}, []string{
+			"TCP events: not recorded, tracing is unavailable: no BTF", "Fault changes during the capture"}},
+	} {
+		var b bytes.Buffer
+		enc := newEncoder(&b, testCapture(), port80, StreamOptions{Snaplen: 100, Meta: tc.m})
+		if err := enc.begin(); err != nil {
+			t.Fatal(err)
+		}
+		cs := readNg(t, b.Bytes())[0].comments()
+		var got []string
+		for _, c := range cs {
+			if strings.Contains(c, "TCP events") || strings.Contains(c, "Fault changes") {
+				got = append(got, c)
+			}
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%+v: comments %q", tc.m, got)
+		}
+		for i, w := range tc.want {
+			if !strings.Contains(got[i], w) {
+				t.Errorf("%+v: comment %q, want %q", tc.m, got[i], w)
+			}
+		}
+		if skew := strings.Contains(strings.Join(got, " "), "skew"); skew != (tc.m.Notes != nil && tc.m.EventsError == "") {
+			t.Errorf("%+v: clock skew note %v", tc.m, skew)
 		}
 	}
 }

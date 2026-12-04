@@ -50,6 +50,24 @@ type Manager struct {
 	nextID  uint32
 	fin     map[string]*finState // fault -> connections of a close="fin" fault
 	trigger chan struct{}
+	pending []pendingChange // since the last reconcile, sent at its end
+
+	subMu sync.Mutex
+	subs  map[chan Change]struct{}
+}
+
+// Change is a fault installed (created), updated, removed or expired.
+type Change struct {
+	Time  time.Time
+	Kind  string   // installed, updated, removed, expired
+	Fault *Fault   // after the change; as it was for removed and expired
+	Pods  []string // the local pods it affected before or affects after the change
+}
+
+// pendingChange is a change waiting for the reconcile that resolves its pods.
+type pendingChange struct {
+	Change
+	name string
 }
 
 // New returns a fault manager. onPods, if not nil, is called with the local
@@ -64,6 +82,73 @@ func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 		redir:   map[string]*redirPod{},
 		fin:     map[string]*finState{},
 		trigger: make(chan struct{}, 1),
+		subs:    map[chan Change]struct{}{},
+	}
+}
+
+// Subscribe returns a channel receiving fault changes, sent after the
+// reconcile that applies them. Changes are dropped for a subscriber that
+// falls behind, so it can't stall the manager.
+func (m *Manager) Subscribe() chan Change {
+	ch := make(chan Change, 64)
+	m.subMu.Lock()
+	m.subs[ch] = struct{}{}
+	m.subMu.Unlock()
+	return ch
+}
+
+func (m *Manager) Unsubscribe(ch chan Change) {
+	m.subMu.Lock()
+	delete(m.subs, ch)
+	m.subMu.Unlock()
+}
+
+func (m *Manager) subscribed() bool {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	return len(m.subs) > 0
+}
+
+// changed records a change of fault name, to be sent after the next
+// reconcile. Called with m.mu held, before the change is made.
+func (m *Manager) changed(kind, name string) {
+	e := m.faults[name]
+	if e == nil || !m.subscribed() {
+		return
+	}
+	c := pendingChange{Change: Change{Time: time.Now(), Kind: kind, Pods: slices.Clone(e.status.Pods)}, name: name}
+	if kind == "removed" || kind == "expired" {
+		c.Fault = m.view(e)
+	}
+	m.pending = append(m.pending, c)
+}
+
+// notify sends the pending changes, with installed and updated faults as they
+// are now. Called with m.mu held, after reconcile.
+func (m *Manager) notify() {
+	pending := m.pending
+	m.pending = nil
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	for _, c := range pending {
+		if c.Fault == nil {
+			e := m.faults[c.name]
+			if e == nil {
+				continue // removed again since
+			}
+			c.Fault = m.view(e)
+			for _, p := range c.Fault.Status.Pods {
+				if !slices.Contains(c.Pods, p) {
+					c.Pods = append(c.Pods, p)
+				}
+			}
+		}
+		for ch := range m.subs {
+			select {
+			case ch <- c.Change:
+			default: // slow subscriber: drop rather than block
+			}
+		}
 	}
 }
 
@@ -217,7 +302,7 @@ func (m *Manager) Replace(specs []Spec) ([]*Fault, error) {
 	defer m.mu.Unlock()
 	for _, name := range slices.Clone(m.order) {
 		if !names[name] {
-			m.remove(name)
+			m.remove(name, "removed")
 		}
 	}
 	m.order = nil
@@ -239,7 +324,7 @@ func (m *Manager) Clear() []*Fault {
 	defer m.mu.Unlock()
 	removed := m.viewAll()
 	for _, name := range slices.Clone(m.order) {
-		m.remove(name)
+		m.remove(name, "removed")
 	}
 	slog.Info("faults cleared")
 	m.reconcile()
@@ -252,6 +337,9 @@ func (m *Manager) set(spec Spec) error {
 		if !ok {
 			e = &faultEntry{created: time.Now()}
 			m.faults[spec.Name] = e
+			m.changed("installed", spec.Name)
+		} else {
+			m.changed("updated", spec.Name)
 		}
 		m.nextID++
 		e.id = m.nextID // counting starts over
@@ -282,13 +370,14 @@ func (m *Manager) Delete(name string) (*Fault, bool) {
 		return nil, false
 	}
 	v := m.view(e)
-	m.remove(name)
+	m.remove(name, "removed")
 	slog.Info("fault deleted", "fault", name)
 	m.reconcile()
 	return v, true
 }
 
-func (m *Manager) remove(name string) {
+func (m *Manager) remove(name, kind string) {
+	m.changed(kind, name)
 	delete(m.faults, name)
 	m.order = slices.DeleteFunc(m.order, func(n string) bool { return n == name })
 }
@@ -361,7 +450,7 @@ func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, name := range slices.Clone(m.order) {
-		m.remove(name)
+		m.remove(name, "removed")
 	}
 	m.reconcile()
 }
@@ -371,12 +460,13 @@ func (m *Manager) Shutdown() {
 func (m *Manager) reconcile() {
 	ctx, cancel := ctxTimeout()
 	defer cancel()
+	defer m.notify()
 
 	now := time.Now()
 	for _, name := range slices.Clone(m.order) {
 		if e := m.faults[name]; e.expires != nil && now.After(*e.expires) {
 			slog.Info("fault expired", "fault", name)
-			m.remove(name)
+			m.remove(name, "expired")
 		}
 	}
 	m.syncWatches(ctx)
