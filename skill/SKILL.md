@@ -20,6 +20,7 @@ api()                                   # the driver API, one line per call; det
 tt = Teletap("kind-teletap")            # kubectl context; port-forwards to every node's teletap
 tt.info()                               # nodes: version, kernel, tracing available
 tt.pods("demo")
+tt.services("demo")                     # ClusterIPs, endpoints, ports
 EOF
 ```
 

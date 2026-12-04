@@ -5,6 +5,7 @@
 //	GET    /                node, version, kernel, features
 //	GET    /openapi.yaml    this API in OpenAPI (openapi.yaml)
 //	GET    /pods            pods on this node
+//	GET    /services        Kubernetes Services (ClusterIPs, endpoints, ports)
 //	GET    /faults          faults in order, with status on this node
 //	PUT    /faults          replace all faults (ordered list of specs)
 //	DELETE /faults          remove all faults, returns them
@@ -74,6 +75,7 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 		"GET /{$}":              s.info,
 		"GET /openapi.yaml":     serveOpenAPI,
 		"GET /pods":             s.listPods,
+		"GET /services":         s.listServices,
 		"GET /faults":           s.listFaults,
 		"PUT /faults":           s.replaceFaults,
 		"DELETE /faults":        s.clearFaults,
@@ -126,6 +128,19 @@ func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, ps)
+}
+
+func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
+	svcs, err := s.Pods.Services(r.Context(), r.URL.Query().Get("namespace"))
+	if err != nil {
+		code := 500
+		if errors.Is(err, pods.ErrKubeUnavailable) {
+			code = 501
+		}
+		writeErr(w, code, err)
+		return
+	}
+	writeJSON(w, 200, svcs)
 }
 
 func (s *Server) listFaults(w http.ResponseWriter, r *http.Request) {

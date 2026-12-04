@@ -22,6 +22,9 @@ import (
 // on other nodes.
 var ErrNoMatch = errors.New("no matching pod on this node")
 
+// ErrKubeUnavailable means teletap is running without Kubernetes API access.
+var ErrKubeUnavailable = errors.New("kubernetes API unavailable")
+
 // Pod is a pod sandbox running on this node.
 type Pod struct {
 	Namespace   string            `json:"namespace"`
@@ -46,6 +49,15 @@ type Resolver struct {
 
 func NewResolver(node string, cri runtimeapi.RuntimeServiceClient, kube *KubeClient) *Resolver {
 	return &Resolver{Node: node, cri: cri, kube: kube}
+}
+
+// Services returns Kubernetes Services (optionally filtered to one namespace)
+// with their ClusterIPs, endpoint addresses, and port mappings.
+func (r *Resolver) Services(ctx context.Context, namespace string) ([]Service, error) {
+	if r.kube == nil {
+		return nil, ErrKubeUnavailable
+	}
+	return r.kube.listServices(ctx, namespace)
 }
 
 // List returns the ready pod sandboxes on this node.

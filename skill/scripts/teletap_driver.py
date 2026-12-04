@@ -117,6 +117,13 @@ POD_COLUMNS: tuple[Column, ...] = (
     ("IP", lambda p: "host network" if p["host_network"] else ",".join(p["ips"])),
     ("LABELS", lambda p: ",".join(f"{k}={v}" for k, v in sorted(p["labels"].items()))),
 )
+SERVICE_COLUMNS: tuple[Column, ...] = (
+    ("SERVICE", lambda s: f"{s['namespace']}/{s['name']}"),
+    ("TYPE", "type"),
+    ("CLUSTER_IP", "cluster_ips"),
+    ("PORTS", lambda s: _svc_ports(s["ports"])),
+    ("ENDPOINTS", "endpoints"),
+)
 SOCKET_COLUMNS: tuple[Column, ...] = (
     ("COMMAND", "command"), ("PID", "pid"), ("FD", "fd"), ("POD", "pod"),
     ("CONTAINER", "container"), ("PROTO", "proto"), ("LOCAL", lambda r: _addr(r["local"])),
@@ -163,6 +170,15 @@ def _nat(r: dict) -> str:
 
 def _drops(drops: dict[str, int]) -> str:
     return ",".join(f"{k}={v}" for k, v in sorted(drops.items(), key=lambda kv: -kv[1]))
+
+
+def _svc_ports(ports: list[dict]) -> str:
+    parts = []
+    for p in ports:
+        tp = p.get("target_port")
+        spec = f"{p['port']}->{tp}" if tp and tp != p["port"] else str(p["port"])
+        parts.append(f"{spec}/{p.get('protocol', 'tcp')}")
+    return ",".join(parts) or "-"
 
 
 KILL_COLUMNS: tuple[Column, ...] = (
@@ -409,6 +425,14 @@ class Teletap:
             self._connect()  # port-forward broke, e.g. teletap was redeployed: retry once
             return all_nodes()
 
+    def _one(self, method: str, path: str, body: Any = None, params: Any = None) -> Any:
+        """Send a cluster-wide request to one node, reconnecting once if the tunnel dropped."""
+        try:
+            return self.nodes[0].json(method, path, body, params)
+        except _ConnectionLost:
+            self._connect()
+            return self.nodes[0].json(method, path, body, params)
+
     def _rows(self, method: str, path: str, body: Any = None, params: Any = None) -> list:
         """Rows of all nodes, each with its "node"."""
         return [dict(r, node=n.name) for n, rs in self._each(method, path, body, params)
@@ -442,6 +466,12 @@ class Teletap:
         rows = self._rows("GET", "/pods")
         rows = [p for p in rows if namespace is None or p["namespace"] == namespace]
         return Table(sorted(rows, key=lambda p: (p["namespace"], p["name"])), POD_COLUMNS)
+
+    def services(self, namespace: str | None = None) -> Table:
+        """Kubernetes Services with ClusterIPs, endpoints, and ports, optionally of one namespace."""
+        params = _params(namespace=namespace) if namespace is not None else None
+        rows = self._one("GET", "/services", params=params)
+        return Table(rows, SERVICE_COLUMNS)
 
     def faults(self) -> Faults:
         """All faults, in order, with status per node: pods, peers, counters, errors."""

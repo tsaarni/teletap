@@ -105,6 +105,29 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/Pod" }
 
+  /services:
+    get:
+      tags: [node]
+      summary: Kubernetes Services
+      description: |
+        Cluster-wide Services with their ClusterIPs, resolved endpoint IPs, and
+        port mappings. Identical on every node.
+      operationId: listServices
+      parameters:
+        - name: namespace
+          in: query
+          description: Filter to Services in this namespace.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Services.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Service" }
+        "501": { $ref: "#/components/responses/Error" }
+
   /faults:
     get:
       tags: [faults]
@@ -513,6 +536,26 @@ components:
           type: string
           description: Node-side interface of the pod's eth0. Ingress faults go here.
         pid: { type: integer }
+
+    Service:
+      type: object
+      properties:
+        namespace: { type: string }
+        name: { type: string }
+        type: { type: string, examples: ["ClusterIP"] }
+        cluster_ips: { type: array, items: { type: string } }
+        endpoints: { type: array, items: { type: string } }
+        ports:
+          type: array
+          items: { $ref: "#/components/schemas/ServicePort" }
+
+    ServicePort:
+      type: object
+      properties:
+        name: { type: string }
+        protocol: { type: string, examples: ["tcp"] }
+        port: { type: integer }
+        target_port: { type: integer }
 
     FaultSpec:
       description: |

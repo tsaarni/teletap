@@ -1,6 +1,7 @@
 package pods
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -175,4 +177,158 @@ func (k *KubeClient) service(ctx context.Context, ns, name string) (*serviceInfo
 		}
 	}
 	return info, nil
+}
+
+// Service is a Kubernetes Service with its ClusterIPs, resolved endpoint IPs,
+// and port mappings.
+type Service struct {
+	Namespace  string        `json:"namespace"`
+	Name       string        `json:"name"`
+	Type       string        `json:"type"`
+	ClusterIPs []string      `json:"cluster_ips"`
+	Endpoints  []string      `json:"endpoints"`
+	Ports      []ServicePort `json:"ports"`
+}
+
+type ServicePort struct {
+	Name       string `json:"name,omitempty"`
+	Protocol   string `json:"protocol"`
+	Port       uint16 `json:"port"`
+	TargetPort uint16 `json:"target_port,omitempty"`
+}
+
+// listServices returns all Services (or those in one namespace) with their
+// ClusterIPs, endpoint addresses, and port mappings.
+func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Service, error) {
+	svcPath := "/api/v1/services"
+	slicePath := "/apis/discovery.k8s.io/v1/endpointslices"
+	if namespace != "" {
+		ns := url.PathEscape(namespace)
+		svcPath = fmt.Sprintf("/api/v1/namespaces/%s/services", ns)
+		slicePath = fmt.Sprintf("/apis/discovery.k8s.io/v1/namespaces/%s/endpointslices", ns)
+	}
+
+	var svcList struct {
+		Items []struct {
+			Metadata struct {
+				Namespace string
+				Name      string
+			}
+			Spec struct {
+				Type       string
+				ClusterIPs []string
+				Ports      []struct {
+					Name       string
+					Protocol   string
+					Port       uint16
+					TargetPort json.RawMessage
+				}
+			}
+		}
+	}
+	if err := k.get(ctx, svcPath, &svcList); err != nil {
+		return nil, err
+	}
+
+	type epSlice struct {
+		Metadata struct {
+			Namespace string
+			Labels    map[string]string
+		}
+		Endpoints []struct{ Addresses []string }
+		Ports     []struct {
+			Name *string
+			Port *uint16
+		}
+	}
+	var sliceList struct{ Items []epSlice }
+	if err := k.get(ctx, slicePath, &sliceList); err != nil {
+		return nil, err
+	}
+
+	type svcKey struct{ ns, name string }
+	bySvc := map[svcKey][]epSlice{}
+	for _, s := range sliceList.Items {
+		if name := s.Metadata.Labels["kubernetes.io/service-name"]; name != "" {
+			key := svcKey{s.Metadata.Namespace, name}
+			bySvc[key] = append(bySvc[key], s)
+		}
+	}
+
+	out := make([]Service, 0, len(svcList.Items))
+	for _, item := range svcList.Items {
+		svc := Service{
+			Namespace:  item.Metadata.Namespace,
+			Name:       item.Metadata.Name,
+			Type:       item.Spec.Type,
+			ClusterIPs: []string{},
+			Endpoints:  []string{},
+			Ports:      []ServicePort{},
+		}
+		for _, ip := range item.Spec.ClusterIPs {
+			if ip != "" && ip != "None" {
+				svc.ClusterIPs = append(svc.ClusterIPs, ip)
+			}
+		}
+
+		eps := bySvc[svcKey{svc.Namespace, svc.Name}]
+		seenEP := map[string]bool{}
+		for _, s := range eps {
+			for _, e := range s.Endpoints {
+				for _, addr := range e.Addresses {
+					if !seenEP[addr] {
+						seenEP[addr] = true
+						svc.Endpoints = append(svc.Endpoints, addr)
+					}
+				}
+			}
+		}
+		slices.Sort(svc.Endpoints)
+
+		for _, sp := range item.Spec.Ports {
+			proto := strings.ToLower(sp.Protocol)
+			if proto == "" {
+				proto = "tcp"
+			}
+			var target uint16
+			for _, s := range eps {
+				for _, ep := range s.Ports {
+					epName := ""
+					if ep.Name != nil {
+						epName = *ep.Name
+					}
+					if ep.Port != nil && epName == sp.Name {
+						target = *ep.Port
+						break
+					}
+				}
+				if target != 0 {
+					break
+				}
+			}
+			if target == 0 {
+				var num uint16
+				if json.Unmarshal(sp.TargetPort, &num) == nil && num != 0 {
+					target = num
+				} else if len(sp.TargetPort) == 0 {
+					target = sp.Port
+				}
+			}
+			svc.Ports = append(svc.Ports, ServicePort{
+				Name:       sp.Name,
+				Protocol:   proto,
+				Port:       sp.Port,
+				TargetPort: target,
+			})
+		}
+		out = append(out, svc)
+	}
+
+	slices.SortFunc(out, func(a, b Service) int {
+		if c := cmp.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out, nil
 }
