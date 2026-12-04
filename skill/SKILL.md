@@ -149,9 +149,14 @@ ev                                   # <Events running: 7 {'drop:QDISC_DROP': 3,
 ev.where(type="drop")                # Table: time, pod, type, src, dst, detail, node
 ev.stop()
 
-cap = tt.pcap("demo/app=client", "/tmp/x.pcap", ports=80, duration=0)  # one pod, on whichever node; 0 = until stop
-cap.stop(); cap.packets().where(flags=lambda f: "S" in f)              # or open the file in wireshark
+cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, on whichever node; 0 = until stop
+cap.stop(); cap.packets().where(flags=lambda f: "S" in f)                # or open the file in wireshark
+cap.packets().where(dir="out")                                           # what the pod sent
+tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
+tt.pcap("demo/app=client", "/tmp/x.pcap", format="pcap")                 # legacy pcap, no metadata
 ```
+
+Captures are pcapng: kernel timestamps (ns), the direction of each packet (`dir` column: `in`/`out`), and the node, pod, request and filter as comments and interface details. See them with `capinfos /tmp/x.pcapng` (or Wireshark: Statistics → Capture File Properties). Filter by direction with `tshark -r /tmp/x.pcapng -Y 'frame.packet_flags_direction == 2'` (2 = outbound, 1 = inbound). No local Wireshark tools: `docker run --rm -v /tmp:/x nicolaka/netshoot capinfos /x/x.pcapng`.
 
 | Event type | Detail |
 |---|---|

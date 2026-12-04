@@ -1,6 +1,7 @@
 // Package api is teletap's REST API, one instance per node. Responses are
-// JSON, /events JSON lines and /pcap pcap. Errors are {"error": "..."} with a
-// 4xx/5xx status. openapi.yaml describes the API in full.
+// JSON, /events JSON lines and /pcap pcapng (or pcap). Errors are
+// {"error": "..."} with a 4xx/5xx status. openapi.yaml describes the API in
+// full.
 //
 //	GET    /                node, version, kernel, features
 //	GET    /openapi.yaml    this API in OpenAPI (openapi.yaml)
@@ -18,7 +19,7 @@
 //	DELETE /conntrack       delete them
 //	GET    /events          stream TCP events and packet drops
 //	GET    /counters        per-pod event and drop totals
-//	GET    /pcap            stream a pcap of one pod's eth0
+//	GET    /pcap            stream a pcapng (or format=pcap) of one pod's eth0
 //
 // Query parameters select the same way everywhere, each repeatable:
 //
@@ -40,6 +41,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -111,14 +113,19 @@ type Features struct {
 }
 
 func (s *Server) info(w http.ResponseWriter, r *http.Request) {
-	var u unix.Utsname
-	unix.Uname(&u)
 	writeJSON(w, 200, Info{
 		Node:     s.Pods.Node,
 		Version:  s.Version,
-		Kernel:   unix.ByteSliceToString(u.Release[:]),
+		Kernel:   kernelRelease(),
 		Features: Features{Tracing: s.Tracer != nil, TracingError: s.TracingError},
 	})
+}
+
+// kernelRelease is the kernel's release, as in uname -r.
+func kernelRelease() string {
+	var u unix.Utsname
+	unix.Uname(&u)
+	return unix.ByteSliceToString(u.Release[:])
 }
 
 func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
@@ -215,9 +222,10 @@ func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, killed)
 }
 
-// pcap streams a pcap of one pod's eth0. pod=SELECTOR must match exactly one
-// pod on this node, 404 if none, as it may be on another node. peers, ports
-// and proto filter the packets. count=N stops after N packets.
+// pcap streams a pcapng (format=pcap: legacy pcap) of one pod's eth0.
+// pod=SELECTOR must match exactly one pod on this node, 404 if none, as it may
+// be on another node. peers, ports and proto filter the packets. count=N stops
+// after N packets, snaplen=N keeps N bytes per packet.
 func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	pod, err := s.Pods.One(r.Context(), q.Get("pod"))
@@ -239,7 +247,24 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	count, _ := strconv.Atoi(q.Get("count"))
+	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen, Meta: inspect.Meta{
+		Node:    s.Pods.Node,
+		Kernel:  kernelRelease(),
+		Version: s.Version,
+		Request: queryText(r.URL.RawQuery),
+	}}
+	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if v := q.Get("snaplen"); v != "" {
+		opts.Snaplen, err = strconv.Atoi(v)
+		if err != nil || opts.Snaplen < 1 || opts.Snaplen > inspect.MaxSnaplen {
+			writeErr(w, 400, fmt.Errorf("invalid snaplen %q: 1..%d", v, inspect.MaxSnaplen))
+			return
+		}
+	}
+	opts.Count, _ = strconv.Atoi(q.Get("count"))
 	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
 	if err != nil {
 		writeErr(w, 400, err)
@@ -252,12 +277,27 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery)
-	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
+	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
+	w.Header().Set("Content-Type", opts.Format.ContentType())
 	w.WriteHeader(200)
-	if err := c.Stream(ctx, w, flusher(w), flt, count); err != nil {
+	if err := c.Stream(ctx, w, flusher(w), flt, opts); err != nil {
 		slog.Error("capture failed", "pod", pod.Ref(), "err", err)
 	}
+}
+
+// queryText is a raw query made readable: unescaped, parameters in their
+// order, separated by spaces.
+func queryText(raw string) string {
+	var parts []string
+	for _, p := range strings.Split(raw, "&") {
+		if u, err := url.QueryUnescape(p); err == nil {
+			p = u
+		}
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // sockets lists the sockets of pods. states=NAME keeps TCP states such as

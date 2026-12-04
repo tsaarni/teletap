@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -16,13 +17,20 @@ import (
 	"teletap/internal/pods"
 )
 
-const snaplen = 65535
-
 // Capture is an AF_PACKET socket on one pod's eth0, opened in the pod's netns.
 // Egress is seen after the netem qdiscs.
 type Capture struct {
-	fd  int
-	pod string
+	fd     int
+	pod    *pods.Pod
+	ifc    Interface
+	RcvBuf int // effective socket receive buffer, bytes
+}
+
+// Interface is the captured interface as seen in the pod's netns.
+type Interface struct {
+	Name  string
+	MAC   net.HardwareAddr
+	Addrs []*net.IPNet
 }
 
 // OpenCapture starts capturing on the pod's eth0.
@@ -31,56 +39,109 @@ func OpenCapture(pod *pods.Pod) (*Capture, error) {
 	if pod.HostNetwork {
 		pid = 0
 	}
-	fd, err := openPacketSocket(pid, "eth0")
-	if err != nil {
+	c := &Capture{pod: pod}
+	var err error
+	if c.fd, c.ifc, err = openPacketSocket(pid, "eth0"); err != nil {
 		return nil, err
 	}
-	return &Capture{fd: fd, pod: pod.Ref()}, nil
+	c.RcvBuf, _ = unix.GetsockoptInt(c.fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	return c, nil
 }
 
 func (c *Capture) Close() { unix.Close(c.fd) }
 
-// Stream writes a pcap of the packets matching f to w until ctx is done or
-// count packets (0 = unlimited) were written. flush, if not nil, is called
+// Format is a capture file format.
+type Format string
+
+const (
+	FormatPcapng Format = "pcapng"
+	FormatPcap   Format = "pcap" // legacy, microsecond timestamps, no metadata
+)
+
+// ParseFormat parses a format name; empty is pcapng.
+func ParseFormat(s string) (Format, error) {
+	switch Format(s) {
+	case "", FormatPcapng:
+		return FormatPcapng, nil
+	case FormatPcap:
+		return FormatPcap, nil
+	}
+	return "", fmt.Errorf("invalid format %q", s)
+}
+
+func (f Format) ContentType() string {
+	if f == FormatPcap {
+		return "application/vnd.tcpdump.pcap"
+	}
+	return "application/x-pcapng"
+}
+
+// MaxSnaplen is the default and largest snaplen.
+const MaxSnaplen = 65535
+
+// StreamOptions are how a capture is written.
+type StreamOptions struct {
+	Format  Format
+	Snaplen int // bytes kept per packet, 1..MaxSnaplen; 0 = MaxSnaplen
+	Count   int // stop after this many packets, 0 = unlimited
+	Meta    Meta
+}
+
+// Meta is context recorded in pcapng headers.
+type Meta struct {
+	Node    string
+	Kernel  string // release, as in uname -r
+	Version string // teletap's
+	Request string // the request's query
+}
+
+// packet is one packet read from the socket.
+type packet struct {
+	ts      time.Time
+	data    []byte // captured, at most snaplen bytes
+	origLen int
+	pkttype uint8 // sll_pkttype: PACKET_HOST, PACKET_OUTGOING, ...
+}
+
+// vlanRoom is space kept before the frame in the read buffer to reinsert a
+// VLAN tag without moving the payload.
+const vlanRoom = 4
+
+// Stream writes the packets matching f to w until ctx is done or o.Count
+// packets were written. flush, if not nil, is called after the header and
 // after each packet.
 func (c *Capture) Stream(
-	ctx context.Context, w io.Writer, flush func(), f *Filter, count int,
+	ctx context.Context, w io.Writer, flush func(), f *Filter, o StreamOptions,
 ) error {
-	if _, err := w.Write(pcapHeader(snaplen)); err != nil {
+	if o.Snaplen <= 0 || o.Snaplen > MaxSnaplen {
+		o.Snaplen = MaxSnaplen
+	}
+	enc := newEncoder(w, c, f, o)
+	if err := enc.begin(); err != nil {
 		return err
 	}
 	if flush != nil {
 		flush()
 	}
-	buf := make([]byte, 256*1024)
-	rec := make([]byte, 16)
+	buf := make([]byte, vlanRoom+o.Snaplen)
+	oob := make([]byte, 256) // SCM_TIMESTAMPNS and PACKET_AUXDATA
 	n, matched := 0, 0
-	defer func() { slog.Info("capture ended", "pod", c.pod, "seen", n, "written", matched) }()
-	for ctx.Err() == nil && (count == 0 || matched < count) {
-		// MSG_TRUNC returns the original length even if larger than buf.
-		size, _, err := unix.Recvfrom(c.fd, buf, unix.MSG_TRUNC)
+	defer func() { slog.Info("capture ended", "pod", c.pod.Ref(), "seen", n, "written", matched) }()
+	for ctx.Err() == nil && (o.Count == 0 || matched < o.Count) {
+		p, err := c.read(buf, oob, o.Snaplen)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 				continue // read timeout: re-check ctx
 			}
-			return fmt.Errorf("recvfrom: %w", err)
+			return fmt.Errorf("recvmsg: %w", err)
 		}
 		n++
-		caplen := min(size, len(buf), snaplen)
-		if !f.match(buf[:min(size, len(buf))]) {
+		if !f.match(p.data) {
 			continue
 		}
 		matched++
-		now := time.Now()
-		binary.LittleEndian.PutUint32(rec[0:], uint32(now.Unix()))
-		binary.LittleEndian.PutUint32(rec[4:], uint32(now.Nanosecond()/1000))
-		binary.LittleEndian.PutUint32(rec[8:], uint32(caplen))
-		binary.LittleEndian.PutUint32(rec[12:], uint32(size))
-		if _, err := w.Write(rec); err != nil {
+		if err := enc.packet(&p); err != nil {
 			return nil // client went away
-		}
-		if _, err := w.Write(buf[:caplen]); err != nil {
-			return nil
 		}
 		if flush != nil {
 			flush()
@@ -89,15 +150,98 @@ func (c *Capture) Stream(
 	return nil
 }
 
+// read reads one packet into buf, which has vlanRoom bytes before snaplen.
+// p.data points into buf.
+func (c *Capture) read(buf, oob []byte, snaplen int) (packet, error) {
+	// The kernel copies at most snaplen bytes; MSG_TRUNC still returns the
+	// original length.
+	n, oobn, _, from, err := unix.Recvmsg(c.fd, buf[vlanRoom:vlanRoom+snaplen], oob, unix.MSG_TRUNC)
+	if err != nil {
+		return packet{}, err
+	}
+	var p packet
+	if ll, ok := from.(*unix.SockaddrLinklayer); ok {
+		p.pkttype = ll.Pkttype
+	}
+	var aux *unix.TpacketAuxdata
+	if p.ts, aux = parseControl(oob[:oobn]); p.ts.IsZero() {
+		p.ts = time.Now()
+	}
+	p.data, p.origLen = withVLAN(buf, min(n, snaplen), n, aux)
+	p.data = p.data[:min(len(p.data), snaplen)] // a reinserted tag may push it over
+	return p, nil
+}
+
+// parseControl returns the kernel timestamp (zero if missing) and the
+// PACKET_AUXDATA (nil if missing) from control messages.
+func parseControl(oob []byte) (time.Time, *unix.TpacketAuxdata) {
+	msgs, _ := unix.ParseSocketControlMessage(oob)
+	var ts time.Time
+	var aux *unix.TpacketAuxdata
+	for _, m := range msgs {
+		switch {
+		case m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_TIMESTAMPNS:
+			if t, ok := decodeStruct[unix.Timespec](m.Data); ok {
+				ts = time.Unix(t.Unix())
+			}
+		case m.Header.Level == unix.SOL_PACKET && m.Header.Type == unix.PACKET_AUXDATA:
+			if a, ok := decodeStruct[unix.TpacketAuxdata](m.Data); ok {
+				aux = &a
+			}
+		}
+	}
+	return ts, aux
+}
+
+// decodeStruct copies a kernel struct out of b (which may be unaligned).
+func decodeStruct[T any](b []byte) (T, bool) {
+	var v T
+	size := int(unsafe.Sizeof(v))
+	if len(b) < size {
+		return v, false
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(&v)), size), b)
+	return v, true
+}
+
+// withVLAN reinserts the VLAN tag the kernel stripped from the frame, as
+// libpcap does. buf holds the frame at buf[vlanRoom:vlanRoom+caplen]. With a
+// valid tag the frame grows by 4 bytes and starts at buf[0], and both lengths
+// grow by 4; otherwise the frame is returned as is.
+func withVLAN(buf []byte, caplen, origLen int, aux *unix.TpacketAuxdata) ([]byte, int) {
+	frame := buf[vlanRoom : vlanRoom+caplen]
+	if aux == nil || aux.Status&unix.TP_STATUS_VLAN_VALID == 0 || caplen < 12 {
+		return frame, origLen
+	}
+	tpid := uint16(0x8100)
+	if aux.Status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
+		tpid = aux.Vlan_tpid
+	}
+	copy(buf[0:12], frame[0:12]) // MAC addresses move 4 bytes left
+	binary.BigEndian.PutUint16(buf[12:], tpid)
+	binary.BigEndian.PutUint16(buf[14:], aux.Vlan_tci)
+	return buf[:vlanRoom+caplen], origLen + 4
+}
+
 // openPacketSocket opens a raw AF_PACKET socket bound to iface in the netns
-// of pid. The socket keeps capturing in that netns after we switch back.
-func openPacketSocket(pid int, iface string) (int, error) {
+// of pid, and describes iface. The socket keeps capturing in that netns
+// after we switch back.
+func openPacketSocket(pid int, iface string) (int, Interface, error) {
 	proto := int(htons(unix.ETH_P_ALL))
 	fd := -1
+	info := Interface{Name: iface}
 	err := netns.Do(pid, func() error {
 		ifc, err := net.InterfaceByName(iface)
 		if err != nil {
 			return err
+		}
+		info.MAC = ifc.HardwareAddr
+		if addrs, err := ifc.Addrs(); err == nil {
+			for _, a := range addrs {
+				if n, ok := a.(*net.IPNet); ok {
+					info.Addrs = append(info.Addrs, n)
+				}
+			}
 		}
 		fd, err = unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, proto)
 		if err != nil {
@@ -109,22 +253,17 @@ func openPacketSocket(pid int, iface string) (int, error) {
 		if fd >= 0 {
 			unix.Close(fd)
 		}
-		return -1, err
+		return -1, Interface{}, err
 	}
-	unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
+	// SO_RCVBUFFORCE (CAP_NET_ADMIN) is not capped by net.core.rmem_max.
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8<<20) != nil {
+		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 8<<20)
+	}
+	unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
+	unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1)
 	tv := unix.NsecToTimeval(int64(250 * time.Millisecond))
 	unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-	return fd, nil
-}
-
-func pcapHeader(snaplen int) []byte {
-	h := make([]byte, 24)
-	binary.LittleEndian.PutUint32(h[0:], 0xa1b2c3d4) // microsecond timestamps
-	binary.LittleEndian.PutUint16(h[4:], 2)
-	binary.LittleEndian.PutUint16(h[6:], 4)
-	binary.LittleEndian.PutUint32(h[16:], uint32(snaplen))
-	binary.LittleEndian.PutUint32(h[20:], 1) // LINKTYPE_ETHERNET
-	return h
+	return fd, info, nil
 }
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
@@ -200,6 +339,12 @@ func (f *Filter) match(pkt []byte) bool {
 		}
 	}
 	return true
+}
+
+// keepsICMPErrors tells whether ICMP errors are matched by the packet they
+// quote, not by their own headers.
+func (f *Filter) keepsICMPErrors() bool {
+	return len(f.mt.Ports) > 0 || f.proto == unix.IPPROTO_TCP || f.proto == unix.IPPROTO_UDP
 }
 
 // parseIP returns the addresses, protocol and payload of an IPv4 or IPv6

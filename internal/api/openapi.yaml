@@ -367,8 +367,21 @@ paths:
       tags: [inspection]
       summary: Capture packets
       description: |
-        Streams a pcap of one pod's eth0. Packets dropped by egress netem are not
-        seen (captured after the qdisc).
+        Streams a capture of one pod's eth0, pcapng by default. Packets dropped by
+        egress netem are not seen (captured after the qdisc). Timestamps are the
+        kernel's receive times.
+
+        pcapng (`format=pcapng`) also records:
+        - Section header: node, kernel, teletap version; comments with the request
+          query, the pod (namespace/name, labels, IPs, host veth, hostNetwork) and
+          where the capture point sits relative to faults.
+        - Interface: `eth0`, `<namespace>/<pod> on <node>`, its addresses and MAC,
+          the filter as a tcpdump expression, the host veth, nanosecond timestamps.
+        - Each packet: direction (inbound/outbound) and, for inbound packets, the
+          reception type (unicast, multicast, broadcast, promiscuous). In Wireshark:
+          `frame.packet_flags_direction == 2` for what the pod sent.
+
+        `format=pcap` writes legacy pcap (microsecond timestamps, no metadata).
       operationId: capture
       parameters:
         - name: pod
@@ -386,10 +399,22 @@ paths:
           in: query
           description: Stop after this many packets.
           schema: { type: integer, minimum: 1 }
+        - name: format
+          in: query
+          description: File format.
+          schema: { type: string, enum: [pcapng, pcap], default: pcapng }
+        - name: snaplen
+          in: query
+          description: |
+            Bytes kept per packet; the original length is still recorded. 128 keeps
+            headers only (Ethernet + IPv6 + TCP with options).
+          schema: { type: integer, minimum: 1, maximum: 65535, default: 65535 }
       responses:
         "200":
-          description: pcap stream (Ethernet).
+          description: Capture stream (Ethernet).
           content:
+            application/x-pcapng:
+              schema: { type: string, format: binary }
             application/vnd.tcpdump.pcap:
               schema: { type: string, format: binary }
         "400": { $ref: "#/components/responses/Error" }

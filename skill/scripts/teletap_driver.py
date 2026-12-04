@@ -633,15 +633,17 @@ class Teletap:
         return Events(self.nodes, params, names)
 
     def pcap(self, pod: str, path: str, peers: Any = None, ports: Any = None,
-             proto: str | None = None, duration: float = 60,
-             count: int | None = None) -> Capture:  # fmt: skip
-        """Capture one pod's eth0 into a pcap file in the background, as Capture.
+             proto: str | None = None, duration: float = 60, count: int | None = None,
+             format: str = "pcapng", snaplen: int | None = None) -> Capture:  # fmt: skip
+        """Capture one pod's eth0 into a pcapng (or format="pcap") file in the background.
 
-        peers, ports, proto filter (either end). Stops after duration seconds (0 = no
-        limit), count packets, or cap.stop().
+        peers, ports, proto filter (either end). snaplen keeps that many bytes per packet
+        (128: headers only). Stops after duration seconds (0 = no limit), count packets,
+        or cap.stop(). pcapng records the direction of each packet, kernel timestamps (ns)
+        and the pod, node and request as comments.
         """
         params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration=duration,
-                         count=count)  # fmt: skip
+                         count=count, format=format, snaplen=snaplen)  # fmt: skip
         return Capture(self.nodes, pod, path, params)
 
 
@@ -774,7 +776,7 @@ class Events(_Stream):
 
 
 class Capture(_Stream):
-    """A pcap of one pod's eth0 written to a file in the background.
+    """A pcapng (or pcap) of one pod's eth0 written to a file in the background.
 
     cap.wait() until it ends, cap.stop() to end it now, cap.packets() to list what was caught.
     """
@@ -813,7 +815,7 @@ class Capture(_Stream):
         return self
 
     def packets(self) -> Table:
-        """Packets captured so far: time, addresses, protocol, TCP flags, length."""
+        """Packets captured so far: time, direction, addresses, protocol, TCP flags, length."""
         return read_pcap(self.path)
 
     def __repr__(self) -> str:
@@ -824,35 +826,97 @@ class Capture(_Stream):
 
 
 PACKET_COLUMNS: tuple[Column, ...] = (
-    ("TIME", "time"), ("SRC", "src"), ("DST", "dst"), ("PROTO", "proto"), ("FLAGS", "flags"),
-    ("LEN", "len"),
+    ("TIME", "time"), ("DIR", "dir"), ("SRC", "src"), ("DST", "dst"), ("PROTO", "proto"),
+    ("FLAGS", "flags"), ("LEN", "len"),
 )  # fmt: skip
 
+_SHB_TYPE = b"\x0a\x0d\x0d\x0a"  # pcapng magic: Section Header Block type
 _TCP_FLAGS = ((0x02, "S"), (0x10, "."), (0x08, "P"), (0x01, "F"), (0x04, "R"))
 
 
 def read_pcap(path: str) -> Table:
-    """Read a pcap file (Ethernet, as teletap writes it) into a Table of packets."""
+    """Read a pcapng or pcap file (Ethernet, as teletap writes it) into a Table of packets.
+
+    A partial last packet (capture still running or cut off) is left out.
+    """
     with open(path, "rb") as f:
         data = f.read()
-    rows, off = [], 24
-    while off + 16 <= len(data):
-        sec, usec, caplen, length = _struct.unpack_from("<IIII", data, off)
-        pkt = data[off + 16 : off + 16 + caplen]
-        if len(pkt) < caplen:
-            break  # partial last record: capture still running or cut off
-        off += 16 + caplen
-        row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{usec:06d}",
-               "src": "", "dst": "", "proto": "", "flags": "", "len": length}  # fmt: skip
+    pcapng = data[:4] == _SHB_TYPE
+    rows = []
+    for ns, direction, pkt, length in (_pcapng_packets if pcapng else _pcap_packets)(data):
+        sec, frac = divmod(ns, 1_000_000_000)
+        row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{frac:09d}",
+               "dir": direction, "src": "", "dst": "", "proto": "", "flags": "",
+               "len": length}  # fmt: skip
         _decode(pkt, row)
         rows.append(row)
     return Table(rows, PACKET_COLUMNS)
 
 
+def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
+    """Legacy pcap records as (time ns, "", data, original length)."""
+    off = 24
+    while off + 16 <= len(data):
+        sec, usec, caplen, length = _struct.unpack_from("<IIII", data, off)
+        pkt = data[off + 16 : off + 16 + caplen]
+        if len(pkt) < caplen:
+            return  # partial last record
+        off += 16 + caplen
+        yield sec * 1_000_000_000 + usec * 1000, "", pkt, length
+
+
+def _pcapng_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
+    """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length)."""
+    bo, off, tsresol = "<", 0, []  # byte order from the SHB; units per second per interface
+    while off + 12 <= len(data):
+        if data[off : off + 4] == _SHB_TYPE:  # same in either byte order
+            bo = "<" if data[off + 8 : off + 12] == b"\x4d\x3c\x2b\x1a" else ">"
+            tsresol = []
+        btype, blen = _struct.unpack_from(bo + "II", data, off)
+        if blen < 12 or off + blen > len(data):
+            return  # partial last block
+        body = data[off + 8 : off + blen - 4]
+        off += blen
+        if btype == 1:  # IDB
+            opts = _pcapng_options(body[8:], bo)
+            tsresol.append(_tsresol(opts.get(9, [b"\x06"])[0]))
+        elif btype == 6 and len(body) >= 20:  # EPB
+            ifc, hi, lo, caplen, length = _struct.unpack_from(bo + "IIIII", body)
+            pkt = body[20 : 20 + caplen]
+            opts = _pcapng_options(body[20 + (caplen + 3) // 4 * 4 :], bo)
+            direction = ""
+            if 2 in opts and len(opts[2][0]) >= 4:
+                flags = _struct.unpack_from(bo + "I", opts[2][0])[0]
+                direction = {1: "in", 2: "out"}.get(flags & 3, "")
+            units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
+            yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length)
+
+
+def _pcapng_options(b: bytes, bo: str) -> dict[int, list[bytes]]:
+    opts: dict[int, list[bytes]] = {}
+    off = 0
+    while off + 4 <= len(b):
+        code, n = _struct.unpack_from(bo + "HH", b, off)
+        if code == 0:
+            break
+        opts.setdefault(code, []).append(b[off + 4 : off + 4 + n])
+        off += 4 + (n + 3) // 4 * 4
+    return opts
+
+
+def _tsresol(v: bytes) -> int:
+    """Units per second from if_tsresol: 10^n, or 2^n with the top bit set."""
+    n = v[0] if v else 6
+    return 2 ** (n & 0x7F) if n & 0x80 else 10**n
+
+
 def _decode(pkt: bytes, row: dict) -> None:
     if len(pkt) < 14:
         return
-    etype, ip = _struct.unpack_from("!H", pkt, 12)[0], pkt[14:]
+    etype, off = _struct.unpack_from("!H", pkt, 12)[0], 14
+    while etype in (0x8100, 0x88A8) and len(pkt) >= off + 4:  # VLAN tags
+        etype, off = _struct.unpack_from("!H", pkt, off + 2)[0], off + 4
+    ip = pkt[off:]
     if etype == 0x0800 and len(ip) >= 20:
         proto, hl = ip[9], (ip[0] & 0x0F) * 4
         src, dst, l4 = _socket.inet_ntop(_socket.AF_INET, ip[12:16]), _socket.inet_ntop(
