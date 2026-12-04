@@ -411,6 +411,18 @@ paths:
           they arrive: expect small skew and reordering against the packets.
           Without tracing on the node, a section header comment says why and only
           fault changes are recorded.
+        - Comments on the first packet of each TCP or UDP flow (5-tuple, either
+          direction, first seen in the capture): when one end is a Service ClusterIP,
+          the NAT kube-proxy applied, from a conntrack lookup for the flow on the
+          node, e.g. `DNAT -> echo-x.demo.pod 10.244.1.7:8080`; and the pod's process
+          holding the socket (or, for a connection not accepted yet, the listening
+          one), e.g. `process app/curl pid 123` (container/command, node PID). The
+          client's SYN is captured on eth0 before it reaches the node, where the NAT
+          entry is created: on a miss the lookup is retried once on the flow's next
+          packet, which then carries the comment. Lookups that find nothing (closed
+          sockets, NAT not done by conntrack) add no comment. Wireshark shows them as
+          packet comments (`frame.comment`, e.g. `tshark -Y frame.comment -T fields -e
+          frame.comment`).
 
         `format=pcap` writes legacy pcap (microsecond timestamps, no metadata).
       operationId: capture

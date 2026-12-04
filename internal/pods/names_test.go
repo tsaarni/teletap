@@ -179,3 +179,12 @@ func TestNameOfNoKube(t *testing.T) {
 		t.Errorf("hostNetwork pod: got %q", name)
 	}
 }
+
+func TestIsClusterIP(t *testing.T) {
+	f := newFakeNames(func(int32) (map[netip.Addr]string, error) {
+		return map[netip.Addr]string{ipA: "a.demo.pod", ipSvc: "kube-dns.kube-system.svc"}, nil
+	})
+	if !f.r.IsClusterIP(ipSvc) || f.r.IsClusterIP(ipA) || f.r.IsClusterIP(ipExt) {
+		t.Error("only the Service's IP is a ClusterIP")
+	}
+}

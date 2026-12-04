@@ -111,6 +111,15 @@ type Meta struct {
 	Notes <-chan Note
 	// EventsError, if set, is why TCP events are not in the capture.
 	EventsError string
+	// ClusterIP, if not nil, tells whether an IP is a Service ClusterIP. The
+	// first packet of a flow to or from one gets the Service DNAT from
+	// conntrack as a comment. Called from the writer, once per new flow (both
+	// ends), and may block briefly.
+	ClusterIP func(netip.Addr) bool
+	// Containers, if not nil, returns the pod's container IDs and names. It
+	// turns on comments with the process holding the pod's socket on the
+	// first packet of a flow. Called from the writer, at most once a second.
+	Containers func() pods.ContainerSet
 }
 
 // Note is an event written into a pcapng capture between the packets, as a

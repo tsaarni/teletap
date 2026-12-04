@@ -291,6 +291,10 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 			Faults:   faultLines(s.Faults.List(), ref),
 			Names:    s.Pods.NameOf,
 			Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
+			// Per-flow comments: the Service DNAT for flows to ClusterIPs,
+			// and the pod's process holding the socket.
+			ClusterIP:  s.Pods.IsClusterIP,
+			Containers: func() pods.ContainerSet { return s.Pods.Containers(ctx, pod.Sandbox) },
 		}
 		if s.Tracer == nil {
 			opts.Meta.EventsError = s.TracingError

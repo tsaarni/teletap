@@ -25,13 +25,14 @@ type encoder interface {
 	note(n *Note) error                       // an event between the packets, if it passes the filter
 	stats(st *streamStats) error              // periodic interface statistics
 	end(st *streamStats, reason string) error // final statistics, with why the capture stopped
+	close()                                   // release resources, after the last block
 }
 
 func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
 	if o.Format == FormatPcap {
 		return &pcapEncoder{w: w, snaplen: o.Snaplen}
 	}
-	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o}
+	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o, flows: newFlowComments(c, o.Meta)}
 }
 
 // pcapEncoder writes legacy pcap with microsecond timestamps.
@@ -56,6 +57,7 @@ func (e *pcapEncoder) begin() error {
 func (e *pcapEncoder) note(*Note) error               { return nil }
 func (e *pcapEncoder) stats(*streamStats) error       { return nil }
 func (e *pcapEncoder) end(*streamStats, string) error { return nil }
+func (e *pcapEncoder) close()                         {}
 
 func (e *pcapEncoder) packet(p *packet) error {
 	b := binary.LittleEndian.AppendUint32(e.buf[:0], uint32(p.ts.Unix()))
@@ -77,6 +79,7 @@ type pcapngEncoder struct {
 	ifc   int
 	start []CounterGroup      // counters at begin, for the changes at end
 	named map[netip.Addr]bool // IPs looked up for names (found or not) and the pod's own
+	flows *flowComments       // nil: no per-flow comments
 }
 
 // maxNamed bounds the IPs a capture remembers for names. Further new IPs are
@@ -161,6 +164,11 @@ func (e *pcapngEncoder) packet(p *packet) error {
 	if p.drops > 0 {
 		opts = append(opts, pcapng.Uint64(pcapng.EpbDropCount, p.drops))
 	}
+	if e.flows != nil {
+		for _, c := range e.flows.comments(p) {
+			opts = append(opts, pcapng.Comment(c))
+		}
+	}
 	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, opts...)
 }
 
@@ -172,6 +180,8 @@ func (e *pcapngEncoder) note(n *Note) error {
 	fields := append([]pcapng.Field{{Name: "MESSAGE", Value: n.Message}}, n.Fields...)
 	return e.w.Journal(n.Time, fields...)
 }
+
+func (e *pcapngEncoder) close() { e.flows.close() }
 
 func (e *pcapngEncoder) stats(st *streamStats) error {
 	now := time.Now()
@@ -238,6 +248,13 @@ const readerNote = "Captured on the pod's eth0. Egress is captured after the net
 	"when they leave. Ingress faults sit on the host veth, before eth0: " +
 	"packets show here after their faults."
 
+// flowNote tells about the per-flow comments.
+const flowNote = "The first packet of each TCP or UDP flow seen in the capture may have " +
+	"comments: the Service DNAT from conntrack when one end is a Service ClusterIP (on " +
+	"the flow's second packet if the first was captured before kube-proxy's NAT entry " +
+	"existed), and the pod's process holding the socket (Wireshark display filter: " +
+	"frame.comment)."
+
 func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	opts := []pcapng.Option{
 		pcapng.String(pcapng.ShbHardware, "node "+m.Node),
@@ -259,6 +276,9 @@ func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	}
 	for _, c := range notesComments(m) {
 		opts = append(opts, pcapng.Comment(c))
+	}
+	if m.ClusterIP != nil || m.Containers != nil {
+		opts = append(opts, pcapng.Comment(flowNote))
 	}
 	return append(opts, pcapng.Comment(readerNote))
 }

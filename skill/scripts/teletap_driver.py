@@ -855,30 +855,39 @@ def read_pcap(path: str) -> Table:
     A partial last packet (capture still running or cut off) is left out. src_name and
     dst_name are the pod or Service (namespace/name) from pcapng name resolution blocks.
     TCP events and fault changes (pcapng journal entries) are rows with proto "event", the
-    message in info, and src/dst of the connection, if any.
+    message in info, and src/dst of the connection, if any. Packet comments (e.g. the Service
+    DNAT and the owning process on the first packet of a flow) are in info, joined by "; ".
     """
     with open(path, "rb") as f:
         data = f.read()
     names: dict[str, str] = {}  # IP -> namespace/name, filled as name blocks are read
     packets = _pcapng_packets(data, names) if data[:4] == _SHB_TYPE else _pcap_packets(data)
     rows = []
-    for ns, direction, pkt, length in packets:
+    for ns, direction, pkt, length, comments in packets:
         sec, frac = divmod(ns, 1_000_000_000)
         row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{frac:09d}",
                "dir": direction, "src": "", "dst": "", "src_name": None, "dst_name": None,
-               "proto": "", "flags": "", "len": length, "info": ""}  # fmt: skip
+               "proto": "", "flags": "", "len": length, "info": "; ".join(comments)}  # fmt: skip
         if isinstance(pkt, dict):  # journal entry
             row.update(proto="event", info=pkt.get("MESSAGE", ""), len=None)
             for k in ("src", "dst"):
                 row[k] = pkt.get(f"TELETAP_{k.upper()}", "")
+                row[f"{k}_name"] = names.get(_host(row[k]))
         else:
             _decode(pkt, row, names)
         rows.append(row)
     return Table(rows, PACKET_COLUMNS)
 
 
-def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
-    """Legacy pcap records as (time ns, "", data, original length)."""
+def _host(addr: str) -> str:
+    """The IP of ip:port, [ip]:port or a bare IP, as in journal entries."""
+    if addr.startswith("["):
+        return addr[1:].partition("]")[0]
+    return addr.rpartition(":")[0] if addr.count(":") == 1 else addr
+
+
+def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int, list[str]]]:
+    """Legacy pcap records as (time ns, "", data, original length, no comments)."""
     off = 24
     while off + 16 <= len(data):
         sec, usec, caplen, length = _struct.unpack_from("<IIII", data, off)
@@ -886,16 +895,16 @@ def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
         if len(pkt) < caplen:
             return  # partial last record
         off += 16 + caplen
-        yield sec * 1_000_000_000 + usec * 1000, "", pkt, length
+        yield sec * 1_000_000_000 + usec * 1000, "", pkt, length, []
 
 
 def _pcapng_packets(
     data: bytes, names: dict[str, str]
-) -> Iterator[tuple[int, str, bytes | dict[str, str], int]]:
-    """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length).
+) -> Iterator[tuple[int, str, bytes | dict[str, str], int, list[str]]]:
+    """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length, comments).
 
     Name Resolution Blocks, which come before the packets they name, go into names. systemd
-    Journal Export Blocks are (time ns, "", fields, 0).
+    Journal Export Blocks are (time ns, "", fields, 0, []).
     """
     bo, off, tsresol = "<", 0, []  # byte order from the SHB; units per second per interface
     while off + 12 <= len(data):
@@ -921,11 +930,12 @@ def _pcapng_packets(
                 flags = _struct.unpack_from(bo + "I", opts[2][0])[0]
                 direction = {1: "in", 2: "out"}.get(flags & 3, "")
             units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
-            yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length)
+            comments = [c.decode(errors="replace") for c in opts.get(1, [])]
+            yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length, comments)
         elif btype == 9:  # systemd Journal Export Block
             fields = _journal_fields(body)
             usec = int(fields.get("__REALTIME_TIMESTAMP", "0") or 0)
-            yield usec * 1000, "", fields, 0
+            yield usec * 1000, "", fields, 0, []
 
 
 def _journal_fields(body: bytes) -> dict[str, str]:

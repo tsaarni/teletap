@@ -24,7 +24,8 @@ import (
 //   - The writer encodes and writes queued packets, notes (Meta.Notes: TCP
 //     events, fault changes) as they arrive and interface statistics every
 //     isbEvery. It is the only writer to the client. A write error stops the
-//     reader.
+//     reader. It also makes the per-flow comments (flows.go), so their
+//     lookups never hold up reading.
 //
 // When the reader stops (ctx done, count packets queued, a read error) it
 // closes the queue; the writer writes what is left and returns, and the final
@@ -120,6 +121,7 @@ func (c *Capture) stream(
 	reason, err := readLoop(rctx, src, q, f, o, st, tn.statsEvery)
 	close(q.ch)
 	wErr := <-werr // the writer has written what was queued
+	enc.close()
 
 	switch {
 	case err != nil:

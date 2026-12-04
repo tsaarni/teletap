@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,6 +66,13 @@ func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	name, ok := c.names[ip]
 	c.mu.Unlock()
 	return name, ok
+}
+
+// IsClusterIP tells whether ip is a Service ClusterIP, by its name (see
+// NameOf, which it may wait for).
+func (r *Resolver) IsClusterIP(ip netip.Addr) bool {
+	name, ok := r.NameOf(ip)
+	return ok && strings.HasSuffix(name, ".svc")
 }
 
 func (c *nameCache) clock() time.Time {
