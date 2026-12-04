@@ -1,7 +1,9 @@
 // Package fault keeps named network faults in memory and reconciles them
 // continuously against the pods on this node. Actions are installed by
-// backends: tc (tc.go: netem, and BPF match conditions and DNS answers from
-// cond.go) and nftables (nft.go: reject). kill.go resets connections once.
+// backends: tc (tc.go: netem qdiscs and the TCX classifier of classify.c,
+// which also makes DNS answers and resets), nftables (nft.go: reject),
+// cgroup connect hooks (redirect.go) and teletap itself on sockets
+// (closer.go: close=fin). kill.go ends connections once.
 package fault
 
 import (
@@ -9,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -30,8 +33,9 @@ type faultEntry struct {
 	created time.Time
 	expires *time.Time
 	status  Status
-	last    []install // last successful resolution, kept on transient errors
-	cond    *condProg // BPF program of the match conditions, nil if none
+	last    []install   // last successful resolution, kept on transient errors
+	id      uint32      // changes with the spec: key of classifier state and counters
+	target  pods.Target // resolved redirect target
 }
 
 type Manager struct {
@@ -40,8 +44,11 @@ type Manager struct {
 	mu      sync.Mutex
 	order   []string
 	faults  map[string]*faultEntry
-	tc      map[string]*tcIface // sandbox + interface -> installed qdiscs
-	nft     map[string]*nftNS   // sandbox -> installed nftables table
+	tc      map[string]*tcIface  // sandbox + interface -> installed qdiscs
+	nft     map[string]*nftNS    // sandbox -> installed nftables table
+	redir   map[string]*redirPod // sandbox -> connect programs on the pod's cgroup
+	nextID  uint32
+	fin     map[string]*finState // fault -> connections of a close="fin" fault
 	trigger chan struct{}
 }
 
@@ -54,6 +61,8 @@ func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 		faults:  map[string]*faultEntry{},
 		tc:      map[string]*tcIface{},
 		nft:     map[string]*nftNS{},
+		redir:   map[string]*redirPod{},
+		fin:     map[string]*finState{},
 		trigger: make(chan struct{}, 1),
 	}
 }
@@ -87,6 +96,7 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 	tcWant := map[string][]tcEntry{}
 	tcNew := map[string]*tcIface{}
 	var nftWant []nftEntry
+	var redirWant []redirEntry
 	for _, name := range m.order {
 		e := m.faults[name]
 		if e.spec.Disabled {
@@ -97,7 +107,14 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 			slog.Warn("nri fast-path resolve failed", "fault", name, "pod", p.Ref(), "err", err)
 			continue
 		}
+		if e.spec.isFin() {
+			continue // its connections are picked when established
+		}
 		for _, in := range installs {
+			if e.spec.Action.Redirect != "" {
+				redirWant = append(redirWant, e.redirEntry(in))
+				continue
+			}
 			if e.spec.Action.Reject {
 				nftWant = append(nftWant, nftEntry{Fault: name, Egress: in.egress, Match: in.mt})
 				continue
@@ -111,7 +128,7 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 			if e.spec.Action.Netem != nil {
 				netem = *e.spec.Action.Netem
 			}
-			tcWant[key] = append(tcWant[key], tcEntry{Fault: name, Match: in.mt, Netem: netem, Prog: e.cond.prog()})
+			tcWant[key] = append(tcWant[key], e.tcEntry(in.mt, netem))
 			tcNew[key] = t
 		}
 	}
@@ -125,6 +142,18 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 			slog.Warn("nri fast-path tc apply failed", "pod", p.Ref(), "interface", t.dev, "err", err)
 		} else {
 			slog.Info("nri fast-path installed tc fault", "pod", p.Ref(), "interface", t.dev, "faults", entryFaults(want))
+		}
+	}
+	if len(redirWant) > 0 {
+		rp, ok := m.redir[p.Sandbox]
+		if !ok {
+			rp = &redirPod{pid: p.PID, pod: p.Ref()}
+			m.redir[p.Sandbox] = rp
+		}
+		if err := rp.apply(redirWant); err != nil {
+			slog.Warn("nri fast-path redirect apply failed", "pod", p.Ref(), "err", err)
+		} else {
+			slog.Info("nri fast-path installed redirect fault", "pod", p.Ref())
 		}
 	}
 	if len(nftWant) > 0 {
@@ -220,17 +249,17 @@ func (m *Manager) Clear() []*Fault {
 func (m *Manager) set(spec Spec) error {
 	e, ok := m.faults[spec.Name]
 	if !ok || !specEqual(e.spec, spec) {
-		cond, err := loadCond(spec)
-		if err != nil {
-			return err
-		}
 		if !ok {
 			e = &faultEntry{created: time.Now()}
 			m.faults[spec.Name] = e
 		}
-		e.cond.close()
-		e.cond = cond
-		e.last = nil // selectors may have changed
+		m.nextID++
+		e.id = m.nextID // counting starts over
+		e.last = nil    // selectors may have changed
+		if st := m.fin[spec.Name]; st != nil {
+			st.stop()
+			delete(m.fin, spec.Name) // count again under the new spec
+		}
 	}
 	if !slices.Contains(m.order, spec.Name) {
 		m.order = append(m.order, spec.Name)
@@ -260,9 +289,6 @@ func (m *Manager) Delete(name string) (*Fault, bool) {
 }
 
 func (m *Manager) remove(name string) {
-	if e, ok := m.faults[name]; ok {
-		e.cond.close() // the kernel keeps attached programs until the filters go
-	}
 	delete(m.faults, name)
 	m.order = slices.DeleteFunc(m.order, func(n string) bool { return n == name })
 }
@@ -294,12 +320,38 @@ func (m *Manager) viewAll() []*Fault {
 func (m *Manager) view(e *faultEntry) *Fault {
 	f := &Fault{Spec: e.spec, Created: e.created, Expires: e.expires, Status: e.status}
 	f.Status.Installs = []Install{}
-	f.Status.Matched, f.Status.Answered = e.cond.hits()
+	for _, t := range sortedValues(m.tc) {
+		if slices.ContainsFunc(t.installed, func(te tcEntry) bool { return te.ID == e.id }) {
+			c := t.state.counts(e.id)
+			f.Status.Matched += c.Matched
+			f.Status.Answered += c.Answered
+			f.Status.Connections += c.Flows
+		}
+	}
 	for _, t := range sortedValues(m.tc) {
 		f.Status.Installs = append(f.Status.Installs, t.stats()[e.spec.Name]...)
 	}
 	for _, n := range sortedValues(m.nft) {
 		f.Status.Installs = append(f.Status.Installs, n.stats()[e.spec.Name]...)
+	}
+	if st := m.fin[e.spec.Name]; st != nil {
+		f.Status.Connections = st.closed
+		for _, c := range st.conns {
+			if c.timer != nil {
+				f.Status.Matched++
+			}
+		}
+		if st.err != "" {
+			f.Status.Error = strings.TrimPrefix(f.Status.Error+", close: "+st.err, ", ")
+		}
+	}
+	for _, rp := range sortedValues(m.redir) {
+		if c, ok := rp.counts()[e.spec.Name]; ok {
+			f.Status.Matched += c[0]
+			f.Status.Connections += c[1]
+			f.Status.Installs = append(f.Status.Installs,
+				Install{Pod: rp.pod, Interface: "cgroup", Direction: Egress, Packets: c[1]})
+		}
 	}
 	return f
 }
@@ -345,6 +397,8 @@ func (m *Manager) reconcile() {
 	tcNew := map[string]*tcIface{}
 	nftWant := map[string][]nftEntry{}
 	nftNew := map[string]*nftNS{}
+	redirWant := map[string][]redirEntry{}
+	redirNew := map[string]*redirPod{}
 	for _, name := range m.order {
 		e := m.faults[name]
 		e.status.Node = m.r.Node
@@ -369,9 +423,24 @@ func (m *Manager) reconcile() {
 			e.status.Error = ""
 			e.last = installs
 		}
+		if e.spec.isFin() {
+			for _, in := range installs {
+				if !slices.Contains(e.status.Pods, in.pod.Ref()) {
+					e.status.Pods = append(e.status.Pods, in.pod.Ref())
+				}
+			}
+			m.syncFin(name, e, installs)
+			continue
+		}
 		for _, in := range installs {
 			if !slices.Contains(e.status.Pods, in.pod.Ref()) {
 				e.status.Pods = append(e.status.Pods, in.pod.Ref())
+			}
+			if e.spec.Action.Redirect != "" {
+				key := in.pod.Sandbox
+				redirWant[key] = append(redirWant[key], e.redirEntry(in))
+				redirNew[key] = &redirPod{pid: in.pod.PID, pod: in.pod.Ref()}
+				continue
 			}
 			if e.spec.Action.Reject {
 				key := in.pod.Sandbox
@@ -388,7 +457,7 @@ func (m *Manager) reconcile() {
 			if e.spec.Action.Netem != nil {
 				netem = *e.spec.Action.Netem
 			}
-			entry := tcEntry{Fault: name, Match: in.mt, Netem: netem, Prog: e.cond.prog()}
+			entry := e.tcEntry(in.mt, netem)
 			tcWant[key] = append(tcWant[key], entry)
 			tcNew[key] = t
 		}
@@ -440,6 +509,33 @@ func (m *Manager) reconcile() {
 			delete(m.nft, key)
 		}
 	}
+	for key, want := range redirWant {
+		rp, ok := m.redir[key]
+		if !ok {
+			rp = redirNew[key]
+			m.redir[key] = rp
+		}
+		if err := rp.apply(want); err != nil {
+			slog.Warn("applying redirect faults failed", "pod", rp.pod, "err", err)
+			var fs []string
+			for _, w := range want {
+				fs = append(fs, w.Fault)
+			}
+			note(fs, fmt.Errorf("%s: %w", rp.pod, err))
+		}
+	}
+	for key, rp := range m.redir {
+		if _, ok := redirWant[key]; !ok {
+			rp.apply(nil)
+			delete(m.redir, key)
+		}
+	}
+	for name, st := range m.fin {
+		if e := m.faults[name]; e == nil || !e.spec.isFin() || e.spec.Disabled {
+			st.stop()
+			delete(m.fin, name)
+		}
+	}
 	for name, es := range errs {
 		if e, ok := m.faults[name]; ok {
 			if e.status.Error != "" {
@@ -463,6 +559,13 @@ func (m *Manager) syncWatches(ctx context.Context) {
 		if ps, err := pods.ParseSelectors(e.spec.Peers); err == nil {
 			sels = append(sels, ps...)
 		}
+		if t := e.spec.Action.Redirect; t != "" {
+			if addr, _, err := pods.ParseTarget(t); err == nil && net.ParseIP(addr) == nil {
+				if sel, err := pods.ParseSelector(addr); err == nil {
+					sels = append(sels, sel)
+				}
+			}
+		}
 	}
 	m.r.SyncSelectors(ctx, sels)
 }
@@ -480,6 +583,11 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 		e.status.PeerNets = append(e.status.PeerNets, n.String())
 	}
 	e.status.Ports = mt.Ports
+	if t := e.spec.Action.Redirect; t != "" {
+		if e.target, err = m.r.Target(ctx, t); err != nil {
+			return nil, err
+		}
+	}
 	egress, ingress := e.spec.sides()
 	var out []install
 	for _, p := range targets {
@@ -543,4 +651,19 @@ func sortedValues[V any](m map[string]V) []V {
 		out = append(out, m[k])
 	}
 	return out
+}
+
+// redirEntry is the fault's redirect for one install.
+func (e *faultEntry) redirEntry(in install) redirEntry {
+	pct := 0
+	if e.spec.Match != nil {
+		pct = e.spec.Match.ConnectionsPct
+	}
+	return redirEntry{Fault: e.spec.Name, Match: in.mt, Pct: pct, Target: e.target}
+}
+
+// tcEntry is the fault's install on one interface.
+func (e *faultEntry) tcEntry(mt pods.Match, netem NetemSpec) tcEntry {
+	return tcEntry{Fault: e.spec.Name, ID: e.id, Match: mt, Netem: netem, Cond: e.spec.Match,
+		Close: e.spec.Action.Close, DNSAnswer: e.spec.Action.DNSAnswer}
 }

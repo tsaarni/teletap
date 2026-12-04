@@ -1,6 +1,6 @@
 """teletap from a pysess session: network faults, inspection and tracing of pods.
 
-Usage: see the teletap SKILL.md. api() prints the API, help(name) shows the details.
+api() prints the API, help(name) shows the details.
 
 teletap runs on every node and acts only on its own node's pods. Teletap() reaches every
 node's daemon through kubectl port-forward, sends each change to all of them and merges
@@ -36,7 +36,7 @@ NETEM_KEYS = (
     "delay_ms", "jitter_ms", "loss_pct", "loss_burst", "duplicate_pct",
     "corrupt_pct", "reorder_pct", "rate_kbit", "limit",
 )  # fmt: skip
-MATCH_KEYS = ("tcp_flags", "after_bytes", "dns_names")
+MATCH_KEYS = ("tcp_flags", "after_bytes", "after_s", "connections_pct", "dns_names")
 DIRECTIONS = ("egress", "ingress", "both")
 
 
@@ -231,7 +231,7 @@ class Fault(dict):
             if not st.get("pods") and not st.get("error"):
                 continue
             parts = [f"pods {_cell(st.get('pods'))}"]
-            for k in ("matched", "answered"):
+            for k in ("matched", "connections", "answered"):
                 if st.get(k):
                     parts.append(f"{k} {st[k]}")
             for i in st.get("installs", []):
@@ -268,12 +268,14 @@ class Faults(list):
 def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = None,
                direction: str | None = None, ttl_s: float | None = None,
                disabled: bool = False, reject: bool = False, dns_answer: str | None = None,
+               close: str | None = None, redirect: str | None = None,
                **params: Any) -> dict:  # fmt: skip
     """Build the JSON spec of a fault from flat parameters.
 
     pods, peers: selectors or lists of them. Netem parameters (delay_ms, loss_pct, ...) make
-    a netem action. reject=True or dns_answer="nxdomain" are the other actions. Match
-    conditions: tcp_flags, after_bytes, dns_names.
+    a netem action. reject=True, dns_answer="nxdomain", close="reset" or "fin", and
+    redirect="ns/svc[:port]" (or "ip[:port]") are the other actions.
+    Match conditions: tcp_flags, after_bytes, after_s, connections_pct, dns_names.
     """
     netem = {k: params.pop(k) for k in NETEM_KEYS if k in params}
     match = {k: params.pop(k) for k in MATCH_KEYS if k in params}
@@ -289,6 +291,10 @@ def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = N
         action["reject"] = True
     if dns_answer:
         action["dns_answer"] = dns_answer
+    if close:
+        action["close"] = close
+    if redirect:
+        action["redirect"] = redirect
     spec = {"name": name, "pods": _as_list(pods), "peers": _as_list(peers),
             "ports": _as_list(ports), "direction": direction, "match": match or None,
             "action": action, "disabled": disabled, "ttl_s": ttl_s}  # fmt: skip
@@ -556,9 +562,15 @@ class Teletap:
         finally:
             self.apply(previous, check=False)
 
-    def kill(self, pods: Any, peers: Any = None, ports: Any = None) -> Table:
-        """Reset the TCP connections (IPv4) of pods to peers, on ports. Both ends see a reset."""
+    def kill(self, pods: Any, peers: Any = None, ports: Any = None, fin: bool = False) -> Table:
+        """End the TCP connections of pods to peers, on ports, once.
+
+        By default both ends see a reset. fin=True closes them cleanly instead: the peer sees
+        a FIN after the data already sent, the local application its next write failing.
+        """
         body = {"pods": _as_list(pods), "peers": _as_list(peers), "ports": _as_list(ports)}
+        if fin:
+            body["fin"] = True
         rows = self._rows("POST", "/kill", body)
         return Table(rows, KILL_COLUMNS)
 

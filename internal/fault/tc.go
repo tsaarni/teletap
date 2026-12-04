@@ -2,13 +2,15 @@ package fault
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
-	"net"
+	"slices"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -20,8 +22,9 @@ import (
 // Netem faults are qdiscs on the pod's interfaces:
 //
 //	root prio qdisc 7474: with 16 bands. The priomap sends everything to
-//	class 7474:1 (normal traffic). Each fault gets its own class 7474:2..16
-//	with a netem child qdisc, and u32 filters steer matching traffic into it.
+//	class 7474:1 (normal traffic). Each shaping fault gets its own class
+//	7474:2..16 with a netem child qdisc, and the classifier steers matching
+//	traffic into it by setting skb->priority to the class.
 //
 // egress  = pod's eth0 inside the pod netns.
 // ingress = pod's host-side veth in the node netns. Its egress is the pod's
@@ -34,11 +37,6 @@ const (
 	netemMajor = 0x5000
 	minBand    = 2
 	maxBand    = 16
-
-	// Filter priority = band*4 + family, so fault order decides first.
-	prioV4  = 0
-	prioV6  = 1
-	prioAll = 2
 )
 
 var rootHandle = netlink.MakeHandle(rootMajor, 0)
@@ -80,10 +78,21 @@ func (n NetemSpec) validate() error {
 
 // tcEntry is one fault installed on an interface, in priority order.
 type tcEntry struct {
-	Fault string
-	Match pods.Match
-	Netem NetemSpec
-	Prog  *ebpf.Program // packet condition, nil if none
+	Fault     string
+	ID        uint32 // fault id: key of its counters and flow state in the classifier
+	Match     pods.Match
+	Netem     NetemSpec // zero: no shaping (dns_answer, close)
+	Cond      *PacketMatch
+	Close     string
+	DNSAnswer string
+}
+
+// classKey is what the classifier depends on: everything but netem
+// parameters, which change in place.
+func (e tcEntry) classKey() string {
+	cond, _ := json.Marshal(e.Cond)
+	return fmt.Sprintf("%s|%d|%s|%t|%s|%s|%s", e.Fault, e.ID, e.Match.String(),
+		e.Netem != (NetemSpec{}), cond, e.Close, e.DNSAnswer)
 }
 
 func entryFaults(es []tcEntry) []string {
@@ -94,32 +103,31 @@ func entryFaults(es []tcEntry) []string {
 	return out
 }
 
-// tcIface is the qdisc tree teletap manages on one interface.
+// tcIface is what teletap manages on one interface: the root prio qdisc with
+// a netem per shaping fault, and the classifier (classify.c) attached with
+// TCX, which steers packets into the netem classes and makes DNS answers and
+// resets.
 type tcIface struct {
 	pid       int // netns of the interface, 0 = node
 	dev       string
 	pod       string
 	direction string // ingress: the host-side veth, where peers are packet sources
 	installed []tcEntry
+	objs      *classifyObjects
+	link      link.Link
+	state     *classifyState
 }
 
-// apply makes the interface carry exactly the given entries. If only netem
-// parameters changed, the netem qdiscs are changed in place without dropping
-// queued packets. Otherwise the tree is rebuilt.
+// apply makes the interface carry exactly the given entries. Netem
+// parameters change in place without dropping queued packets; the qdisc
+// tree is rebuilt only when faults gain or lose shaping, and a changed
+// classifier is swapped in atomically.
 func (t *tcIface) apply(want []tcEntry) error {
 	if len(want) > maxBand-minBand+1 {
-		return fmt.Errorf("at most %d netem faults per interface", maxBand-minBand+1)
+		return fmt.Errorf("at most %d tc faults per interface", maxBand-minBand+1)
 	}
-	same, sameShape := len(want) == len(t.installed), len(want) == len(t.installed)
-	for i := 0; same && i < len(want); i++ {
-		w, in := want[i], t.installed[i]
-		if w.Fault != in.Fault || w.Match.String() != in.Match.String() || w.Prog != in.Prog {
-			same, sameShape = false, false
-		} else if want[i].Netem != t.installed[i].Netem {
-			same = false
-		}
-	}
-	if same {
+	if len(want) == 0 {
+		t.teardown()
 		return nil
 	}
 	h, err := netns.Handle(t.pid)
@@ -127,83 +135,128 @@ func (t *tcIface) apply(want []tcEntry) error {
 		return err
 	}
 	defer h.Close()
-	link, err := h.LinkByName(t.dev)
+	l, err := h.LinkByName(t.dev)
 	if err != nil {
 		return err
 	}
-	idx := link.Attrs().Index
+	idx := l.Attrs().Index
+	if err := t.applyQdiscs(h, idx, want); err != nil {
+		return err
+	}
+	if !slices.EqualFunc(want, t.installed, func(a, b tcEntry) bool { return a.classKey() == b.classKey() }) ||
+		t.link == nil {
+		if err := t.applyClassifier(idx, want); err != nil {
+			return err
+		}
+	}
+	t.installed = want
+	return nil
+}
 
-	if sameShape {
+// applyQdiscs sets up the root prio qdisc with a netem child in class
+// 7474:(2+i) of each shaping entry i.
+func (t *tcIface) applyQdiscs(h *netlink.Handle, idx int, want []tcEntry) error {
+	shape := func(es []tcEntry) []bool {
+		out := make([]bool, len(es))
+		for i, e := range es {
+			out[i] = e.Netem != (NetemSpec{})
+		}
+		return out
+	}
+	root := netlink.QdiscAttrs{LinkIndex: idx, Handle: rootHandle, Parent: netlink.HANDLE_ROOT}
+	if slices.Equal(shape(want), shape(t.installed)) {
 		for i, e := range want {
-			if e.Netem != t.installed[i].Netem {
+			if e.Netem != (NetemSpec{}) && e.Netem != t.installed[i].Netem {
 				band := uint16(minBand + i)
 				class := netlink.MakeHandle(rootMajor, band)
 				handle := netlink.MakeHandle(netemMajor+band, 0)
 				if err := netemQdisc(t.pid, idx, class, handle, e.Netem, true); err != nil {
 					return fmt.Errorf("change netem: %w", err)
 				}
-				t.installed[i].Netem = e.Netem
 			}
 		}
 		return nil
 	}
-
-	root := netlink.QdiscAttrs{LinkIndex: idx, Handle: rootHandle, Parent: netlink.HANDLE_ROOT}
-	if len(t.installed) > 0 {
-		h.QdiscDel(&netlink.Prio{QdiscAttrs: root})
-		t.installed = nil
-	}
-	if len(want) == 0 {
-		return nil
+	h.QdiscDel(&netlink.Prio{QdiscAttrs: root})
+	if !slices.Contains(shape(want), true) {
+		return nil // nothing to shape: no qdiscs needed
 	}
 	prio := &netlink.Prio{
 		QdiscAttrs: root,
-		Bands:      16, // zero PriorityMap: unmatched traffic to class :1
+		Bands:      16, // zero PriorityMap: unclassified traffic to class :1
 	}
 	if err := h.QdiscReplace(prio); err != nil {
 		return fmt.Errorf("add root prio qdisc: %w", err)
 	}
-	fail := func(err error) error {
-		h.QdiscDel(prio)
-		return err
-	}
 	for i, e := range want {
+		if e.Netem == (NetemSpec{}) {
+			continue
+		}
 		band := uint16(minBand + i)
 		class := netlink.MakeHandle(rootMajor, band)
-		if e.Netem != (NetemSpec{}) { // none for DNS answers: matching queries never pass
-			handle := netlink.MakeHandle(netemMajor+band, 0)
-			if err := netemQdisc(t.pid, idx, class, handle, e.Netem, false); err != nil {
-				return fail(fmt.Errorf("add netem: %w", err))
-			}
-		}
-		var actions []netlink.Action
-		if e.Prog != nil {
-			actions = []netlink.Action{&netlink.BpfAction{
-				ActionAttrs: netlink.ActionAttrs{Action: netlink.TC_ACT_PIPE},
-				Fd:          e.Prog.FD(),
-				Name:        "teletap-" + e.Fault,
-			}}
-		}
-		// Filter priority follows fault order, so the first fault wins.
-		for _, f := range u32Filters(e.Match, t.direction == Ingress) {
-			err := h.FilterAdd(&netlink.U32{
-				FilterAttrs: netlink.FilterAttrs{
-					LinkIndex: idx,
-					Parent:    rootHandle,
-					Priority:  band*4 + f.prio,
-					Protocol:  f.proto,
-				},
-				ClassId: class,
-				Sel:     f.sel, // nil = match all
-				Actions: actions,
-			})
-			if err != nil {
-				return fail(fmt.Errorf("add u32 filter: %w", err))
-			}
+		handle := netlink.MakeHandle(netemMajor+band, 0)
+		if err := netemQdisc(t.pid, idx, class, handle, e.Netem, false); err != nil {
+			h.QdiscDel(prio)
+			return fmt.Errorf("add netem: %w", err)
 		}
 	}
-	t.installed = want
 	return nil
+}
+
+// applyClassifier loads a classifier for the entries and attaches it, or
+// swaps it in for the current one.
+func (t *tcIface) applyClassifier(idx int, want []tcEntry) error {
+	objs, st, err := newClassifier(want, t.direction == Ingress, t.state)
+	if err != nil {
+		return err
+	}
+	if t.link != nil {
+		if err := t.link.Update(objs.Classify); err != nil {
+			objs.Close()
+			return fmt.Errorf("update tcx link: %w", err)
+		}
+		t.objs.Close()
+	} else {
+		err := netns.Do(t.pid, func() error {
+			l, err := link.AttachTCX(link.TCXOptions{
+				Interface: idx, Program: objs.Classify, Attach: ebpf.AttachTCXEgress,
+			})
+			t.link = l
+			return err
+		})
+		if err != nil {
+			objs.Close()
+			if t.state == nil {
+				st.close()
+			}
+			return fmt.Errorf("attach tcx: %w", err)
+		}
+	}
+	t.objs, t.state = objs, st
+	return nil
+}
+
+// teardown removes the classifier and the qdiscs (errors expected if the
+// pod is gone).
+func (t *tcIface) teardown() {
+	if t.link != nil {
+		t.link.Close()
+	}
+	if t.objs != nil {
+		t.objs.Close()
+	}
+	t.state.close()
+	if len(t.installed) > 0 {
+		if h, err := netns.Handle(t.pid); err == nil {
+			if l, err := h.LinkByName(t.dev); err == nil {
+				h.QdiscDel(&netlink.Prio{QdiscAttrs: netlink.QdiscAttrs{
+					LinkIndex: l.Attrs().Index, Handle: rootHandle, Parent: netlink.HANDLE_ROOT,
+				}})
+			}
+			h.Close()
+		}
+	}
+	t.link, t.objs, t.state, t.installed = nil, nil, nil, nil
 }
 
 // stats returns the installs per fault, with netem counters.
@@ -217,11 +270,11 @@ func (t *tcIface) stats() map[string][]Install {
 		return out
 	}
 	defer h.Close()
-	link, err := h.LinkByName(t.dev)
+	l, err := h.LinkByName(t.dev)
 	if err != nil {
 		return out
 	}
-	qdiscs, _ := h.QdiscList(link)
+	qdiscs, _ := h.QdiscList(l)
 	for i, e := range t.installed {
 		st := Install{Pod: t.pod, Interface: t.dev, Direction: t.direction}
 		handle := netlink.MakeHandle(netemMajor+uint16(minBand+i), 0)
@@ -255,107 +308,6 @@ func cleanupTC(pid int) {
 			h.QdiscDel(q)
 		}
 	}
-}
-
-type u32Filter struct {
-	proto uint16
-	prio  uint16
-	sel   *netlink.TcU32Sel
-}
-
-// u32Filters returns filters matching the peer networks and ports. Keys within
-// one filter are ANDed, the filters are ORed. Values are in host byte order,
-// the netlink library converts them. Ports assume IPv4 headers without
-// options and IPv6 headers without extension headers.
-func u32Filters(mt pods.Match, peerIsSrc bool) []u32Filter {
-	if len(mt.Nets) == 0 && len(mt.Ports) == 0 {
-		return []u32Filter{{proto: unix.ETH_P_ALL, prio: prioAll}}
-	}
-	type family struct {
-		proto          uint16
-		prio           uint16
-		srcOff, dstOff int32
-		l4Off          int32
-		nextHdr        func(p uint8) netlink.TcU32Key
-		extra          []netlink.TcU32Key
-		addrLen        int
-		nets           []*net.IPNet
-		matchesAllNets bool
-	}
-	v4 := &family{proto: unix.ETH_P_IP, prio: prioV4, srcOff: 12, dstOff: 16, l4Off: 20, addrLen: 4,
-		nextHdr: func(p uint8) netlink.TcU32Key {
-			return netlink.TcU32Key{Mask: 0x00ff0000, Val: uint32(p) << 16, Off: 8}
-		},
-		extra: []netlink.TcU32Key{{Mask: 0x0f000000, Val: 0x05000000, Off: 0}}, // IHL = 5
-	}
-	v6 := &family{proto: unix.ETH_P_IPV6, prio: prioV6, srcOff: 8, dstOff: 24, l4Off: 40, addrLen: 16,
-		nextHdr: func(p uint8) netlink.TcU32Key {
-			return netlink.TcU32Key{Mask: 0x0000ff00, Val: uint32(p) << 8, Off: 4}
-		},
-	}
-	for _, n := range mt.Nets {
-		if len(n.IP) == 4 {
-			v4.nets = append(v4.nets, n)
-		} else {
-			v6.nets = append(v6.nets, n)
-		}
-	}
-	if len(mt.Nets) == 0 {
-		v4.matchesAllNets, v6.matchesAllNets = true, true
-	}
-
-	var out []u32Filter
-	for _, fam := range []*family{v4, v6} {
-		addrKeys := [][]netlink.TcU32Key{}
-		if fam.matchesAllNets {
-			addrKeys = append(addrKeys, nil)
-		}
-		for _, n := range fam.nets {
-			off := fam.dstOff
-			if peerIsSrc {
-				off = fam.srcOff
-			}
-			addrKeys = append(addrKeys, ipKeys(n, off))
-		}
-		for _, ak := range addrKeys {
-			if len(mt.Ports) == 0 {
-				out = append(out, u32Filter{fam.proto, fam.prio, u32Sel(ak)})
-				continue
-			}
-			for _, l4 := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
-				for _, port := range mt.Ports {
-					for _, pk := range []netlink.TcU32Key{
-						{Mask: 0xffff0000, Val: uint32(port) << 16, Off: fam.l4Off}, // source port
-						{Mask: 0x0000ffff, Val: uint32(port), Off: fam.l4Off},       // destination port
-					} {
-						keys := append(append(append([]netlink.TcU32Key{}, ak...), fam.extra...), fam.nextHdr(l4), pk)
-						out = append(out, u32Filter{fam.proto, fam.prio, u32Sel(keys)})
-					}
-				}
-			}
-		}
-	}
-	return out
-}
-
-func u32Sel(keys []netlink.TcU32Key) *netlink.TcU32Sel {
-	if len(keys) == 0 {
-		keys = []netlink.TcU32Key{{}} // match everything of the protocol
-	}
-	return &netlink.TcU32Sel{Flags: netlink.TC_U32_TERMINAL, Keys: keys}
-}
-
-// ipKeys matches an address at off in the IP header, one key per 32-bit word.
-func ipKeys(n *net.IPNet, off int32) []netlink.TcU32Key {
-	var keys []netlink.TcU32Key
-	for i := 0; i < len(n.IP); i += 4 {
-		mask := binary.BigEndian.Uint32(n.Mask[i:])
-		if mask != 0 {
-			val := binary.BigEndian.Uint32(n.IP[i:]) & mask
-			keys = append(keys, netlink.TcU32Key{Mask: mask, Val: val, Off: off + int32(i)})
-		}
-	}
-	return keys
 }
 
 // Netem attributes missing from the netlink library.

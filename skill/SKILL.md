@@ -69,9 +69,9 @@ tt.apply([...])                          # replace all faults with an ordered li
 A fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s, disabled)`:
 
 - `direction`: `"egress"` (default) for packets from the pods to the peers, `"ingress"` for packets from the peers to the pods, `"both"`.
-- Action: exactly one of netem parameters, `reject=True`, or `dns_answer=...`.
-- Match: optional conditions narrowing the packets, checked by BPF; the status then shows `matched` (and `answered`).
-- Each packet gets at most one netem/dns_answer fault, the first matching one in order. `reject` applies before them.
+- Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, or `redirect=...`.
+- Match: optional conditions narrowing the packets, checked by BPF; the status then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`.
+- Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
 - `set()` raises if a node cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
 
@@ -83,11 +83,16 @@ A fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s
 | `rate_kbit`, `limit` | Bandwidth limit; queue length in packets (default sized from the delay) |
 | `reject=True` | Refuse: TCP with a reset, others with ICMP port unreachable. No match conditions. |
 | `dns_answer=` | `nxdomain`, `servfail`, `refused`, `nodata`: answer the queries at once instead of letting them reach the server. Needs `dns_names`. |
+| `redirect=` | Send the pods' new TCP connections to the peers elsewhere: `"ns/svc[:port]"` (ClusterIP, still load-balanced), a Pod, or `"ip[:port]"`. Rewrites `connect()` (cgroup BPF), so all containers, IPv4 and IPv6. Only `connections_pct` can narrow it (random per connect). |
+| `close="fin"` | Close matching TCP connections cleanly, existing and new, idle ones too: teletap shuts down each socket's sending side (as `kill(fin=True)`), at once or `after_s` after it first saw the connection. Only `after_s` and `connections_pct`. |
+| `close="reset"` | Reset matching TCP connections: the first matching segment of each becomes a reset, the peer answers the pods' next segments with resets. Without match conditions, every connection right after its handshake. |
 
 | Match | Packets |
 |---|---|
 | `tcp_flags=` | TCP segments with any of these flags: `syn`, `synack`, `fin`, `rst` |
 | `after_bytes=N` | TCP payload beyond N bytes per flow and direction |
+| `after_s=T` | TCP segments once the flow is T seconds old (idle connections: at their next segment) |
+| `connections_pct=P` | Only P% of TCP connections, the same ones for their whole life and in every fault with the same P on the same side (Service NAT changes the addresses) |
 | `dns_names=` | DNS over UDP about these names or their subdomains |
 
 Recipes:
@@ -100,11 +105,22 @@ tt.set("nxd",     "demo/app=client", "kube-system/kube-dns",
        dns_names="echo.demo.svc.cluster.local", dns_answer="nxdomain")
 tt.set("slowdns", "demo/app=client", dns_names="demo.svc.cluster.local", delay_ms=700)
 tt.set("slowin",  "demo/echo", "demo/app=client", direction="ingress", delay_ms=50)  # requests arrive late
+tt.set("aging",   "demo/app=client", "demo/echo", after_s=30, loss_pct=20)        # old pooled connections go bad
+tt.set("some",    "demo/app=client", "demo/echo", connections_pct=10, close="reset")  # 10% of connections reset
+tt.set("cut",     "demo/echo", "demo/app=client", after_bytes=1_000_000, close="reset")  # downloads reset at 1 MB
+tt.set("idle",    "demo/echo", "demo/app=client", after_s=30, close="fin")       # server closes connections after 30 s
+tt.set("canary",  "demo/app=client", "demo/echo", connections_pct=5, redirect="demo/echo-broken")  # 5% to a bad backend
+tt.set("refuse",  "demo/app=client", "demo/echo", connections_pct=50, redirect="10.244.1.2:9999")  # half refused
 tt.kill("demo/app=client", "demo/echo")              # reset established connections now
+tt.kill("demo/app=client", "demo/echo", fin=True)    # close them cleanly now (FIN)
 ```
 
+Faults are declarative: they are kept and reconciled, so they apply to pods and connections that appear later. `kill` acts once, on the connections that exist: with `fin=True` teletap shuts down each socket's sending side through the owning process's descriptor (`pidfd_getfd`), so the peer sees a normal close after the data already sent and the local application notices at its next read or write.
+
 - Direction matters: data of a download flows from the server, so stalling it needs `pods` = server (egress), or `pods` = client with `direction="ingress"`.
-- `after_bytes` counts connections that existed before the fault from when the fault was set.
+- `after_bytes` and `after_s` count connections that existed before the fault from when the fault first saw them. Neither matches the handshake.
+- The install counters (`packets`, `drops`) are netem's; `close` faults have no netem, see `matched` and `connections`. For `redirect`, `matched` counts connects to the peers and `connections` those redirected.
+- `redirect` acts on new connections: `kill` existing ones to move them. Redirected connections no longer go to the original peer, so faults and `kill` with that peer miss them; select them by the target (or by `ports`).
 - DNS names are matched in the question, case-insensitively, at most 128 bytes in wire format. DNS over TCP is not matched. Pods resolve through search domains (`echo` is tried as `echo.demo.svc.cluster.local` first), so name the full name.
 - Packets dropped by egress netem never reach `pcap` (captured after the qdisc); `reject` drops before the interface too.
 - `fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `direction`, `match`, `action`); `apply` also takes that nested form.

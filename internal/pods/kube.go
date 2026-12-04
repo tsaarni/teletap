@@ -360,9 +360,10 @@ func (k *KubeClient) podsBySelector(ctx context.Context, ns, selector string) ([
 type portMap struct{ Port, Target uint16 }
 
 type serviceInfo struct {
-	IPs      []string // ClusterIPs and endpoint addresses
-	Ports    []portMap
-	Selector map[string]string
+	ClusterIPs []string
+	IPs        []string // ClusterIPs and endpoint addresses
+	Ports      []portMap
+	Selector   map[string]string
 }
 
 // service returns the ClusterIPs and endpoints of a Service, so that traffic
@@ -412,6 +413,7 @@ func buildServiceInfo(svc *corev1.Service, slicesList []*discoveryv1.EndpointSli
 	for _, ip := range svc.Spec.ClusterIPs {
 		if ip != "" && ip != "None" {
 			info.IPs = append(info.IPs, ip)
+			info.ClusterIPs = append(info.ClusterIPs, ip)
 		}
 	}
 	for _, s := range slicesList {

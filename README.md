@@ -8,7 +8,9 @@ teletap can:
 - refuse connections (nftables reject)
 - drop TCP handshakes, or stop a download after some bytes (eBPF program on tc, with netem)
 - send DNS errors (eBPF program on tc that answers the queries)
-- close open connections (sock_diag socket destroy, like `ss -K`)
+- reset connections after some bytes or seconds, or only some of them (eBPF program on tc), or close them cleanly after some seconds
+- send some of the new connections to another Service or address (eBPF program on the pod's cgroup, `connect()`)
+- close open connections, with a reset (sock_diag socket destroy, like `ss -K`) or cleanly (`shutdown()` through `pidfd_getfd`)
 - show sockets and the processes that own them (sock_diag and `/proc`)
 - show connection tracking entries (netfilter conntrack)
 - report TCP events and dropped packets, with the reason the kernel gives (eBPF tracepoints)
@@ -28,7 +30,7 @@ kubectl apply -f https://raw.githubusercontent.com/tsaarni/teletap/main/deploy/t
 
 The command creates the namespace `teletap`. It runs one teletap pod on each node. The pods are privileged. teletap can read pods, Services and EndpointSlices.
 
-teletap needs a container runtime with NRI enabled (containerd 2.x or CRI-O). It connects to `/var/run/nri/nri.sock`. If your nodes use another path, change `TELETAP_NRI_SOCKET` and the `hostPath` in the manifest.
+teletap needs Linux 6.6 or later (TCX) and a container runtime with NRI enabled (containerd 2.x or CRI-O). It connects to `/var/run/nri/nri.sock`. If your nodes use another path, change `TELETAP_NRI_SOCKET` and the `hostPath` in the manifest.
 
 To remove teletap, run `kubectl delete -f` with the same URL. teletap removes all faults when it stops.
 

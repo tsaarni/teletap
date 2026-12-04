@@ -262,10 +262,17 @@ paths:
   /kill:
     post:
       tags: [faults]
-      summary: Reset TCP connections
+      summary: Reset or close TCP connections
       description: |
-        Destroys the TCP sockets (IPv4) of the pods with a matching remote end, like
-        `ss -K`: the application gets ECONNABORTED and the peer a reset.
+        Ends the TCP connections (IPv4 and IPv6) of the pods with a matching remote
+        end, once: connections opened later are not affected.
+
+        By default the sockets are destroyed, like `ss -K`: the application gets
+        ECONNABORTED and the peer a reset. With `fin`, teletap shuts down the
+        sending side of each socket through a copy of the process's descriptor
+        (`pidfd_getfd`): the kernel sends a FIN after the data already queued and
+        the peer sees a normal close. The local application notices only when it
+        reads the peer's close or writes again.
       operationId: kill
       requestBody:
         required: true
@@ -275,7 +282,12 @@ paths:
               allOf:
                 - $ref: "#/components/schemas/Selection"
                 - required: [pods]
-            example: { pods: demo/app=client, peers: demo/echo }
+                - type: object
+                  properties:
+                    fin:
+                      type: boolean
+                      description: Close cleanly with a FIN instead of a reset.
+            example: { pods: demo/app=client, peers: demo/echo, fin: true }
       responses:
         "200":
           description: The connections reset, or tried to.
@@ -593,7 +605,8 @@ components:
       type: object
       description: |
         Conditions narrowing the packets, checked by BPF. TCP and DNS conditions
-        cannot be combined. Not allowed with `reject`.
+        cannot be combined. Not allowed with `reject`. The conditions on a flow's
+        progress (`after_bytes`, `after_s`) never match the handshake.
       properties:
         tcp_flags:
           type: array
@@ -605,6 +618,22 @@ components:
           description: |
             TCP payload beyond this many bytes per flow and direction. Connections
             that existed before are counted from when the fault was set.
+        after_s:
+          type: number
+          exclusiveMinimum: 0
+          description: |
+            TCP segments once the flow is this many seconds old. Connections that
+            existed before are counted from when the fault first saw them. An idle
+            connection is affected at its next segment.
+        connections_pct:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: |
+            Only this share of TCP connections, picked by a hash of their addresses
+            and ports: a connection is picked or not for its whole life, and faults
+            with the same share pick the same connections when they see the same
+            addresses (on the same side of a Service's NAT).
         dns_names:
           type: array
           maxItems: 64
@@ -626,6 +655,38 @@ components:
           type: string
           enum: [nxdomain, servfail, refused, nodata]
           description: Answer DNS queries at once instead of letting them reach the server. Needs `match.dns_names`.
+        close:
+          type: string
+          enum: [reset, fin]
+          description: |
+            End matching TCP connections.
+
+            `fin` closes them cleanly: teletap shuts down the sending side of each
+            connection's socket through the owning process (`pidfd_getfd`), at once
+            or `after_s` after it first saw the connection, so the peer sees a FIN
+            after the data already sent. Applies to existing and new connections,
+            idle ones included; only `after_s` and `connections_pct` can be
+            combined with it.
+
+            `reset` turns the first matching segment
+            of each connection into a reset, so the peer sees the connection reset
+            and answers the pods' next segments with resets. Without match
+            conditions every connection is reset at its first segment after the
+            handshake. Combine with
+            `after_bytes`, `after_s` and `connections_pct` to choose when and
+            which.
+        redirect:
+          type: string
+          examples: [demo/echo-broken, "demo/echo:8080", "10.0.0.5:9999", "[fd00::5]:80"]
+          description: |
+            Send the pods' new TCP connections to the peers and ports somewhere
+            else, by rewriting the destination of their `connect()` calls (cgroup
+            BPF on the pod): a Service (its ClusterIP, so still load-balanced), a
+            Pod, or an address, optionally with a port (default: the port
+            connected to). Applies to all containers of the pod, IPv4 and IPv6,
+            and to connections opened after the fault is set. Only
+            `connections_pct` can narrow it, picked at random per connect. Faults
+            on the original peer do not follow redirected connections.
       minProperties: 1
       maxProperties: 1
 
@@ -685,7 +746,15 @@ components:
           items: { $ref: "#/components/schemas/Install" }
         matched:
           type: integer
-          description: Packets meeting the match conditions.
+          description: |
+            Packets the fault acted on (it matched peers, ports and conditions,
+            and no earlier fault took them). For `redirect`, connects to the peers
+            and ports; for `close: fin`, connections waiting to be closed.
+        connections:
+          type: integer
+          description: |
+            TCP flows that started to meet the match conditions, counted per
+            direction. For `redirect`, connections redirected.
         answered:
           type: integer
           description: DNS queries answered by `dns_answer`.
@@ -697,7 +766,8 @@ components:
       type: object
       description: |
         One place the fault is installed, with its counters. For netem these are
-        the packets passed and dropped by netem, for reject the packets rejected.
+        the packets passed and dropped by netem, for reject the packets rejected,
+        for redirect (interface `cgroup`) the connections redirected.
       properties:
         pod: { type: string }
         interface:

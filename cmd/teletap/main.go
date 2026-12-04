@@ -56,6 +56,9 @@ func main() {
 		go t.Run()
 	}
 	s.Faults = fault.New(s.Pods, onPods)
+	if s.Tracer != nil {
+		s.Faults.SetTracer(s.Tracer)
+	}
 	s.Faults.CleanupStale()
 	s.Pods.SetOnKubeChange(s.Faults.Trigger)
 	s.Pods.WatchNodePods()

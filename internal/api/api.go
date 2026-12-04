@@ -12,7 +12,7 @@
 //	GET    /faults/{name}
 //	PUT    /faults/{name}   create or update a fault (spec)
 //	DELETE /faults/{name}   returns the removed fault
-//	POST   /kill            reset TCP connections: {pods, peers, ports}
+//	POST   /kill            reset TCP connections, or close them (fin): {pods, peers, ports, fin}
 //	GET    /sockets         sockets of pods with owning process
 //	GET    /conntrack       conntrack entries (Service NAT)
 //	DELETE /conntrack       delete them
@@ -203,11 +203,11 @@ func (s *Server) clearFaults(w http.ResponseWriter, r *http.Request) {
 
 // kill resets the TCP connections of pods to peers: {pods, peers, ports}.
 func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
-	var sel pods.Selection
-	if !decode(w, r, &sel) {
+	var req fault.KillRequest
+	if !decode(w, r, &req) {
 		return
 	}
-	killed, err := s.Faults.Kill(r.Context(), sel)
+	killed, err := s.Faults.Kill(r.Context(), req)
 	if err != nil {
 		writeErr(w, 400, err)
 		return

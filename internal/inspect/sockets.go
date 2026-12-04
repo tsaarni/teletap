@@ -177,6 +177,22 @@ type socketOwner struct {
 	comm string
 }
 
+// SocketOwners returns the process (node PID) and file descriptor holding
+// each of the socket inodes, if any.
+func SocketOwners(inodes []uint32) map[uint32][2]int {
+	out := map[uint32][2]int{}
+	if len(inodes) == 0 {
+		return out
+	}
+	all := socketOwners()
+	for _, ino := range inodes {
+		if o, ok := all[ino]; ok {
+			out[ino] = [2]int{o.pid, o.fd}
+		}
+	}
+	return out
+}
+
 // socketOwners maps socket inodes to the processes holding them, by reading
 // /proc/<pid>/fd of all processes on the node (hostPID).
 func socketOwners() map[uint32]socketOwner {
