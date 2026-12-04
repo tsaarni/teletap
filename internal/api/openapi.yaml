@@ -400,10 +400,13 @@ paths:
           `ports` and `proto` filter, and changes of injected faults affecting the pod
           (installed, updated, removed, expired). Wireshark shows them as frames
           in the packet list with the event as info (display filter
-          `systemd_journal`, or e.g. `frame contains "TELETAP_TYPE=drop"`); tcpdump
-          skips them. MESSAGE is a one-line summary, e.g. `connect tcp
-          10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms` or `injected fault slow
-          installed: netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
+          `systemd_journal`; Wireshark 5.0.0 lacks that dissector, use
+          `frame contains "__REALTIME_TIMESTAMP="` or the Lua plugin
+          `wireshark/teletap.lua`, which adds the fields below as `teletap.*`);
+          tcpdump skips them. MESSAGE is a one-line summary, e.g. `TCP connected
+          10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms`, `kernel drop TCP
+          10.244.2.7:8080 -> 10.244.1.5: NO_SOCKET (no socket for the port)` or
+          `injected fault slow installed: netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
           `TELETAP_SRC`, `TELETAP_DST`, `TELETAP_STATE`, `TELETAP_OLD_STATE`,
           `TELETAP_CONNECT_MS`, `TELETAP_REASON` (injected-fault changes: `TELETAP_FAULT`,
           `TELETAP_CHANGE`). Event times come from the kernel's monotonic clock
@@ -414,9 +417,11 @@ paths:
         - Comments on the first packet of each TCP or UDP flow (5-tuple, either
           direction, first seen in the capture): when one end is a Service ClusterIP,
           the NAT kube-proxy applied, from a conntrack lookup for the flow on the
-          node, e.g. `DNAT -> echo-x.demo.pod 10.244.1.7:8080`; and the pod's process
-          owning the socket (or, for a connection not accepted yet, the listening
-          one), e.g. `process app/curl pid 123` (container/command, node PID). The
+          node, e.g. `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod
+          10.244.1.7:8080` or `SNAT: peer sees source 10.244.0.1:50000`; and the
+          pod's process owning the socket (or, for a connection not accepted yet,
+          the listening one), e.g. `socket owner: curl pid 123 (container app)`
+          (node PID). The
           owner is recorded by BPF tracing when the connection starts (TCP connect or
           accept, a UDP datagram sent) or the socket is bound (TCP listen, UDP bind),
           so it is found even for short-lived sockets already closed; sockets still

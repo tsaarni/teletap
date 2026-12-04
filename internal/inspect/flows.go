@@ -41,11 +41,11 @@ type Process struct {
 }
 
 func (p Process) String() string {
-	name := p.Comm
+	s := fmt.Sprintf("socket owner: %s pid %d", p.Comm, p.PID)
 	if p.Container != "" {
-		name = p.Container + "/" + p.Comm
+		s += " (container " + p.Container + ")"
 	}
-	return fmt.Sprintf("process %s pid %d", name, p.PID)
+	return s
 }
 
 const (
@@ -178,8 +178,9 @@ const natNote = "The first packet of each TCP or UDP flow seen in the capture wi
 	"Wireshark display filter: frame.comment)."
 
 // NAT annotates flows with a Service ClusterIP end (isClusterIP) with the NAT
-// kube-proxy applied, from the node's conntrack table, e.g. "DNAT ->
-// echo-x.demo.pod 10.244.1.7:8080"; nameOf names the addresses. The
+// kube-proxy applied, from the node's conntrack table, e.g. "Service DNAT:
+// echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080"; nameOf names the
+// addresses. The
 // outbound SYN is captured on the pod's eth0 before it reaches the host
 // netns, where the NAT entry is created, so a miss is retried once on the
 // flow's next packet.
@@ -188,9 +189,17 @@ func NAT(isClusterIP func(netip.Addr) bool, nameOf func(netip.Addr) (string, boo
 }
 
 func newNAT(nat natTable, isClusterIP func(netip.Addr) bool, nameOf func(netip.Addr) (string, bool)) Annotator {
+	// "name ip:port", or "ip:port" without a name.
 	addrName := func(a netip.AddrPort) string {
 		if name, ok := nameOf(a.Addr()); ok {
 			return name + " " + a.String()
+		}
+		return a.String()
+	}
+	// A Service is "name:port": its ClusterIP is in the packet.
+	svcName := func(a netip.AddrPort) string {
+		if name, ok := nameOf(a.Addr()); ok {
+			return fmt.Sprintf("%s:%d", name, a.Port())
 		}
 		return a.String()
 	}
@@ -214,10 +223,10 @@ func newNAT(nat natTable, isClusterIP func(netip.Addr) bool, nameOf func(netip.A
 			}
 			var out []string
 			if replySrc != dst {
-				out = append(out, "DNAT -> "+addrName(replySrc))
+				out = append(out, "Service DNAT: "+svcName(dst)+" -> "+addrName(replySrc))
 			}
 			if replyDst != src {
-				out = append(out, "SNAT -> "+addrName(replyDst))
+				out = append(out, "SNAT: peer sees source "+addrName(replyDst))
 			}
 			return out, false
 		},

@@ -78,7 +78,7 @@ func TestFlowNAT(t *testing.T) {
 	}
 	// kube-proxy creates the entry when the SYN reaches the host netns.
 	nat.entries["6 10.244.1.10:40000 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:40000"
-	if c := tr.testComments(synAck); strings.Join(c, "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" {
+	if c := tr.testComments(synAck); strings.Join(c, "|") != "Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080" {
 		t.Errorf("retry: %q", c)
 	}
 	for range 3 {
@@ -120,11 +120,11 @@ func TestFlowNATReply(t *testing.T) {
 	}}
 	tr := newTracker([]Annotator{testNAT(nat)}, nil)
 	c := tr.testComments(flowPkt(tcp4(clusterIP, podIP, 80, 40000), false))
-	if got := strings.Join(c, "|"); got != "DNAT -> echo-x.demo.pod 10.244.1.7:8080|SNAT -> 10.244.0.1:50000" {
+	if got := strings.Join(c, "|"); got != "Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080|SNAT: peer sees source 10.244.0.1:50000" {
 		t.Errorf("got %q", got)
 	}
 	c = tr.testComments(flowPkt(v6(ipv6(udp, "fd00::10", "fd00:96::20", ports(5353, 53))), true))
-	if got := strings.Join(c, "|"); got != "DNAT -> [fd00::7]:53" {
+	if got := strings.Join(c, "|"); got != "Service DNAT: [fd00:96::20]:53 -> [fd00::7]:53" {
 		t.Errorf("IPv6: %q", got)
 	}
 }

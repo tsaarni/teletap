@@ -98,7 +98,7 @@ func networkCounters(pid int, iface string) Annotator {
 // netCounters are curated TCP counters of the netns of pid (0: the node's)
 // and the interface's drops. Unreadable ones are left out.
 func netCounters(pid int, iface string) CounterGroup {
-	g := CounterGroup{Name: "pod network"}
+	g := CounterGroup{Name: "pod network (nstat)"}
 	dir := fmt.Sprintf("/proc/%d/net", pid)
 	if pid == 0 {
 		// teletap is hostNetwork: pid 1 is in the node's netns either way

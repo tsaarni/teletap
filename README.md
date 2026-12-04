@@ -65,6 +65,14 @@ The [API reference](https://editor.swagger.io/?url=https://raw.githubusercontent
 
 To use all nodes at the same time, use the Python driver in [skill/](skill/SKILL.md).
 
+Capture a pod's packets, with TCP events, injected-fault changes and per-flow comments (Service NAT, socket owner) in the file:
+
+```bash
+curl -o client.pcapng 'localhost:9050/pcap?pod=demo/app=client&duration=10'
+```
+
+To filter on the events and comments in Wireshark, copy [wireshark/teletap.lua](wireshark/teletap.lua) to your personal Lua plugins folder (Help → About Wireshark → Folders), for example `~/.local/lib/wireshark/plugins`. It adds fields such as `teletap.type == "retransmit"` and `teletap.process == "nslookup"`.
+
 ## Try it in kind
 
 This command creates a kind cluster, installs teletap and starts a demo application:

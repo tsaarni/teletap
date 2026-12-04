@@ -540,7 +540,7 @@ func TestStreamNotes(t *testing.T) {
 	in := []Note{
 		{Time: ts, Message: "fault slow installed: netem delay 50ms; egress",
 			Fields: []pcapng.Field{{Name: "TELETAP_TYPE", Value: "fault"}}},
-		{Time: ts, Message: "retransmit tcp 10.0.0.1:1234 -> 10.0.0.2:80", Proto: "tcp",
+		{Time: ts, Message: "TCP retransmit 10.0.0.1:1234 -> 10.0.0.2:80", Proto: "tcp",
 			Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:80")},
 		{Time: ts, Message: "port 22: filtered out", Proto: "tcp", Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:22")},
 	}
@@ -584,7 +584,7 @@ func TestStreamNotes(t *testing.T) {
 		"SHB", "IDB", "EPB",
 		"__REALTIME_TIMESTAMP=1000002|MESSAGE=fault slow installed: netem delay 50ms; egress|TELETAP_TYPE=fault|",
 		"EPB",
-		"__REALTIME_TIMESTAMP=1000002|MESSAGE=retransmit tcp 10.0.0.1:1234 -> 10.0.0.2:80|",
+		"__REALTIME_TIMESTAMP=1000002|MESSAGE=TCP retransmit 10.0.0.1:1234 -> 10.0.0.2:80|",
 		"EPB", "EPB", "ISB",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -619,7 +619,7 @@ func TestStreamAnnotators(t *testing.T) {
 	src := &fakeSource{pkts: [][]byte{tcp4(podIP, clusterIP, 40000, 80)}, loop: true}
 	blocks := runStream(t, context.Background(), src, &testWriter{}, StreamOptions{Count: 2, Annotators: []Annotator{a, b}}, fast)
 	epbs := byType(blocks, 6)
-	if len(epbs) != 2 || strings.Join(epbs[0].comments(), "|") != "DNAT -> echo-x.demo.pod 10.244.1.7:8080" ||
+	if len(epbs) != 2 || strings.Join(epbs[0].comments(), "|") != "Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080" ||
 		len(epbs[1].comments()) != 0 {
 		t.Errorf("EPB comments %q", [][]string{epbs[0].comments(), epbs[1].comments()})
 	}

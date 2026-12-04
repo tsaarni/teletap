@@ -438,28 +438,11 @@ func (s *Server) flowOwner(
 	}
 }
 
-// eventNote is a TCP event as a note, e.g. MESSAGE "connect tcp
-// 10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms" with TELETAP_* fields.
+// eventNote is a TCP event as a note, e.g. MESSAGE "TCP connected
+// 10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms" with TELETAP_* fields.
 func eventNote(e *trace.Event) inspect.Note {
 	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: addrPort(e.Src), Dst: addrPort(e.Dst)}
-	msg := e.Type
-	if e.Proto != "" {
-		msg += " " + e.Proto
-	}
-	msg += " " + addrText(e.Src) + " -> " + addrText(e.Dst)
-	detail := e.State
-	switch e.Type {
-	case "connect":
-		detail = strconv.FormatFloat(e.ConnectMs, 'f', 1, 64) + " ms"
-	case "state":
-		detail = e.OldState + " -> " + e.State
-	case "drop":
-		detail = e.Reason
-	}
-	if detail != "" {
-		msg += ": " + detail
-	}
-	n.Message = msg
+	n.Message = eventMessage(e)
 	add := func(name, v string) {
 		if v != "" {
 			n.Fields = append(n.Fields, pcapng.Field{Name: "TELETAP_" + name, Value: v})
@@ -476,6 +459,45 @@ func eventNote(e *trace.Event) inspect.Note {
 	}
 	add("REASON", e.Reason)
 	return n
+}
+
+// dropHints explain the kernel drop reasons common with injected faults.
+var dropHints = map[string]string{
+	"QDISC_DROP":     "netem loss or full queue",
+	"NETFILTER_DROP": "firewall rule",
+	"NO_SOCKET":      "no socket for the port",
+}
+
+// eventMessage is a TCP event in one line, e.g. "TCP connected
+// 10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms".
+func eventMessage(e *trace.Event) string {
+	conn := addrText(e.Src) + " -> " + addrText(e.Dst)
+	switch e.Type {
+	case "connect":
+		return "TCP connected " + conn + " in " + strconv.FormatFloat(e.ConnectMs, 'f', 1, 64) + " ms"
+	case "state":
+		return "TCP state " + conn + ": " + e.OldState + " -> " + e.State
+	case "retransmit":
+		return "TCP retransmit " + conn + inState(e.State)
+	case "reset_sent":
+		return "TCP RST sent " + conn + inState(e.State)
+	case "reset_received":
+		return "TCP RST received " + conn + inState(e.State)
+	case "drop":
+		msg := "kernel drop " + strings.ToUpper(e.Proto) + " " + conn + ": " + e.Reason
+		if h, ok := dropHints[e.Reason]; ok {
+			msg += " (" + h + ")"
+		}
+		return msg
+	}
+	return e.Type + " " + e.Proto + " " + conn + inState(e.State)
+}
+
+func inState(s string) string {
+	if s == "" {
+		return ""
+	}
+	return " (" + s + ")"
 }
 
 // faultNote is a fault change as a note, e.g. MESSAGE "injected fault slow
@@ -566,6 +588,11 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 		add := func(name string, v uint64) {
 			g.Counters = append(g.Counters, inspect.Counter{Name: name, Value: v})
 		}
+		scope := ""
+		if len(f.Status.Pods) > 1 {
+			scope = " (all pods)"
+		}
+		add("matched"+scope, f.Status.Matched)
 		for _, in := range f.Status.Installs {
 			if in.Pod != ref {
 				continue
@@ -575,19 +602,14 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 			case in.Interface == "cgroup":
 				add("connections redirected", in.Packets)
 			case f.Action.Netem != nil:
-				add(at+" netem sent", in.Packets)
-				add(at+" netem dropped", in.Drops)
+				add("netem "+at+" sent", in.Packets)
+				add("netem "+at+" dropped", in.Drops)
 			case f.Action.Reject:
 				add(at+" rejected", in.Packets)
 			default:
 				add(at+" packets", in.Packets)
 			}
 		}
-		scope := ""
-		if len(f.Status.Pods) > 1 {
-			scope = " (all pods)"
-		}
-		add("matched"+scope, f.Status.Matched)
 		add("connections"+scope, f.Status.Connections)
 		add("answered"+scope, f.Status.Answered)
 		gs = append(gs, g)
