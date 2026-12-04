@@ -51,6 +51,7 @@ type Manager struct {
 	fin     map[string]*finState // fault -> connections of a close="fin" fault
 	trigger chan struct{}
 	pending []pendingChange // since the last reconcile, sent at its end
+	cleaned bool            // the pods' leftovers of a previous instance are removed
 
 	subMu sync.Mutex
 	subs  map[chan Change]struct{}
@@ -478,6 +479,10 @@ func (m *Manager) reconcile() {
 	if m.onPods != nil {
 		m.onPods(local)
 	}
+	if !m.cleaned {
+		m.cleaned = true
+		m.cleanupPods(local)
+	}
 	alive := map[string]bool{}
 	for _, p := range local {
 		alive[p.Sandbox] = true
@@ -697,19 +702,22 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 	return out, nil
 }
 
-// CleanupStale removes qdiscs and nftables tables left by a previous
-// instance, in the node netns and in the netns of all local pods.
+// CleanupStale removes qdiscs left by a previous instance in the node netns.
+// Those in the pods' netns, and their nftables tables, are removed by the
+// first reconcile pass that lists the pods, before it installs anything: the
+// pods are known only once NRI has synchronized.
 func (m *Manager) CleanupStale() {
-	ctx, cancel := ctxTimeout()
-	defer cancel()
 	cleanupTC(0)
-	local, err := m.r.List(ctx)
-	if err != nil {
-		slog.Error("cleanup: listing pods failed", "err", err)
-		return
-	}
+}
+
+// cleanupPods removes qdiscs and nftables tables left by a previous instance
+// in the netns of the pods. Pods we already installed into (a new pod, from
+// NRI before this pass) are skipped: they have no leftovers.
+func (m *Manager) cleanupPods(local []*pods.Pod) {
 	for _, p := range local {
-		if !p.HostNetwork {
+		_, tc := m.tc[p.Sandbox+"/eth0"]
+		_, nft := m.nft[p.Sandbox]
+		if !p.HostNetwork && !tc && !nft {
 			cleanupTC(p.PID)
 			cleanupNft(p.PID)
 		}
