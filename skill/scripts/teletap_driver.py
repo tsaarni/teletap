@@ -839,6 +839,8 @@ def read_pcap(path: str) -> Table:
     while off + 16 <= len(data):
         sec, usec, caplen, length = _struct.unpack_from("<IIII", data, off)
         pkt = data[off + 16 : off + 16 + caplen]
+        if len(pkt) < caplen:
+            break  # partial last record: capture still running or cut off
         off += 16 + caplen
         row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{usec:06d}",
                "src": "", "dst": "", "proto": "", "flags": "", "len": length}  # fmt: skip
