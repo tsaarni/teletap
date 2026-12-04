@@ -255,6 +255,7 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		Version:  s.Version,
 		Request:  queryText(r.URL.RawQuery),
 		Faults:   faultLines(s.Faults.List(), ref),
+		Names:    s.Pods.NameOf,
 		Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
 	}}
 	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
@@ -378,7 +379,9 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	return gs
 }
 
-// tracerCounters are the tracer's TCP event and kernel drop counters.
+// tracerCounters are the tracer's TCP event and kernel drop counters. Drops
+// with reason PACKET_SOCK_ERROR are on packet capture sockets (including the
+// capture's own, overflowing), not drops of the pod's traffic: labelled so.
 func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, c := range cs {
@@ -390,7 +393,11 @@ func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
 		}}
 		drops := inspect.CounterGroup{Name: "kernel drops"}
 		for _, reason := range slices.Sorted(maps.Keys(c.Drops)) {
-			drops.Counters = append(drops.Counters, inspect.Counter{Name: reason, Value: c.Drops[reason]})
+			name := reason
+			if reason == "PACKET_SOCK_ERROR" {
+				name += " (capture sockets, incl. this one)"
+			}
+			drops.Counters = append(drops.Counters, inspect.Counter{Name: name, Value: c.Drops[reason]})
 		}
 		gs = append(gs, ev, drops)
 	}

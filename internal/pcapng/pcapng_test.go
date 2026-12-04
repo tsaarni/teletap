@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,33 @@ func TestStats(t *testing.T) {
 		0100 0500 636f756e74 000000  // opt_comment "count", padded
 		0000 0000
 		58000000`))
+}
+
+func TestNames(t *testing.T) {
+	var buf bytes.Buffer
+	err := NewWriter(&buf).Names(
+		NameRecord{netip.MustParseAddr("10.244.1.5"), "a.demo.pod"},
+		NameRecord{netip.MustParseAddr("fd00::1"), "echo.demo.svc"},
+		NameRecord{netip.MustParseAddr("::ffff:10.0.0.1"), "x.y.pod"}, // as IPv4
+		NameRecord{Name: "skipped"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, buf.Bytes(), unhex(t, `
+		04000000 58000000  // type, length 88
+		0100 0f00 0af40105 612e64656d6f2e706f6400 00  // ipv4 "a.demo.pod\0", padded
+		0200 1e00 fd000000000000000000000000000001
+		          6563686f2e64656d6f2e73766300 0000  // ipv6 "echo.demo.svc\0", padded
+		0100 0c00 0a000001 782e792e706f6400  // ipv4 "x.y.pod\0"
+		0000 0000  // nrb_record_end
+		58000000`))
+}
+
+func TestNamesEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	NewWriter(&buf).Names()
+	check(t, buf.Bytes(), unhex(t, `04000000 10000000 00000000 10000000`))
 }
 
 func TestOptionPadding(t *testing.T) {
@@ -245,7 +273,8 @@ func TestOneWritePerBlock(t *testing.T) {
 	w.Interface(LinkTypeEthernet, 65535)
 	w.Packet(0, time.Now(), make([]byte, 100), 100)
 	w.Stats(0, time.Now(), Uint64(IsbIfRecv, 1))
-	if c.n != 4 {
-		t.Errorf("%d writes for 4 blocks", c.n)
+	w.Names(NameRecord{netip.MustParseAddr("10.0.0.1"), "a.b.pod"})
+	if c.n != 5 {
+		t.Errorf("%d writes for 5 blocks", c.n)
 	}
 }

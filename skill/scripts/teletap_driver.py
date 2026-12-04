@@ -840,8 +840,8 @@ class Capture(_Stream):
 
 
 PACKET_COLUMNS: tuple[Column, ...] = (
-    ("TIME", "time"), ("DIR", "dir"), ("SRC", "src"), ("DST", "dst"), ("PROTO", "proto"),
-    ("FLAGS", "flags"), ("LEN", "len"),
+    ("TIME", "time"), ("DIR", "dir"), ("SRC", "src"), ("DST", "dst"), ("SRC_NAME", "src_name"),
+    ("DST_NAME", "dst_name"), ("PROTO", "proto"), ("FLAGS", "flags"), ("LEN", "len"),
 )  # fmt: skip
 
 _SHB_TYPE = b"\x0a\x0d\x0d\x0a"  # pcapng magic: Section Header Block type
@@ -851,18 +851,20 @@ _TCP_FLAGS = ((0x02, "S"), (0x10, "."), (0x08, "P"), (0x01, "F"), (0x04, "R"))
 def read_pcap(path: str) -> Table:
     """Read a pcapng or pcap file (Ethernet, as teletap writes it) into a Table of packets.
 
-    A partial last packet (capture still running or cut off) is left out.
+    A partial last packet (capture still running or cut off) is left out. src_name and
+    dst_name are the pod or Service (namespace/name) from pcapng name resolution blocks.
     """
     with open(path, "rb") as f:
         data = f.read()
-    pcapng = data[:4] == _SHB_TYPE
+    names: dict[str, str] = {}  # IP -> namespace/name, filled as name blocks are read
+    packets = _pcapng_packets(data, names) if data[:4] == _SHB_TYPE else _pcap_packets(data)
     rows = []
-    for ns, direction, pkt, length in (_pcapng_packets if pcapng else _pcap_packets)(data):
+    for ns, direction, pkt, length in packets:
         sec, frac = divmod(ns, 1_000_000_000)
         row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{frac:09d}",
-               "dir": direction, "src": "", "dst": "", "proto": "", "flags": "",
-               "len": length}  # fmt: skip
-        _decode(pkt, row)
+               "dir": direction, "src": "", "dst": "", "src_name": None, "dst_name": None,
+               "proto": "", "flags": "", "len": length}  # fmt: skip
+        _decode(pkt, row, names)
         rows.append(row)
     return Table(rows, PACKET_COLUMNS)
 
@@ -879,8 +881,11 @@ def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
         yield sec * 1_000_000_000 + usec * 1000, "", pkt, length
 
 
-def _pcapng_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
-    """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length)."""
+def _pcapng_packets(data: bytes, names: dict[str, str]) -> Iterator[tuple[int, str, bytes, int]]:
+    """pcapng Enhanced Packet Blocks as (time ns, "in"/"out"/"", data, original length).
+
+    Name Resolution Blocks, which come before the packets they name, go into names.
+    """
     bo, off, tsresol = "<", 0, []  # byte order from the SHB; units per second per interface
     while off + 12 <= len(data):
         if data[off : off + 4] == _SHB_TYPE:  # same in either byte order
@@ -894,6 +899,8 @@ def _pcapng_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
         if btype == 1:  # IDB
             opts = _pcapng_options(body[8:], bo)
             tsresol.append(_tsresol(opts.get(9, [b"\x06"])[0]))
+        elif btype == 4:  # NRB
+            _nrb_names(body, bo, names)
         elif btype == 6 and len(body) >= 20:  # EPB
             ifc, hi, lo, caplen, length = _struct.unpack_from(bo + "IIIII", body)
             pkt = body[20 : 20 + caplen]
@@ -904,6 +911,25 @@ def _pcapng_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
                 direction = {1: "in", 2: "out"}.get(flags & 3, "")
             units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
             yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length)
+
+
+def _nrb_names(body: bytes, bo: str, names: dict[str, str]) -> None:
+    """IPv4 and IPv6 records of a Name Resolution Block into names, as namespace/name.
+
+    teletap names pods <pod>.<namespace>.pod and Services <svc>.<namespace>.svc.
+    """
+    for typ, values in _pcapng_options(body, bo).items():  # records are laid out like options
+        if typ not in (1, 2):
+            continue
+        family, n = (_socket.AF_INET, 4) if typ == 1 else (_socket.AF_INET6, 16)
+        for v in values:
+            if len(v) <= n:
+                continue
+            name = v[n:].split(b"\0")[0].decode(errors="replace")
+            parts = name.rsplit(".", 2)
+            if len(parts) == 3 and parts[2] in ("pod", "svc"):
+                name = f"{parts[1]}/{parts[0]}"
+            names[_socket.inet_ntop(family, v[:n])] = name
 
 
 _ISB_COUNTERS = {4: "received", 7: "kernel_drops", 6: "matched", 8: "written"}
@@ -963,7 +989,7 @@ def _tsresol(v: bytes) -> int:
     return 2 ** (n & 0x7F) if n & 0x80 else 10**n
 
 
-def _decode(pkt: bytes, row: dict) -> None:
+def _decode(pkt: bytes, row: dict, names: dict[str, str]) -> None:
     if len(pkt) < 14:
         return
     etype, off = _struct.unpack_from("!H", pkt, 12)[0], 14
@@ -976,11 +1002,14 @@ def _decode(pkt: bytes, row: dict) -> None:
             _socket.AF_INET, ip[16:20]), ip[hl:]  # fmt: skip
     elif etype == 0x86DD and len(ip) >= 40:
         proto, l4 = ip[6], ip[40:]
-        src = "[" + _socket.inet_ntop(_socket.AF_INET6, ip[8:24]) + "]"
-        dst = "[" + _socket.inet_ntop(_socket.AF_INET6, ip[24:40]) + "]"
+        src, dst = _socket.inet_ntop(_socket.AF_INET6, ip[8:24]), _socket.inet_ntop(
+            _socket.AF_INET6, ip[24:40])  # fmt: skip
     else:
         row["proto"] = f"0x{etype:04x}"
         return
+    row["src_name"], row["dst_name"] = names.get(src), names.get(dst)
+    if etype == 0x86DD:
+        src, dst = f"[{src}]", f"[{dst}]"
     names = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmp6"}
     row["proto"] = names.get(proto, str(proto))
     if proto in (6, 17) and len(l4) >= 4:

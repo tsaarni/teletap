@@ -382,6 +382,11 @@ paths:
           `frame.packet_flags_direction == 2` for what the pod sent. Packets lost
           since the previous one (socket buffer full, or the client reading too
           slowly for a 16 MB queue) as its drop count.
+        - Names of IPs (name resolution blocks): the pod's own IPs after the
+          interface, and each pod or Service IP before the first packet carrying it.
+          Pods are `<pod>.<namespace>.pod`, Services `<svc>.<namespace>.svc`
+          (ClusterIPs; endpoints are pod IPs). Wireshark shows them only with
+          View → Name Resolution → Resolve Network Addresses (`tshark -N n`).
         - Section header also: the faults affecting the pod at start and whether the
           node's clock is synchronized. Interface also: MTU and offloads.
         - Interface statistics every 5 s: packets received by the socket, dropped by

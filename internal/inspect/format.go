@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -72,8 +73,13 @@ type pcapngEncoder struct {
 	f     *Filter
 	o     StreamOptions
 	ifc   int
-	start []CounterGroup // counters at begin, for the changes at end
+	start []CounterGroup      // counters at begin, for the changes at end
+	named map[netip.Addr]bool // IPs looked up for names (found or not) and the pod's own
 }
+
+// maxNamed bounds the IPs a capture remembers for names. Further new IPs are
+// not looked up.
+const maxNamed = 1 << 16
 
 func (e *pcapngEncoder) begin() error {
 	e.start = e.counters()
@@ -83,10 +89,72 @@ func (e *pcapngEncoder) begin() error {
 	opts := interfaceOptions(e.c.pod, e.c.ifc, e.f, e.o.Meta)
 	var err error
 	e.ifc, err = e.w.Interface(pcapng.LinkTypeEthernet, uint32(e.o.Snaplen), opts...)
-	return err
+	if err != nil {
+		return err
+	}
+	return e.ownNames()
+}
+
+// ownNames writes the names of the pod's own IPs, known without a lookup.
+// A hostNetwork pod's IPs are the node's: no names.
+func (e *pcapngEncoder) ownNames() error {
+	e.named = map[netip.Addr]bool{}
+	var recs []pcapng.NameRecord
+	for _, ip := range e.c.pod.IPs {
+		a, err := netip.ParseAddr(ip)
+		if err != nil {
+			continue
+		}
+		e.named[a.Unmap()] = true
+		if !e.c.pod.HostNetwork {
+			recs = append(recs, pcapng.NameRecord{Addr: a, Name: pods.PodName(e.c.pod.Namespace, e.c.pod.Name)})
+		}
+	}
+	if len(recs) == 0 {
+		return nil
+	}
+	return e.w.Names(recs...)
+}
+
+// peerNames looks up the packet's addresses (outer source and destination)
+// not seen before in this capture and writes the names found, if any. Each
+// IP is looked up once.
+func (e *pcapngEncoder) peerNames(frame []byte) error {
+	if e.o.Meta.Names == nil || len(e.named) >= maxNamed {
+		return nil
+	}
+	v6, ip, ok := ipPacket(frame)
+	if !ok {
+		return nil
+	}
+	src, dst, _, _, ok := parseIP(v6, ip)
+	if !ok {
+		return nil
+	}
+	var recs []pcapng.NameRecord
+	for _, b := range []net.IP{src, dst} {
+		a, _ := netip.AddrFromSlice(b)
+		if a = a.Unmap(); e.named[a] {
+			continue
+		}
+		e.named[a] = true
+		if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLoopback() {
+			continue // never a pod or Service
+		}
+		if name, ok := e.o.Meta.Names(a); ok {
+			recs = append(recs, pcapng.NameRecord{Addr: a, Name: name})
+		}
+	}
+	if len(recs) == 0 {
+		return nil
+	}
+	return e.w.Names(recs...)
 }
 
 func (e *pcapngEncoder) packet(p *packet) error {
+	if err := e.peerNames(p.data); err != nil {
+		return err
+	}
 	opts := []pcapng.Option{pcapng.Uint32(pcapng.EpbFlags, epbFlags(p.pkttype))}
 	if p.drops > 0 {
 		opts = append(opts, pcapng.Uint64(pcapng.EpbDropCount, p.drops))

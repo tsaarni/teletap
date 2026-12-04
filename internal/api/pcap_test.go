@@ -52,11 +52,11 @@ func TestFaultCounters(t *testing.T) {
 
 func TestTracerCounters(t *testing.T) {
 	gs := tracerCounters([]trace.Counters{{Pod: "demo/a", Retransmits: 3,
-		Drops: map[string]uint64{"TCP_INVALID_SEQUENCE": 4, "NO_SOCKET": 1}}})
+		Drops: map[string]uint64{"TCP_INVALID_SEQUENCE": 4, "NO_SOCKET": 1, "PACKET_SOCK_ERROR": 2}}})
 	if len(gs) != 2 || gs[0].Name != "tcp events" || gs[0].Counters[1] != (inspect.Counter{Name: "retransmits", Value: 3}) {
 		t.Errorf("%v", gs)
 	}
-	if fmt.Sprint(gs[1].Counters) != "[{NO_SOCKET 1} {TCP_INVALID_SEQUENCE 4}]" {
+	if fmt.Sprint(gs[1].Counters) != "[{NO_SOCKET 1} {PACKET_SOCK_ERROR (capture sockets, incl. this one) 2} {TCP_INVALID_SEQUENCE 4}]" {
 		t.Errorf("kernel drops %v", gs[1].Counters)
 	}
 }

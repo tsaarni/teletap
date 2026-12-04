@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -348,6 +350,58 @@ func TestStreamPcap(t *testing.T) {
 	runStream(t, context.Background(), src, w, StreamOptions{Format: FormatPcap, Count: 2}, fast)
 	if w.buf.Len() != 24+2*(16+100) {
 		t.Errorf("pcap: %d bytes", w.buf.Len())
+	}
+}
+
+// TestStreamNames: the pod's own IPs are named after the IDB; a peer IP is
+// looked up once, at its first packet, and named before it if found.
+func TestStreamNames(t *testing.T) {
+	pkt := func(src, dst string) []byte { return v4(ipv4(tcp, src, dst, 0, ports(1234, 80))) }
+	src := &fakeSource{pkts: [][]byte{
+		pkt("10.0.0.1", "10.0.0.2"),
+		pkt("10.0.0.2", "10.0.0.1"),
+		pkt("10.0.0.1", "1.1.1.1"), // a miss
+		pkt("1.1.1.1", "10.0.0.1"),
+		v6(ipv6(tcp, "fd00::1", "fd00::3", ports(1234, 80))),
+	}}
+	var lookups []string
+	names := map[string]string{"10.0.0.2": "b.demo.pod", "fd00::3": "echo.demo.svc"}
+	o := StreamOptions{Count: 5, Meta: Meta{Names: func(a netip.Addr) (string, bool) {
+		lookups = append(lookups, a.String()) // the writer only: no lock needed
+		name, ok := names[a.String()]
+		return name, ok
+	}}}
+	c := testCapture()
+	c.pod.IPs = []string{"10.0.0.1", "fd00::1"}
+	w := &testWriter{}
+	if err := c.stream(context.Background(), src, w, nil, port80, o, fast); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range readNg(t, w.buf.Bytes()) {
+		switch b.typ {
+		case 4: // records read as options: type, then address and names
+			for _, typ := range []uint16{1, 2} {
+				for _, v := range b.opts[typ] {
+					n := map[uint16]int{1: 4, 2: 16}[typ]
+					a, _ := netip.AddrFromSlice(v[:n])
+					got = append(got, fmt.Sprintf("NRB %s=%q", a, v[n:]))
+				}
+			}
+		default:
+			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB"}[b.typ])
+		}
+	}
+	want := []string{
+		"SHB", "IDB", `NRB 10.0.0.1="a.demo.pod\x00"`, `NRB fd00::1="a.demo.pod\x00"`,
+		`NRB 10.0.0.2="b.demo.pod\x00"`, "EPB", "EPB", "EPB", "EPB",
+		`NRB fd00::3="echo.demo.svc\x00"`, "EPB", "ISB",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("blocks\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if strings.Join(lookups, " ") != "10.0.0.2 1.1.1.1 fd00::3" {
+		t.Errorf("lookups %v", lookups)
 	}
 }
 

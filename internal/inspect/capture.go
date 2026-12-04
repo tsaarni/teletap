@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 	"unsafe"
 
@@ -95,6 +96,10 @@ type Meta struct {
 	Version string   // teletap's
 	Request string   // the request's query
 	Faults  []string // one line per fault affecting the pod at start
+	// Names, if not nil, returns the name of a peer IP for pcapng name
+	// resolution blocks. It is called from the writer, once per new IP, and
+	// may block briefly.
+	Names func(netip.Addr) (string, bool)
 	// Counters, if not nil, returns the caller's counters for the pod (faults,
 	// tracer). It is called at the start and at the end of the capture; the
 	// changes go into the final statistics block.
@@ -310,18 +315,11 @@ func (f *Filter) match(pkt []byte) bool {
 	if len(f.mt.Nets) == 0 && len(f.mt.Ports) == 0 && f.proto == 0 {
 		return true
 	}
-	if len(pkt) < 14 {
+	v6, ip, ok := ipPacket(pkt)
+	if !ok {
 		return false
 	}
-	etype, off := binary.BigEndian.Uint16(pkt[12:]), 14
-	for etype == 0x8100 && len(pkt) >= off+4 { // VLAN
-		etype, off = binary.BigEndian.Uint16(pkt[off+2:]), off+4
-	}
-	if etype != 0x0800 && etype != 0x86dd {
-		return false
-	}
-	v6 := etype == 0x86dd
-	src, dst, proto, l4, ok := parseIP(v6, pkt[off:])
+	src, dst, proto, l4, ok := parseIP(v6, ip)
 	if !ok {
 		return false
 	}
@@ -357,6 +355,22 @@ func (f *Filter) match(pkt []byte) bool {
 // quote, not by their own headers.
 func (f *Filter) keepsICMPErrors() bool {
 	return len(f.mt.Ports) > 0 || f.proto == unix.IPPROTO_TCP || f.proto == unix.IPPROTO_UDP
+}
+
+// ipPacket returns the IPv4 or IPv6 packet in an Ethernet frame, after VLAN
+// tags.
+func ipPacket(frame []byte) (v6 bool, ip []byte, ok bool) {
+	if len(frame) < 14 {
+		return false, nil, false
+	}
+	etype, off := binary.BigEndian.Uint16(frame[12:]), 14
+	for etype == 0x8100 && len(frame) >= off+4 { // VLAN
+		etype, off = binary.BigEndian.Uint16(frame[off+2:]), off+4
+	}
+	if etype != 0x0800 && etype != 0x86dd {
+		return false, nil, false
+	}
+	return etype == 0x86dd, frame[off:], true
 }
 
 // parseIP returns the addresses, protocol and payload of an IPv4 or IPv6

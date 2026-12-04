@@ -5,6 +5,7 @@ package pcapng
 import (
 	"encoding/binary"
 	"io"
+	"net/netip"
 	"time"
 )
 
@@ -12,6 +13,7 @@ import (
 const (
 	blockSHB = 0x0A0D0D0A
 	blockIDB = 0x00000001
+	blockNRB = 0x00000004
 	blockEPB = 0x00000006
 	blockISB = 0x00000005
 )
@@ -131,6 +133,43 @@ func (w *Writer) Packet(ifc int, ts time.Time, data []byte, origLen int, opts ..
 	b = binary.LittleEndian.AppendUint32(b, uint32(origLen))
 	b = pad(append(b, data...))
 	return w.finish(b, opts)
+}
+
+// NameRecord maps an address to a name.
+type NameRecord struct {
+	Addr netip.Addr
+	Name string
+}
+
+// Name resolution record types.
+const (
+	nrbRecordEnd  = 0
+	nrbRecordIPv4 = 1
+	nrbRecordIPv6 = 2
+)
+
+// Names writes a Name Resolution Block: one record per address (IPv4 or
+// IPv6; IPv4-mapped IPv6 as IPv4), each with its null-terminated name, then
+// nrb_record_end. Invalid addresses are skipped.
+func (w *Writer) Names(records ...NameRecord) error {
+	b := w.start(blockNRB)
+	for _, r := range records {
+		a := r.Addr.Unmap()
+		typ := uint16(nrbRecordIPv4)
+		switch {
+		case a.Is6():
+			typ = nrbRecordIPv6
+		case !a.Is4():
+			continue
+		}
+		v := append(a.AsSlice(), r.Name...)
+		v = append(v[:min(len(v), 0xfffe)], 0) // the length is 16 bits
+		b = binary.LittleEndian.AppendUint16(b, typ)
+		b = binary.LittleEndian.AppendUint16(b, uint16(len(v)))
+		b = pad(append(b, v...))
+	}
+	b = binary.LittleEndian.AppendUint32(b, nrbRecordEnd) // type 0, length 0
+	return w.finish(b, nil)
 }
 
 // Stats writes an Interface Statistics Block for interface ifc, taken at ts.

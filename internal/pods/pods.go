@@ -42,6 +42,8 @@ type Resolver struct {
 	Node string
 	nri  *NRI
 	kube *KubeClient // nil outside a cluster: pods by name/labels and IP peers only
+
+	names nameCache // for NameOf
 }
 
 func NewResolver(node string, kube *KubeClient) *Resolver {

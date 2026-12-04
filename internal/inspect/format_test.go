@@ -138,7 +138,8 @@ func TestFilterExpr(t *testing.T) {
 	}
 }
 
-// TestEncoders writes one packet in both formats and checks the framing.
+// TestEncoders writes one packet in both formats and checks the framing:
+// pcapng has the pod's own name after the IDB.
 func TestEncoders(t *testing.T) {
 	pod := &pods.Pod{Namespace: "demo", Name: "server", IPs: []string{"10.244.1.5"}, HostVeth: "veth1"}
 	_, a4, _ := net.ParseCIDR("10.244.1.5/24")
@@ -185,7 +186,11 @@ func TestEncoders(t *testing.T) {
 	if !bytes.Contains(out, []byte{10, 244, 1, 5, 255, 255, 255, 0}) {
 		t.Error("pcapng: no if_IPv4addr 10.244.1.5/255.255.255.0")
 	}
-	epb := idb[binary.LittleEndian.Uint32(idb[4:]):]
+	nrb := idb[binary.LittleEndian.Uint32(idb[4:]):]
+	if binary.LittleEndian.Uint32(nrb) != 4 || !bytes.Contains(nrb, []byte("\x0a\xf4\x01\x05server.demo.pod\x00")) {
+		t.Errorf("pcapng: NRB after the IDB % x", nrb[:40])
+	}
+	epb := nrb[binary.LittleEndian.Uint32(nrb[4:]):]
 	flags := pcapng.Uint32(pcapng.EpbFlags, pcapng.FlagOutbound)
 	opt := append(binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16(nil, flags.Code), 4), flags.Value...)
 	if binary.LittleEndian.Uint32(epb) != 6 || !bytes.Contains(epb, opt) {
