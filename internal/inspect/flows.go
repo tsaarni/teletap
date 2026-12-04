@@ -20,10 +20,16 @@ import (
 //     The outbound SYN is captured on the pod's eth0 before it reaches the
 //     host netns, where the NAT entry is created, so a miss is retried once
 //     on the flow's next packet, which then carries the comment.
-//   - the process holding the pod's socket of the flow (procs.go).
+//   - the pod's process owning the socket of the flow, or for a connection
+//     not accepted yet the listening one (Meta.Owner). Ownership is recorded
+//     by the tracer when the connection starts or the socket is bound, so
+//     short-lived sockets are found after they are closed, and for sockets
+//     still open when teletap started by a scan then. Not found, no comment:
+//     a socket opened and closed while teletap wasn't running; of a socket
+//     shared by processes only one is named.
 //
-// The lookups run in the writer goroutine, never in the read loop, each
-// bounded by a timeout or a rate limit.
+// The lookups run in the writer goroutine, never in the read loop; the NAT
+// lookup is bounded by a timeout.
 
 const (
 	// maxFlows bounds the flows a capture remembers. Further new flows get
@@ -32,9 +38,6 @@ const (
 	// natTimeout bounds a conntrack query. After a timeout the capture makes
 	// no more NAT lookups.
 	natTimeout = 250 * time.Millisecond
-	// procRetryFor is how long a process lookup deferred by a rate limit is
-	// retried on the flow's later packets.
-	procRetryFor = 3 * time.Second
 )
 
 // flowKey is a flow, the same for both directions: a <= b.
@@ -52,12 +55,9 @@ func newFlowKey(proto uint8, src, dst netip.AddrPort) flowKey {
 
 // flowState are a tracked flow's lookups still to do.
 type flowState struct {
-	natTries  uint8     // NAT lookups left: 2 at the first packet, 1 after a miss
-	natFromB  bool      // the connection's original direction: b -> a, else a -> b
-	procUntil time.Time // retry a deferred process lookup until then; zero: no lookup left
+	natTries uint8 // NAT lookups left: 2 at the first packet, 1 after a miss
+	natFromB bool  // the connection's original direction: b -> a, else a -> b
 }
-
-func (st flowState) done() bool { return st.natTries == 0 && st.procUntil.IsZero() }
 
 // natTable looks up connection tracking entries; a fake in tests.
 type natTable interface {
@@ -75,21 +75,18 @@ type flowComments struct {
 	clusterIP func(netip.Addr) bool           // nil: no NAT lookups
 	names     func(netip.Addr) (string, bool) // nil: no names for NAT backends
 	nat       natTable                        // nil: no NAT lookups
-	procs     *procFinder                     // nil: no process lookups
-	now       func() time.Time
+	// owner is Meta.Owner; nil: no process lookups.
+	owner func(proto uint8, local, remote netip.AddrPort) (Process, bool)
 }
 
 // newFlowComments returns the flow lookups the capture's options enable, or
 // nil if none.
-func newFlowComments(c *Capture, m Meta) *flowComments {
-	fc := &flowComments{flows: map[flowKey]flowState{}, names: m.Names, now: time.Now}
+func newFlowComments(m Meta) *flowComments {
+	fc := &flowComments{flows: map[flowKey]flowState{}, names: m.Names, owner: m.Owner}
 	if m.ClusterIP != nil {
 		fc.clusterIP, fc.nat = m.ClusterIP, &conntrackNAT{}
 	}
-	if m.Containers != nil && c.pod.PID > 0 {
-		fc.procs = newProcFinder(c.pod.PID, m.Containers)
-	}
-	if fc.nat == nil && fc.procs == nil {
+	if fc.nat == nil && fc.owner == nil {
 		return nil
 	}
 	return fc
@@ -102,7 +99,7 @@ func (fc *flowComments) close() {
 }
 
 // comments returns the comments for packet p: on the first packet of a flow,
-// or on a later one that a lookup was retried for.
+// or on a later one that a NAT lookup was retried for.
 func (fc *flowComments) comments(p *packet) []string {
 	proto, src, dst, ok := flowOf(p.data)
 	if !ok {
@@ -110,8 +107,9 @@ func (fc *flowComments) comments(p *packet) []string {
 	}
 	key := newFlowKey(proto, src, dst)
 	st, seen := fc.flows[key]
+	owner := ""
 	switch {
-	case seen && st.done():
+	case seen && st.natTries == 0:
 		return nil
 	case !seen && len(fc.flows) >= maxFlows:
 		return nil
@@ -127,9 +125,7 @@ func (fc *flowComments) comments(p *packet) []string {
 			}
 			st.natFromB = orig == key.b && key.a != key.b
 		}
-		if fc.procs != nil {
-			st.procUntil = fc.now().Add(procRetryFor)
-		}
+		owner = fc.ownerComment(p, proto, src, dst)
 	}
 	var out []string
 	if st.natTries > 0 {
@@ -142,23 +138,29 @@ func (fc *flowComments) comments(p *packet) []string {
 			out, st.natTries = append(out, cs...), 0
 		}
 	}
-	if !st.procUntil.IsZero() {
-		// The pod's end: the source of what it sends, the destination of
-		// what it receives.
-		local, remote := dst, src
-		if p.pkttype == unix.PACKET_OUTGOING {
-			local, remote = src, dst
-		}
-		c, done := fc.procs.lookup(proto, local, remote)
-		if c != "" {
-			out = append(out, c)
-		}
-		if done || !fc.now().Before(st.procUntil) {
-			st.procUntil = time.Time{}
-		}
+	if owner != "" {
+		out = append(out, owner)
 	}
 	fc.flows[key] = st
 	return out
+}
+
+// ownerComment describes the pod's process owning the socket of packet p's
+// flow, or is "" if unknown.
+func (fc *flowComments) ownerComment(p *packet, proto uint8, src, dst netip.AddrPort) string {
+	if fc.owner == nil {
+		return ""
+	}
+	// The pod's end: the source of what it sends, the destination of what
+	// it receives.
+	local, remote := dst, src
+	if p.pkttype == unix.PACKET_OUTGOING {
+		local, remote = src, dst
+	}
+	if o, ok := fc.owner(proto, local, remote); ok {
+		return o.String()
+	}
+	return ""
 }
 
 // natComments describes the NAT of the connection whose original direction

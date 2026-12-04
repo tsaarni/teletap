@@ -32,7 +32,7 @@ func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
 	if o.Format == FormatPcap {
 		return &pcapEncoder{w: w, snaplen: o.Snaplen}
 	}
-	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o, flows: newFlowComments(c, o.Meta)}
+	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o, flows: newFlowComments(o.Meta)}
 }
 
 // pcapEncoder writes legacy pcap with microsecond timestamps.
@@ -248,12 +248,26 @@ const readerNote = "Captured on the pod's eth0. Egress is captured after the net
 	"when they leave. Ingress faults sit on the host veth, before eth0: " +
 	"packets show here after their faults."
 
-// flowNote tells about the per-flow comments.
-const flowNote = "The first packet of each TCP or UDP flow seen in the capture may have " +
-	"comments: the Service DNAT from conntrack when one end is a Service ClusterIP (on " +
-	"the flow's second packet if the first was captured before kube-proxy's NAT entry " +
-	"existed), and the pod's process holding the socket (Wireshark display filter: " +
-	"frame.comment)."
+// flowNote tells about the per-flow comments the capture makes, or is "" if
+// none.
+func flowNote(m Meta) string {
+	var what []string
+	if m.ClusterIP != nil {
+		what = append(what, "the Service DNAT from conntrack when one end is a Service ClusterIP "+
+			"(on the flow's second packet if the first was captured before kube-proxy's NAT entry "+
+			"existed)")
+	}
+	if m.Owner != nil {
+		what = append(what, "the pod's process owning the socket, recorded when the connection "+
+			"started or the socket was bound, or for sockets already open when teletap started, "+
+			"a process holding it then")
+	}
+	if len(what) == 0 {
+		return ""
+	}
+	return "The first packet of each TCP or UDP flow seen in the capture may have comments: " +
+		strings.Join(what, ", and ") + " (Wireshark display filter: frame.comment)."
+}
 
 func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	opts := []pcapng.Option{
@@ -277,8 +291,8 @@ func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	for _, c := range notesComments(m) {
 		opts = append(opts, pcapng.Comment(c))
 	}
-	if m.ClusterIP != nil || m.Containers != nil {
-		opts = append(opts, pcapng.Comment(flowNote))
+	if n := flowNote(m); n != "" {
+		opts = append(opts, pcapng.Comment(n))
 	}
 	return append(opts, pcapng.Comment(readerNote))
 }
@@ -287,7 +301,7 @@ func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 func notesComments(m Meta) []string {
 	var out []string
 	if m.EventsError != "" {
-		out = append(out, "TCP events: not recorded, tracing is unavailable: "+m.EventsError)
+		out = append(out, "TCP events and process comments: not recorded, tracing is unavailable: "+m.EventsError)
 	}
 	if m.Notes == nil {
 		return out

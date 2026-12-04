@@ -292,9 +292,9 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 			Names:    s.Pods.NameOf,
 			Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
 			// Per-flow comments: the Service DNAT for flows to ClusterIPs,
-			// and the pod's process holding the socket.
-			ClusterIP:  s.Pods.IsClusterIP,
-			Containers: func() pods.ContainerSet { return s.Pods.Containers(ctx, pod.Sandbox) },
+			// and the pod's process owning the socket.
+			ClusterIP: s.Pods.IsClusterIP,
+			Owner:     s.flowOwner(ctx, pod),
 		}
 		if s.Tracer == nil {
 			opts.Meta.EventsError = s.TracingError
@@ -310,6 +310,30 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	defer stopDeadline()
 	if err := c.Stream(ctx, w, flusher(w), flt, opts); err != nil {
 		slog.Error("capture failed", "pod", pod.Ref(), "err", err)
+	}
+}
+
+// flowOwner returns the lookup of the pod's process owning a flow's socket,
+// from the tracer, with the container named by its cgroup. nil without
+// tracing.
+func (s *Server) flowOwner(
+	ctx context.Context, pod *pods.Pod,
+) func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
+	if s.Tracer == nil || !s.Tracer.Owners() || pod.HostNetwork {
+		return nil
+	}
+	ns, err := trace.Netns(pod.PID)
+	if err != nil {
+		return nil
+	}
+	containers := func() pods.ContainerSet { return s.Pods.Containers(ctx, pod.Sandbox) }
+	names := pods.NewCgroupNames(pod.PID, containers)
+	return func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
+		o, ok := s.Tracer.Owner(ns, proto, local, remote)
+		if !ok {
+			return inspect.Process{}, false
+		}
+		return inspect.Process{PID: o.PID, Comm: o.Comm, Container: names.Name(o.CgroupID)}, true
 	}
 }
 

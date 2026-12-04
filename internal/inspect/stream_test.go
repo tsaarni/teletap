@@ -595,7 +595,7 @@ func TestNotesComments(t *testing.T) {
 		{Meta{}, nil},
 		{Meta{Notes: notes}, []string{"TCP events (connects"}},
 		{Meta{Notes: notes, EventsError: "no BTF"}, []string{
-			"TCP events: not recorded, tracing is unavailable: no BTF", "Fault changes during the capture"}},
+			"TCP events and process comments: not recorded, tracing is unavailable: no BTF", "Fault changes during the capture"}},
 	} {
 		var b bytes.Buffer
 		enc := newEncoder(&b, testCapture(), port80, StreamOptions{Snaplen: 100, Meta: tc.m})

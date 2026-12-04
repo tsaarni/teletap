@@ -31,19 +31,49 @@ type traceEvent struct {
 	Daddr      [16]uint8
 }
 
+type traceOwner struct {
+	_        structs.HostLayout
+	CgroupId uint64
+	Tgid     uint32
+	Comm     [16]int8
+	Pad      uint32
+}
+
+type traceOwnerKey struct {
+	_     structs.HostLayout
+	Netns uint32
+	Lport uint16
+	Rport uint16
+	Proto uint8
+	Pad   [3]uint8
+	Laddr [16]uint8
+	Raddr [16]uint8
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	traceMapConnectStart    = "connect_start"
 	traceMapEvents          = "events"
+	traceMapOwners          = "owners"
 	traceMapWatched         = "watched"
+	traceProgOnAccept       = "on_accept"
+	traceProgOnBind         = "on_bind"
+	traceProgOnBind6        = "on_bind6"
+	traceProgOnConnect      = "on_connect"
 	traceProgOnDrop         = "on_drop"
+	traceProgOnListen       = "on_listen"
 	traceProgOnReceiveReset = "on_receive_reset"
 	traceProgOnRetransmit   = "on_retransmit"
 	traceProgOnSendReset    = "on_send_reset"
 	traceProgOnState        = "on_state"
+	traceProgOnTaskFile     = "on_task_file"
+	traceProgOnUdp6Send     = "on_udp6_send"
+	traceProgOnUdpSend      = "on_udp_send"
 	traceVarUnusedEvent     = "unused_event"
+	traceVarUnusedOwner     = "unused_owner"
+	traceVarUnusedOwnerKey  = "unused_owner_key"
 )
 
 // loadTrace returns the embedded CollectionSpec for trace.
@@ -88,11 +118,19 @@ type traceSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type traceProgramSpecs struct {
+	OnAccept       *ebpf.ProgramSpec `ebpf:"on_accept"`
+	OnBind         *ebpf.ProgramSpec `ebpf:"on_bind"`
+	OnBind6        *ebpf.ProgramSpec `ebpf:"on_bind6"`
+	OnConnect      *ebpf.ProgramSpec `ebpf:"on_connect"`
 	OnDrop         *ebpf.ProgramSpec `ebpf:"on_drop"`
+	OnListen       *ebpf.ProgramSpec `ebpf:"on_listen"`
 	OnReceiveReset *ebpf.ProgramSpec `ebpf:"on_receive_reset"`
 	OnRetransmit   *ebpf.ProgramSpec `ebpf:"on_retransmit"`
 	OnSendReset    *ebpf.ProgramSpec `ebpf:"on_send_reset"`
 	OnState        *ebpf.ProgramSpec `ebpf:"on_state"`
+	OnTaskFile     *ebpf.ProgramSpec `ebpf:"on_task_file"`
+	OnUdp6Send     *ebpf.ProgramSpec `ebpf:"on_udp6_send"`
+	OnUdpSend      *ebpf.ProgramSpec `ebpf:"on_udp_send"`
 }
 
 // traceMapSpecs contains maps before they are loaded into the kernel.
@@ -101,6 +139,7 @@ type traceProgramSpecs struct {
 type traceMapSpecs struct {
 	ConnectStart *ebpf.MapSpec `ebpf:"connect_start"`
 	Events       *ebpf.MapSpec `ebpf:"events"`
+	Owners       *ebpf.MapSpec `ebpf:"owners"`
 	Watched      *ebpf.MapSpec `ebpf:"watched"`
 }
 
@@ -108,7 +147,9 @@ type traceMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type traceVariableSpecs struct {
-	UnusedEvent *ebpf.VariableSpec `ebpf:"unused_event"`
+	UnusedEvent    *ebpf.VariableSpec `ebpf:"unused_event"`
+	UnusedOwner    *ebpf.VariableSpec `ebpf:"unused_owner"`
+	UnusedOwnerKey *ebpf.VariableSpec `ebpf:"unused_owner_key"`
 }
 
 // traceObjects contains all objects after they have been loaded into the kernel.
@@ -133,6 +174,7 @@ func (o *traceObjects) Close() error {
 type traceMaps struct {
 	ConnectStart *ebpf.Map `ebpf:"connect_start"`
 	Events       *ebpf.Map `ebpf:"events"`
+	Owners       *ebpf.Map `ebpf:"owners"`
 	Watched      *ebpf.Map `ebpf:"watched"`
 }
 
@@ -140,6 +182,7 @@ func (m *traceMaps) Close() error {
 	return _TraceClose(
 		m.ConnectStart,
 		m.Events,
+		m.Owners,
 		m.Watched,
 	)
 }
@@ -148,27 +191,45 @@ func (m *traceMaps) Close() error {
 //
 // It can be passed to loadTraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type traceVariables struct {
-	UnusedEvent *ebpf.Variable `ebpf:"unused_event"`
+	UnusedEvent    *ebpf.Variable `ebpf:"unused_event"`
+	UnusedOwner    *ebpf.Variable `ebpf:"unused_owner"`
+	UnusedOwnerKey *ebpf.Variable `ebpf:"unused_owner_key"`
 }
 
 // tracePrograms contains all programs after they have been loaded into the kernel.
 //
 // It can be passed to loadTraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tracePrograms struct {
+	OnAccept       *ebpf.Program `ebpf:"on_accept"`
+	OnBind         *ebpf.Program `ebpf:"on_bind"`
+	OnBind6        *ebpf.Program `ebpf:"on_bind6"`
+	OnConnect      *ebpf.Program `ebpf:"on_connect"`
 	OnDrop         *ebpf.Program `ebpf:"on_drop"`
+	OnListen       *ebpf.Program `ebpf:"on_listen"`
 	OnReceiveReset *ebpf.Program `ebpf:"on_receive_reset"`
 	OnRetransmit   *ebpf.Program `ebpf:"on_retransmit"`
 	OnSendReset    *ebpf.Program `ebpf:"on_send_reset"`
 	OnState        *ebpf.Program `ebpf:"on_state"`
+	OnTaskFile     *ebpf.Program `ebpf:"on_task_file"`
+	OnUdp6Send     *ebpf.Program `ebpf:"on_udp6_send"`
+	OnUdpSend      *ebpf.Program `ebpf:"on_udp_send"`
 }
 
 func (p *tracePrograms) Close() error {
 	return _TraceClose(
+		p.OnAccept,
+		p.OnBind,
+		p.OnBind6,
+		p.OnConnect,
 		p.OnDrop,
+		p.OnListen,
 		p.OnReceiveReset,
 		p.OnRetransmit,
 		p.OnSendReset,
 		p.OnState,
+		p.OnTaskFile,
+		p.OnUdp6Send,
+		p.OnUdpSend,
 	)
 }
 

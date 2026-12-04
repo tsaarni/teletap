@@ -415,12 +415,19 @@ paths:
           direction, first seen in the capture): when one end is a Service ClusterIP,
           the NAT kube-proxy applied, from a conntrack lookup for the flow on the
           node, e.g. `DNAT -> echo-x.demo.pod 10.244.1.7:8080`; and the pod's process
-          holding the socket (or, for a connection not accepted yet, the listening
+          owning the socket (or, for a connection not accepted yet, the listening
           one), e.g. `process app/curl pid 123` (container/command, node PID). The
-          client's SYN is captured on eth0 before it reaches the node, where the NAT
-          entry is created: on a miss the lookup is retried once on the flow's next
-          packet, which then carries the comment. Lookups that find nothing (closed
-          sockets, NAT not done by conntrack) add no comment. Wireshark shows them as
+          owner is recorded by BPF tracing when the connection starts (TCP connect or
+          accept, a UDP datagram sent) or the socket is bound (TCP listen, UDP bind),
+          so it is found even for short-lived sockets already closed; sockets still
+          open when teletap started are found by a scan of the pod's processes then
+          (for a socket shared by processes, one of them). A socket opened and
+          closed while teletap wasn't running is not found; without tracing on the
+          node there are no process comments. The client's SYN is captured on eth0
+          before it reaches the node, where the NAT entry is created: on a miss the
+          NAT lookup is retried once on the flow's next packet, which then carries
+          the comment. Lookups that find nothing (NAT not done by conntrack) add no
+          comment. Wireshark shows them as
           packet comments (`frame.comment`, e.g. `tshark -Y frame.comment -T fields -e
           frame.comment`).
 

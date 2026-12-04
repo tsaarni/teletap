@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-// TCP events and packet drops of watched network namespaces (the pods).
+// TCP events and packet drops of watched network namespaces (the pods), and
+// the processes owning their sockets.
 //go:build ignore
 
 #include "vmlinux.h"
@@ -15,6 +16,11 @@ char LICENSE[] SEC("license") = "GPL";
 #define ST_ESTABLISHED 1
 #define ST_SYN_SENT    2
 #define ST_CLOSE       7
+#define ST_LISTEN      10
+#define SOCK_STREAM_   1
+#define SOCK_DGRAM_    2
+#define S_IFMT_        00170000
+#define S_IFSOCK_      0140000
 
 enum event_type {
 	EV_STATE = 1,
@@ -64,6 +70,43 @@ struct {
 	__type(key, __u64);
 	__type(value, __u64);
 } connect_start SEC(".maps");
+
+// A socket's owner is recorded in process context when the connection
+// starts (TCP connect and accept, a UDP datagram sent) or the socket is bound
+// for receiving (TCP listen, UDP bind): by the connection's tuple, or for
+// bound sockets the local address and port with a zero remote. Sockets
+// already open when the pod's netns gets watched (set up before teletap
+// started) are recorded once by the on_task_file iterator; a socket opened and
+// closed while teletap wasn't running is not known. Entries are not deleted
+// on close: the LRU evicts old ones, and a new connection on the same tuple
+// overwrites.
+struct owner_key {
+	__u32 netns;
+	__u16 lport;    // host byte order
+	__u16 rport;
+	__u8 proto;
+	__u8 pad[3];
+	__u8 laddr[16]; // IPv4 as IPv4-mapped IPv6; unspecified if bound to all
+	__u8 raddr[16];
+};
+
+struct owner {
+	__u64 cgroup_id; // cgroup v2 ID, the inode of the cgroup's directory
+	__u32 tgid;      // in the node's PID namespace
+	char comm[16];
+	__u32 pad;
+};
+
+// Referenced so that bpf2go emits the Go types.
+const struct owner_key *unused_owner_key __attribute__((unused));
+const struct owner *unused_owner __attribute__((unused));
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct owner_key);
+	__type(value, struct owner);
+} owners SEC(".maps");
 
 static __always_inline int is_watched(__u32 ns)
 {
@@ -256,5 +299,221 @@ int BPF_PROG(on_drop, struct sk_buff *skb, void *location, enum skb_drop_reason 
 		return 0;
 	}
 	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// map_v4 stores an IPv4 address as IPv4-mapped IPv6.
+static __always_inline void map_v4(__u8 *dst, __be32 a)
+{
+	dst[10] = 0xff;
+	dst[11] = 0xff;
+	__builtin_memcpy(dst + 12, &a, 4);
+}
+
+static __always_inline int is_v4_mapped(const __u8 *a)
+{
+	__u32 w[3];
+	__builtin_memcpy(w, a, sizeof(w));
+	return w[0] == 0 && w[1] == 0 && w[2] == bpf_htonl(0xffff);
+}
+
+// sock_key fills the key with a socket's local and, if remote, remote end.
+// An IPv6 socket talking IPv4 (IPv4-mapped addresses) uses the IPv4 fields:
+// in tcp_connect its IPv6 local address is not set yet.
+static __always_inline void sock_key(struct owner_key *k, const struct sock *sk, __u8 proto, int remote)
+{
+	__builtin_memset(k, 0, sizeof(*k));
+	k->netns = sk_netns(sk);
+	k->proto = proto;
+	k->lport = BPF_CORE_READ(sk, __sk_common.skc_num);
+	if (remote)
+		k->rport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	if (BPF_CORE_READ(sk, __sk_common.skc_family) == FAMILY_INET6) {
+		BPF_CORE_READ_INTO(&k->laddr, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
+		if (remote)
+			BPF_CORE_READ_INTO(&k->raddr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+		if (!is_v4_mapped(k->laddr) && !is_v4_mapped(k->raddr))
+			return;
+		__builtin_memset(k->laddr, 0, sizeof(k->laddr));
+		__builtin_memset(k->raddr, 0, sizeof(k->raddr));
+	}
+	map_v4(k->laddr, BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr));
+	if (remote)
+		map_v4(k->raddr, BPF_CORE_READ(sk, __sk_common.skc_daddr));
+}
+
+// record_owner records the current process as the owner of the key's socket.
+static __always_inline void record_owner(const struct owner_key *k)
+{
+	struct owner o = {};
+	o.cgroup_id = bpf_get_current_cgroup_id();
+	o.tgid = bpf_get_current_pid_tgid() >> 32;
+	bpf_get_current_comm(o.comm, sizeof(o.comm));
+	bpf_map_update_elem(&owners, k, &o, BPF_ANY);
+}
+
+// record_task records task as the owner of the key's socket unless an owner
+// is recorded already: the hooks' records are newer. It returns whether it
+// recorded. The cgroup ID is what bpf_get_current_cgroup_id returns for the
+// task: its default hierarchy (v2) cgroup's kernfs ID.
+static __always_inline int record_task(const struct owner_key *k, struct task_struct *task)
+{
+	struct owner o = {};
+	o.cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
+	o.tgid = BPF_CORE_READ(task, tgid);
+	BPF_CORE_READ_INTO(&o.comm, task, comm);
+	return bpf_map_update_elem(&owners, k, &o, BPF_NOEXIST) == 0;
+}
+
+static __always_inline void record_sock(const struct sock *sk, __u8 proto, int remote)
+{
+	struct owner_key k;
+	if (!sk || !is_watched(sk_netns(sk)))
+		return;
+	sock_key(&k, sk, proto, remote);
+	record_owner(&k);
+}
+
+// TCP client: the source port is assigned, the SYN not sent yet.
+SEC("fentry/tcp_connect")
+int BPF_PROG(on_connect, struct sock *sk)
+{
+	record_sock(sk, IPPROTO_TCP, 1);
+	return 0;
+}
+
+// TCP server. The return value is read with bpf_get_func_ret: the arguments
+// after sk changed in 6.10.
+SEC("fexit/inet_csk_accept")
+int BPF_PROG(on_accept, struct sock *sk)
+{
+	__u64 ret = 0;
+	if (bpf_get_func_ret(ctx, &ret))
+		return 0;
+	record_sock((const struct sock *)ret, IPPROTO_TCP, 1);
+	return 0;
+}
+
+// TCP listener: owns the connections not accepted yet. Not inet_listen:
+// MPTCP sockets (Go listens with MPTCP by default) listen through their TCP
+// subflow without it. The return value is read with bpf_get_func_ret: a
+// backlog argument was dropped in newer kernels.
+SEC("fexit/inet_csk_listen_start")
+int BPF_PROG(on_listen, struct sock *sk)
+{
+	__u64 ret = 1;
+	if (bpf_get_func_ret(ctx, &ret) == 0 && (int)ret == 0)
+		record_sock(sk, IPPROTO_TCP, 0);
+	return 0;
+}
+
+static __always_inline void bound(struct socket *sock, int ret)
+{
+	struct sock *sk = BPF_CORE_READ(sock, sk);
+	if (ret == 0 && sk && BPF_CORE_READ(sk, sk_protocol) == IPPROTO_UDP)
+		record_sock(sk, IPPROTO_UDP, 0);
+}
+
+// UDP server: the bound local address and port.
+SEC("fexit/inet_bind")
+int BPF_PROG(on_bind, struct socket *sock, struct sockaddr *uaddr, int addr_len, int ret)
+{
+	bound(sock, ret);
+	return 0;
+}
+
+SEC("fexit/inet6_bind")
+int BPF_PROG(on_bind6, struct socket *sock, struct sockaddr *uaddr, int addr_len, int ret)
+{
+	bound(sock, ret);
+	return 0;
+}
+
+// udp_sent records the sender of a UDP datagram, connected or not, unless
+// already recorded for the tuple: this runs for every datagram.
+static __always_inline void udp_sent(struct owner_key *k, const struct sock *sk)
+{
+	if (!sk || BPF_CORE_READ(sk, sk_protocol) != IPPROTO_UDP)
+		return;
+	k->netns = sk_netns(sk);
+	if (!is_watched(k->netns))
+		return;
+	k->proto = IPPROTO_UDP;
+	struct owner *o = bpf_map_lookup_elem(&owners, k);
+	if (o && o->tgid == bpf_get_current_pid_tgid() >> 32)
+		return;
+	record_owner(k);
+}
+
+SEC("fentry/udp_send_skb")
+int BPF_PROG(on_udp_send, struct sk_buff *skb, struct flowi4 *fl4)
+{
+	struct owner_key k;
+	__builtin_memset(&k, 0, sizeof(k));
+	map_v4(k.laddr, BPF_CORE_READ(fl4, saddr));
+	map_v4(k.raddr, BPF_CORE_READ(fl4, daddr));
+	k.lport = bpf_ntohs(BPF_CORE_READ(fl4, uli.ports.sport));
+	k.rport = bpf_ntohs(BPF_CORE_READ(fl4, uli.ports.dport));
+	udp_sent(&k, BPF_CORE_READ(skb, sk));
+	return 0;
+}
+
+SEC("fentry/udp_v6_send_skb")
+int BPF_PROG(on_udp6_send, struct sk_buff *skb, struct flowi6 *fl6)
+{
+	struct owner_key k;
+	__builtin_memset(&k, 0, sizeof(k));
+	BPF_CORE_READ_INTO(&k.laddr, fl6, saddr.in6_u.u6_addr8);
+	BPF_CORE_READ_INTO(&k.raddr, fl6, daddr.in6_u.u6_addr8);
+	k.lport = bpf_ntohs(BPF_CORE_READ(fl6, uli.ports.sport));
+	k.rport = bpf_ntohs(BPF_CORE_READ(fl6, uli.ports.dport));
+	udp_sent(&k, BPF_CORE_READ(skb, sk));
+	return 0;
+}
+
+// Sockets open when it runs, for those set up before teletap started or
+// before their pod's netns was watched: TCP listeners and UDP sockets bound
+// but not connected by the local address and port, connected ones by the
+// tuple. Run by userspace after adding netns to watched. The kernel skips
+// threads that share the files of their thread group leader. Writes a byte
+// per owner recorded.
+SEC("iter/task_file")
+int on_task_file(struct bpf_iter__task_file *ctx)
+{
+	struct task_struct *task = ctx->task;
+	struct file *file = ctx->file;
+	if (!task || !file)
+		return 0;
+	if ((BPF_CORE_READ(file, f_inode, i_mode) & S_IFMT_) != S_IFSOCK_)
+		return 0;
+	struct socket *sock = BPF_CORE_READ(file, private_data);
+	struct sock *sk = BPF_CORE_READ(sock, sk);
+	if (!sk || !is_watched(sk_netns(sk)))
+		return 0;
+	__u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	if (family != FAMILY_INET && family != FAMILY_INET6)
+		return 0;
+
+	// MPTCP sockets (Go listens with MPTCP) have the addresses of their
+	// first TCP subflow, or are plain TCP after a fallback.
+	__u16 type = BPF_CORE_READ(sk, sk_type), proto = BPF_CORE_READ(sk, sk_protocol);
+	int connected = BPF_CORE_READ(sk, __sk_common.skc_dport) != 0;
+	struct owner_key k;
+	if (type == SOCK_STREAM_ && (proto == IPPROTO_TCP || proto == IPPROTO_MPTCP)) {
+		if (BPF_CORE_READ(sk, __sk_common.skc_state) == ST_LISTEN)
+			sock_key(&k, sk, IPPROTO_TCP, 0);
+		else if (connected)
+			sock_key(&k, sk, IPPROTO_TCP, 1);
+		else
+			return 0;
+	} else if (type == SOCK_DGRAM_ && proto == IPPROTO_UDP) {
+		if (!connected && BPF_CORE_READ(sk, __sk_common.skc_num) == 0)
+			return 0; // not bound
+		sock_key(&k, sk, IPPROTO_UDP, connected);
+	} else {
+		return 0;
+	}
+	if (record_task(&k, task))
+		bpf_seq_write(ctx->meta->seq, "o", 1);
 	return 0;
 }

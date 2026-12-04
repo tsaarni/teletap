@@ -116,10 +116,27 @@ type Meta struct {
 	// conntrack as a comment. Called from the writer, once per new flow (both
 	// ends), and may block briefly.
 	ClusterIP func(netip.Addr) bool
-	// Containers, if not nil, returns the pod's container IDs and names. It
-	// turns on comments with the process holding the pod's socket on the
-	// first packet of a flow. Called from the writer, at most once a second.
-	Containers func() pods.ContainerSet
+	// Owner, if not nil, returns the process that owned the pod's socket of a
+	// flow (local is the pod's end): the one connected to remote, or else the
+	// one listening or bound on local's port. It turns on comments with the
+	// process on the first packet of a flow. Called from the writer, once per
+	// new flow.
+	Owner func(proto uint8, local, remote netip.AddrPort) (Process, bool)
+}
+
+// Process is the owner of a socket.
+type Process struct {
+	PID       int // in the node's PID namespace
+	Comm      string
+	Container string // "" if unknown
+}
+
+func (p Process) String() string {
+	name := p.Comm
+	if p.Container != "" {
+		name = p.Container + "/" + p.Comm
+	}
+	return fmt.Sprintf("process %s pid %d", name, p.PID)
 }
 
 // Note is an event written into a pcapng capture between the packets, as a

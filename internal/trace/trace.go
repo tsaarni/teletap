@@ -1,18 +1,20 @@
 // Package trace reports TCP events and packet drops of the pods on this node,
-// from BPF programs on kernel tracepoints. Only pods' network namespaces are
-// traced, filtered in the kernel.
+// from BPF programs on kernel tracepoints, and the processes owning their
+// sockets. Only pods' network namespaces are traced, filtered in the kernel.
 package trace
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event trace trace.c -- -I/tmp/bpf -O2 -g -Wall
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner trace trace.c -- -I/tmp/bpf -O2 -g -Wall
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -66,8 +68,11 @@ type Counters struct {
 // Tracer loads and attaches the BPF programs and fans events out to
 // subscribers.
 type Tracer struct {
-	objs    traceObjects
+	maps    traceMaps
+	colls   []*ebpf.Collection
 	links   []link.Link
+	iter    *ebpf.Program     // nil if the kernel refused it
+	owners  bool              // the socket owner hooks are attached
 	reasons map[uint32]string // skb_drop_reason value -> name
 
 	mu       sync.Mutex
@@ -76,6 +81,15 @@ type Tracer struct {
 	counters map[string]*Counters
 	bootTime time.Time
 }
+
+// The programs, in groups loaded separately so that a kernel refusing the
+// socket owner hooks or the iterator leaves the rest working.
+var (
+	eventPrograms = []string{"on_state", "on_retransmit", "on_send_reset", "on_receive_reset", "on_drop"}
+	ownerPrograms = []string{
+		"on_connect", "on_accept", "on_listen", "on_bind", "on_bind6", "on_udp_send", "on_udp6_send",
+	}
+)
 
 // New loads and attaches the tracing programs.
 func New() (*Tracer, error) {
@@ -87,22 +101,71 @@ func New() (*Tracer, error) {
 		subs:     map[chan *Event]struct{}{},
 		counters: map[string]*Counters{},
 	}
-	if err := loadTraceObjects(&t.objs, nil); err != nil {
+	spec, err := loadTrace()
+	if err != nil {
+		return nil, err
+	}
+	cache := btf.NewCache()
+	if err := spec.LoadAndAssign(&t.maps, &ebpf.CollectionOptions{Cache: cache}); err != nil {
 		return nil, fmt.Errorf("load BPF: %w", err)
 	}
-	for _, p := range []*ebpf.Program{
-		t.objs.OnState, t.objs.OnRetransmit, t.objs.OnSendReset, t.objs.OnReceiveReset, t.objs.OnDrop,
-	} {
-		l, err := link.AttachTracing(link.TracingOptions{Program: p, AttachType: ebpf.AttachTraceRawTp})
-		if err != nil {
-			t.Close()
-			return nil, fmt.Errorf("attach %s: %w", p, err)
-		}
-		t.links = append(t.links, l)
+	if _, err := t.load(spec, cache, eventPrograms, true); err != nil {
+		t.Close()
+		return nil, err
+	}
+	if _, err := t.load(spec, cache, ownerPrograms, true); err != nil {
+		slog.Warn("BPF socket owner tracing unavailable, no process comments in captures", "err", err)
+	} else {
+		t.owners = true
+	}
+	if coll, err := t.load(spec, cache, []string{"on_task_file"}, false); err != nil {
+		slog.Warn("BPF socket iterator unavailable, owners of sockets open at start unknown", "err", err)
+	} else {
+		t.iter = coll.Programs["on_task_file"]
 	}
 	t.reasons = dropReasons()
 	t.bootTime = bootTime()
 	return t, nil
+}
+
+// load loads the named programs, sharing t's maps, and if attach is set
+// attaches them. On an error nothing of them stays loaded.
+func (t *Tracer) load(
+	spec *ebpf.CollectionSpec, cache *btf.Cache, names []string, attach bool,
+) (*ebpf.Collection, error) {
+	sub := spec.Copy()
+	sub.Programs = map[string]*ebpf.ProgramSpec{}
+	for _, n := range names {
+		sub.Programs[n] = spec.Programs[n]
+	}
+	coll, err := ebpf.NewCollectionWithOptions(sub, ebpf.CollectionOptions{
+		Cache: cache,
+		MapReplacements: map[string]*ebpf.Map{
+			"events": t.maps.Events, "watched": t.maps.Watched,
+			"connect_start": t.maps.ConnectStart, "owners": t.maps.Owners,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load BPF: %w", err)
+	}
+	var links []link.Link
+	for _, n := range names {
+		if !attach {
+			break
+		}
+		opts := link.TracingOptions{Program: coll.Programs[n], AttachType: sub.Programs[n].AttachType}
+		l, err := link.AttachTracing(opts)
+		if err != nil {
+			for _, l := range links {
+				l.Close()
+			}
+			coll.Close()
+			return nil, fmt.Errorf("attach %s: %w", n, err)
+		}
+		links = append(links, l)
+	}
+	t.colls, t.links = append(t.colls, coll), append(t.links, links...)
+	return coll, nil
 }
 
 // Close detaches the programs.
@@ -110,7 +173,44 @@ func (t *Tracer) Close() {
 	for _, l := range t.links {
 		l.Close()
 	}
-	t.objs.Close()
+	for _, c := range t.colls {
+		c.Close()
+	}
+	t.maps.Close()
+}
+
+// Owners tells whether socket owners are traced.
+func (t *Tracer) Owners() bool { return t.owners }
+
+// scanSockets records the owners of the sockets open in the watched netns,
+// for those set up before they were watched. The hooks' newer records stay.
+func (t *Tracer) scanSockets() {
+	if t.iter == nil {
+		return
+	}
+	start := time.Now()
+	n, err := runIter(t.iter)
+	if err != nil {
+		slog.Warn("BPF socket iterator failed", "err", err)
+		return
+	}
+	slog.Debug("recorded owners of open sockets", "owners", n, "took", time.Since(start))
+}
+
+// runIter runs an iterator program to the end and returns how many bytes it
+// wrote.
+func runIter(p *ebpf.Program) (int64, error) {
+	it, err := link.AttachIter(link.IterOptions{Program: p})
+	if err != nil {
+		return 0, err
+	}
+	defer it.Close()
+	rd, err := it.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer rd.Close()
+	return io.Copy(io.Discard, rd)
 }
 
 // dropReasons reads the names of enum skb_drop_reason from the kernel's BTF,
@@ -140,58 +240,74 @@ func bootTime() time.Time {
 	return time.Now().Add(-time.Duration(ts.Nano()))
 }
 
-// Watch sets the network namespaces to trace: those of the local pods.
+// Netns is the network namespace of process pid as the BPF programs see
+// it: its inode.
+func Netns(pid int) (uint32, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &st); err != nil {
+		return 0, err
+	}
+	return uint32(st.Ino), nil
+}
+
+// Watch sets the network namespaces to trace: those of the local pods. When
+// it adds some, at startup or for pods not seen before, it records the owners
+// of the sockets already open in them.
 func (t *Tracer) Watch(local []*pods.Pod) {
 	want := map[uint32]string{}
 	for _, p := range local {
 		if p.HostNetwork {
 			continue
 		}
-		var st syscall.Stat_t
-		if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", p.PID), &st); err == nil {
-			want[uint32(st.Ino)] = p.Ref()
+		if ns, err := Netns(p.PID); err == nil {
+			want[ns] = p.Ref()
 		}
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	added := false
 	one := uint8(1)
 	for ns := range want {
 		if _, ok := t.pods[ns]; !ok {
-			t.objs.Watched.Put(ns, one)
+			t.maps.Watched.Put(ns, one)
+			added = true
 		}
 	}
 	for ns := range t.pods {
 		if _, ok := want[ns]; !ok {
-			t.objs.Watched.Delete(ns)
+			t.maps.Watched.Delete(ns)
 		}
 	}
 	t.pods = want
+	t.mu.Unlock()
+	if added {
+		t.scanSockets()
+	}
 }
 
 // WatchPod adds a single pod's network namespace to the watched BPF map
 // immediately (called synchronously from NRI RunPodSandbox so /events and
-// /counters capture the pod's very first connections).
+// /counters capture the pod's very first connections). The sandbox has just
+// started, so there are no sockets yet whose owners need to be scanned.
 func (t *Tracer) WatchPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork || p.PID == 0 {
 		return
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", p.PID), &st); err != nil {
+	ns, err := Netns(p.PID)
+	if err != nil {
 		return
 	}
-	ns := uint32(st.Ino)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.pods[ns]; !ok {
 		one := uint8(1)
-		t.objs.Watched.Put(ns, one)
+		t.maps.Watched.Put(ns, one)
 	}
 	t.pods[ns] = p.Ref()
 }
 
 // Run reads events from the ring buffer until the Tracer is closed.
 func (t *Tracer) Run() {
-	rd, err := ringbuf.NewReader(t.objs.Events)
+	rd, err := ringbuf.NewReader(t.maps.Events)
 	if err != nil {
 		slog.Error("ringbuf reader", "err", err)
 		return
@@ -321,4 +437,55 @@ func (t *Tracer) Counters(pods map[string]bool) []Counters {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Pod < out[j].Pod })
 	return out
+}
+
+// Owner is the process that owned a socket when its connection started
+// (TCP connect or accept, a UDP datagram sent) or when it was bound for
+// receiving (TCP listen, UDP bind), or, for sockets set up before their pod
+// was watched (before teletap started), a process holding it then. A socket
+// opened and closed while teletap wasn't running is not known, and of a
+// socket shared by processes only one is.
+type Owner struct {
+	PID      int // in the node's PID namespace
+	Comm     string
+	CgroupID uint64 // cgroup v2 ID: the inode of the cgroup's directory
+}
+
+// Owner returns the owner of the socket in network namespace netns (see
+// Netns) connected from local to remote, or else of the socket listening or
+// bound on local's port (on local's address or all addresses).
+func (t *Tracer) Owner(netns uint32, proto uint8, local, remote netip.AddrPort) (Owner, bool) {
+	tries := []traceOwnerKey{ownerKey(netns, proto, local, remote)}
+	for _, a := range []netip.Addr{local.Addr(), netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+		tries = append(tries, ownerKey(netns, proto, netip.AddrPortFrom(a, local.Port()), netip.AddrPort{}))
+	}
+	var v traceOwner
+	for _, k := range tries {
+		if err := t.maps.Owners.Lookup(&k, &v); err == nil {
+			return Owner{PID: int(v.Tgid), Comm: comm(v.Comm), CgroupID: v.CgroupId}, true
+		}
+	}
+	return Owner{}, false
+}
+
+// ownerKey is the map key: IPv4 as IPv4-mapped IPv6, a zero remote as all
+// zeros.
+func ownerKey(netns uint32, proto uint8, local, remote netip.AddrPort) traceOwnerKey {
+	k := traceOwnerKey{Netns: netns, Proto: proto, Lport: local.Port(), Rport: remote.Port()}
+	k.Laddr = local.Addr().As16()
+	if remote.Addr().IsValid() {
+		k.Raddr = remote.Addr().As16()
+	}
+	return k
+}
+
+func comm(b [16]int8) string {
+	s := make([]byte, 0, len(b))
+	for _, c := range b {
+		if c == 0 {
+			break
+		}
+		s = append(s, byte(c))
+	}
+	return string(s)
 }
