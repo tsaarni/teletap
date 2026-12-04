@@ -8,6 +8,8 @@
 --   teletap.process == "nslookup"        teletap.dnat contains "coredns"
 --   teletap.message                      (all events)
 --
+-- All fields: skill/SKILL.md (Wireshark plugin).
+--
 -- Install: copy to the personal Lua plugins folder (Help > About Wireshark >
 -- Folders), e.g. ~/.local/lib/wireshark/plugins, or for one run:
 -- tshark -X lua_script:teletap.lua ...
@@ -59,22 +61,26 @@ function p.dissector(tvb, pinfo, tree)
 	end
 
 	-- Flow comments: "Service DNAT: svc:port -> pod ip:port", "SNAT: peer
-	-- sees source ip:port", "socket owner: comm pid N (container c)".
+	-- sees source ip:port", "socket owner: comm pid N (container c)". Their
+	-- fields are hidden: filterable, but Wireshark shows the comments already.
+	local function hidden(f, v)
+		tree:add(f, v):set_hidden()
+	end
 	for _, c in ipairs({ comments() }) do
 		local text = tostring(c.value)
 		local d = text:match("^Service DNAT: (.+)$")
 		local sn = text:match("^SNAT: peer sees source (.+)$")
 		local comm, n, rest = text:match("^socket owner: (.+) pid (%d+)(.*)$")
 		if d then
-			root():add(dnat, d)
+			hidden(dnat, d)
 		elseif sn then
-			root():add(snat, sn)
+			hidden(snat, sn)
 		elseif comm then
-			root():add(process, comm)
-			root():add(pid, tonumber(n))
+			hidden(process, comm)
+			hidden(pid, tonumber(n))
 			local ctr = rest:match("%(container (.+)%)")
 			if ctr then
-				root():add(container, ctr)
+				hidden(container, ctr)
 			end
 		end
 	end

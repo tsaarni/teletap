@@ -166,7 +166,21 @@ Events in the capture: the pod's TCP events (types below) matching the capture's
 
 Per-flow comments: the first packet of each TCP/UDP flow (5-tuple, either direction, first seen in the capture) carries packet comments: `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` (and `SNAT: peer sees source ip:port` if the source was rewritten) when one end is a Service ClusterIP (kube-proxy's NAT from a conntrack lookup on the node; matches a client capture to the server's), and `socket owner: curl pid 123 (container app)` (node PID) owning the pod's socket (for a connection not yet accepted: the listener's), recorded by BPF tracing when the connection started or the socket was bound, so short-lived sockets (e.g. nslookup's DNS query) are covered; sockets still open when teletap started are found by a scan at startup (a shared socket names one of its processes). The client's SYN is captured before kube-proxy creates the NAT entry, so the DNAT comment is often on the second packet (SYN-ACK); one retry, then none. No comment on a miss (socket opened and closed while teletap wasn't running, no tracing on the node, NAT not by conntrack, e.g. eBPF kube-proxy replacement). `cap.packets()` shows them in `info` (joined by `; `); Wireshark: packet comments (Expert Info / packet details), `tshark -r /tmp/x.pcapng -Y frame.comment -T fields -e frame.number -e frame.comment`, `-Y 'frame.comment contains "DNAT"'`.
 
-Wireshark plugin `wireshark/teletap.lua` (Wireshark 4.0+; copy to the personal Lua plugins folder, e.g. `~/.local/lib/wireshark/plugins`, or `tshark -X lua_script:wireshark/teletap.lua`) makes the events and comments filterable fields: `teletap.message` (all events), `teletap.type`, `.proto`, `.src`, `.dst`, `.state`, `.old_state`, `.connect_ms` (number), `.reason`, `.fault`, `.change`, and from comments `teletap.dnat`, `.snat`, `.process` (command), `.pid`, `.container`. E.g. `-Y 'teletap.type == "retransmit"'`, `'teletap.connect_ms > 100'`, `'teletap.process == "nslookup"'`. It also sets the Protocol (`teletap`) and Info columns of events.
+Wireshark plugin `wireshark/teletap.lua` (Wireshark 4.0+): copy it to the personal Lua plugins folder (e.g. `~/.local/lib/wireshark/plugins`) or run `tshark -X lua_script:wireshark/teletap.lua`. It makes the events and flow comments filterable fields, and sets the Protocol (`teletap`) and Info columns of events. Comment fields are hidden in the packet tree (the comments show there already) but work in filters and columns.
+
+| Field | Value | Example filter |
+|---|---|---|
+| `teletap.message` | event message; present on every event | `teletap.message contains "refuse"` |
+| `teletap.type` | `connect`, `state`, `retransmit`, `reset_sent`, `reset_received`, `drop`, `fault` | `teletap.type == "retransmit"` |
+| `teletap.src`, `teletap.dst`, `teletap.proto` | connection, `ip:port` | `teletap.dst contains ":80"` |
+| `teletap.state`, `teletap.old_state` | TCP state (`state`: after and before) | `teletap.state == "SYN_SENT"` |
+| `teletap.connect_ms` | connect time, number | `teletap.connect_ms > 100` |
+| `teletap.reason` | kernel drop reason | `teletap.reason == "NETFILTER_DROP"` |
+| `teletap.fault`, `teletap.change` | injected fault and `installed`/`updated`/`removed`/`expired` | `teletap.fault == "slow"` |
+| `teletap.dnat`, `teletap.snat` | Service NAT comment, `svc:port -> pod ip:port` | `teletap.dnat contains "coredns"` |
+| `teletap.process`, `teletap.pid`, `teletap.container` | socket owner: command, node PID, container | `teletap.process == "nslookup"` |
+
+With tshark, print fields with `-T fields -e teletap.process -e teletap.dnat`.
 
 | Event type | Detail |
 |---|---|

@@ -65,13 +65,27 @@ The [API reference](https://editor.swagger.io/?url=https://raw.githubusercontent
 
 To use all nodes at the same time, use the Python driver in [skill/](skill/SKILL.md).
 
-Capture a pod's packets, with TCP events, injected-fault changes and per-flow comments (Service NAT, socket owner) in the file:
+## Packet captures
+
+`/pcap` streams a pod's eth0 as pcapng:
 
 ```bash
 curl -o client.pcapng 'localhost:9050/pcap?pod=demo/app=client&duration=10'
 ```
 
-To filter on the events and comments in Wireshark, copy [wireshark/teletap.lua](wireshark/teletap.lua) to your personal Lua plugins folder (Help → About Wireshark → Folders), for example `~/.local/lib/wireshark/plugins`. It adds fields such as `teletap.type == "retransmit"` and `teletap.process == "nslookup"`.
+Besides the packets, the file records:
+
+| Where | What | Example |
+|---|---|---|
+| File header | pod, node, injected faults at start, clock sync | `injected fault slow: netem delay 100ms; egress; …` |
+| First packet of each flow | Service NAT (from conntrack) | `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` |
+| | process that owns the socket (eBPF) | `socket owner: curl pid 123 (container app)` |
+| Between packets | TCP events (eBPF) | `TCP retransmit 10.244.1.5:40000 -> 10.96.0.20:80 (ESTABLISHED)` |
+| | kernel drops, with reason | `kernel drop TCP …: QDISC_DROP (netem loss or full queue)` |
+| | injected-fault changes | `injected fault slow installed: …` |
+| Final statistics | stop reason and counter changes | `injected fault slow: matched 188, …, netem egress eth0 dropped 22` |
+
+Events are pcapng systemd journal entries; Wireshark shows them as rows in the packet list. The Wireshark plugin [wireshark/teletap.lua](wireshark/teletap.lua) turns the events and comments into `teletap.*` fields you can filter on; copy it to your Lua plugins folder (Help → About Wireshark → Folders).
 
 ## Try it in kind
 
