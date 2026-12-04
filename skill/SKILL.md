@@ -154,9 +154,12 @@ cap.stop(); cap.packets().where(flags=lambda f: "S" in f)                # or op
 cap.packets().where(dir="out")                                           # what the pod sent
 tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
 tt.pcap("demo/app=client", "/tmp/x.pcap", format="pcap")                 # legacy pcap, no metadata
+cap.stats()  # {'received', 'kernel_drops', 'matched', 'written', 'user_drops', 'comments': [stop reason, counter changes]}
 ```
 
 Captures are pcapng: kernel timestamps (ns), the direction of each packet (`dir` column: `in`/`out`), and the node, pod, request and filter as comments and interface details. See them with `capinfos /tmp/x.pcapng` (or Wireshark: Statistics → Capture File Properties). Filter by direction with `tshark -r /tmp/x.pcapng -Y 'frame.packet_flags_direction == 2'` (2 = outbound, 1 = inbound). No local Wireshark tools: `docker run --rm -v /tmp:/x nicolaka/netshoot capinfos /x/x.pcapng`.
+
+Drops: kernel drops (socket buffer full) and user drops (client too slow, teletap's 16 MB queue full) are counted at the packet after the gap (Wireshark `frame.drop_count`) and in statistics blocks every 5 s; `cap.stats()` reads the last one, `repr(cap)` shows non-zero drops. The SHB comments list the faults on the pod at start and the clock sync, the interface comment MTU and offloads (offloaded TX checksums show as bad in Wireshark). The final statistics block (only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`) adds why it stopped and the changes of fault counters (netem drops), kernel drop reasons and the pod's TCP counters (`RetransSegs`, `OutRsts`, listen drops, `TCPTimeouts`, eth0 drops) in its comments: `cap.stats()["comments"]`; `capinfos` shows only the number of statistics blocks, `tshark -X read_format:"MIME Files Format" -r x.pcapng -V` shows every block.
 
 | Event type | Detail |
 |---|---|

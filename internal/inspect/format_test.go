@@ -145,8 +145,10 @@ func TestEncoders(t *testing.T) {
 	a4.IP = net.ParseIP("10.244.1.5")
 	c := &Capture{pod: pod, ifc: Interface{Name: "eth0", MAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, Addrs: []*net.IPNet{a4}}}
 	f, _ := NewFilter(pods.Match{Ports: []uint16{80}}, "tcp")
-	p := packet{ts: time.Unix(1, 2500), data: make([]byte, 60), origLen: 1514, pkttype: unix.PACKET_OUTGOING}
-	o := StreamOptions{Snaplen: 128, Meta: Meta{Node: "worker", Kernel: "6.8", Version: "v1", Request: "pod=demo/server"}}
+	c.ifc.MTU, c.ifc.Offloads = 1500, []string{"tso", "tx-csum"}
+	p := packet{ts: time.Unix(1, 2500), data: make([]byte, 60), origLen: 1514, pkttype: unix.PACKET_OUTGOING, drops: 3}
+	o := StreamOptions{Snaplen: 128, Meta: Meta{Node: "worker", Kernel: "6.8", Version: "v1", Request: "pod=demo/server",
+		Faults: []string{"fault slow: netem delay 100ms; egress"}}}
 
 	var b bytes.Buffer
 	o.Format = FormatPcap
@@ -165,6 +167,7 @@ func TestEncoders(t *testing.T) {
 	enc = newEncoder(&b, c, f, o)
 	enc.begin()
 	enc.packet(&p)
+	enc.end(&streamStats{start: time.Unix(1, 0)}, "count")
 	out := b.Bytes()
 	shbLen := binary.LittleEndian.Uint32(out[4:])
 	idb := out[shbLen:]
@@ -173,7 +176,8 @@ func TestEncoders(t *testing.T) {
 	}
 	for _, s := range []string{"node worker", "Linux 6.8", "teletap v1", "request: pod=demo/server",
 		"pod demo/server; IPs 10.244.1.5; host veth veth1", "demo/server on worker",
-		"\x00tcp and (port 80)", "veth peer veth1", "ICMP errors"} {
+		"\x00tcp and (port 80)", "veth peer veth1", "ICMP errors", "fault slow: netem delay 100ms; egress",
+		"mtu 1500; offloads: tso tx-csum", "clock ", "capture stopped: count"} {
 		if !bytes.Contains(out, []byte(s)) {
 			t.Errorf("pcapng: no %q", s)
 		}
@@ -186,5 +190,9 @@ func TestEncoders(t *testing.T) {
 	opt := append(binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16(nil, flags.Code), 4), flags.Value...)
 	if binary.LittleEndian.Uint32(epb) != 6 || !bytes.Contains(epb, opt) {
 		t.Errorf("pcapng: EPB % x", epb)
+	}
+	dropOpt := []byte{4, 0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0} // epb_dropcount 3
+	if !bytes.Contains(epb[:binary.LittleEndian.Uint32(epb[4:])], dropOpt) {
+		t.Errorf("pcapng: no epb_dropcount in EPB % x", epb)
 	}
 }

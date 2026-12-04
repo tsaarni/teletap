@@ -1,12 +1,8 @@
 package inspect
 
 import (
-	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"net"
 	"time"
 	"unsafe"
@@ -22,15 +18,18 @@ import (
 type Capture struct {
 	fd     int
 	pod    *pods.Pod
+	pid    int // whose netns: the pod's, 0 for the node's (hostNetwork)
 	ifc    Interface
 	RcvBuf int // effective socket receive buffer, bytes
 }
 
 // Interface is the captured interface as seen in the pod's netns.
 type Interface struct {
-	Name  string
-	MAC   net.HardwareAddr
-	Addrs []*net.IPNet
+	Name     string
+	MAC      net.HardwareAddr
+	Addrs    []*net.IPNet
+	MTU      int
+	Offloads []string // enabled of tso, gso, gro, tx-csum; nil if unknown
 }
 
 // OpenCapture starts capturing on the pod's eth0.
@@ -39,7 +38,7 @@ func OpenCapture(pod *pods.Pod) (*Capture, error) {
 	if pod.HostNetwork {
 		pid = 0
 	}
-	c := &Capture{pod: pod}
+	c := &Capture{pod: pod, pid: pid}
 	var err error
 	if c.fd, c.ifc, err = openPacketSocket(pid, "eth0"); err != nil {
 		return nil, err
@@ -87,12 +86,19 @@ type StreamOptions struct {
 	Meta    Meta
 }
 
-// Meta is context recorded in pcapng headers.
+// Meta is context recorded in pcapng headers and statistics. The caller
+// gathers what inspect can't see (faults, tracer) as plain values and a
+// function, so inspect doesn't depend on them.
 type Meta struct {
 	Node    string
-	Kernel  string // release, as in uname -r
-	Version string // teletap's
-	Request string // the request's query
+	Kernel  string   // release, as in uname -r
+	Version string   // teletap's
+	Request string   // the request's query
+	Faults  []string // one line per fault affecting the pod at start
+	// Counters, if not nil, returns the caller's counters for the pod (faults,
+	// tracer). It is called at the start and at the end of the capture; the
+	// changes go into the final statistics block.
+	Counters func() []CounterGroup
 }
 
 // packet is one packet read from the socket.
@@ -100,54 +106,22 @@ type packet struct {
 	ts      time.Time
 	data    []byte // captured, at most snaplen bytes
 	origLen int
-	pkttype uint8 // sll_pkttype: PACKET_HOST, PACKET_OUTGOING, ...
+	pkttype uint8  // sll_pkttype: PACKET_HOST, PACKET_OUTGOING, ...
+	drops   uint64 // packets lost (kernel and queue) since the previous queued packet
 }
 
 // vlanRoom is space kept before the frame in the read buffer to reinsert a
 // VLAN tag without moving the payload.
 const vlanRoom = 4
 
-// Stream writes the packets matching f to w until ctx is done or o.Count
-// packets were written. flush, if not nil, is called after the header and
-// after each packet.
-func (c *Capture) Stream(
-	ctx context.Context, w io.Writer, flush func(), f *Filter, o StreamOptions,
-) error {
-	if o.Snaplen <= 0 || o.Snaplen > MaxSnaplen {
-		o.Snaplen = MaxSnaplen
+// socketStats returns PACKET_STATISTICS since the last call (the kernel
+// resets them on read). Packets includes the dropped ones.
+func (c *Capture) socketStats() (packets, drops uint32, err error) {
+	st, err := unix.GetsockoptTpacketStats(c.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
+	if err != nil {
+		return 0, 0, err
 	}
-	enc := newEncoder(w, c, f, o)
-	if err := enc.begin(); err != nil {
-		return err
-	}
-	if flush != nil {
-		flush()
-	}
-	buf := make([]byte, vlanRoom+o.Snaplen)
-	oob := make([]byte, 256) // SCM_TIMESTAMPNS and PACKET_AUXDATA
-	n, matched := 0, 0
-	defer func() { slog.Info("capture ended", "pod", c.pod.Ref(), "seen", n, "written", matched) }()
-	for ctx.Err() == nil && (o.Count == 0 || matched < o.Count) {
-		p, err := c.read(buf, oob, o.Snaplen)
-		if err != nil {
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-				continue // read timeout: re-check ctx
-			}
-			return fmt.Errorf("recvmsg: %w", err)
-		}
-		n++
-		if !f.match(p.data) {
-			continue
-		}
-		matched++
-		if err := enc.packet(&p); err != nil {
-			return nil // client went away
-		}
-		if flush != nil {
-			flush()
-		}
-	}
-	return nil
+	return st.Packets, st.Drops, nil
 }
 
 // read reads one packet into buf, which has vlanRoom bytes before snaplen.
@@ -235,7 +209,7 @@ func openPacketSocket(pid int, iface string) (int, Interface, error) {
 		if err != nil {
 			return err
 		}
-		info.MAC = ifc.HardwareAddr
+		info.MAC, info.MTU = ifc.HardwareAddr, ifc.MTU
 		if addrs, err := ifc.Addrs(); err == nil {
 			for _, a := range addrs {
 				if n, ok := a.(*net.IPNet); ok {
@@ -247,7 +221,11 @@ func openPacketSocket(pid int, iface string) (int, Interface, error) {
 		if err != nil {
 			return fmt.Errorf("socket: %w", err)
 		}
-		return unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL), Ifindex: ifc.Index})
+		if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL), Ifindex: ifc.Index}); err != nil {
+			return err
+		}
+		info.Offloads = offloads(fd, iface)
+		return nil
 	})
 	if err != nil {
 		if fd >= 0 {
@@ -267,6 +245,40 @@ func openPacketSocket(pid int, iface string) (int, Interface, error) {
 }
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
+
+// offloads returns which of TSO, GSO, GRO and TX checksumming are enabled on
+// iface, with the legacy ethtool get commands (one ioctl each; any socket in
+// the interface's netns works). nil if the driver doesn't answer.
+func offloads(fd int, iface string) []string {
+	var out []string
+	for _, o := range []struct {
+		cmd  uint32
+		name string
+	}{
+		{unix.ETHTOOL_GTSO, "tso"}, {unix.ETHTOOL_GGSO, "gso"},
+		{unix.ETHTOOL_GGRO, "gro"}, {unix.ETHTOOL_GTXCSUM, "tx-csum"},
+	} {
+		val := struct{ cmd, data uint32 }{cmd: o.cmd} // struct ethtool_value
+		var ifr struct {                              // struct ifreq with ifr_data
+			name [unix.IFNAMSIZ]byte
+			data unsafe.Pointer
+			_    [16]byte
+		}
+		copy(ifr.name[:], iface)
+		ifr.data = unsafe.Pointer(&val)
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifr)))
+		if errno != 0 {
+			return nil
+		}
+		if val.data != 0 {
+			out = append(out, o.name)
+		}
+	}
+	if out == nil {
+		out = []string{} // known: none enabled
+	}
+	return out
+}
 
 // Filter keeps packets by peer address, port and protocol.
 type Filter struct {

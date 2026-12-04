@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -15,10 +16,13 @@ import (
 	"teletap/internal/pods"
 )
 
-// encoder writes a capture in one file format: begin once, then each packet.
+// encoder writes a capture in one file format: begin once, then packets and
+// statistics, then end, unless the client is gone.
 type encoder interface {
 	begin() error
 	packet(p *packet) error
+	stats(st *streamStats) error              // periodic interface statistics
+	end(st *streamStats, reason string) error // final statistics, with why the capture stopped
 }
 
 func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
@@ -46,6 +50,10 @@ func (e *pcapEncoder) begin() error {
 	return err
 }
 
+// Legacy pcap has no place for statistics.
+func (e *pcapEncoder) stats(*streamStats) error       { return nil }
+func (e *pcapEncoder) end(*streamStats, string) error { return nil }
+
 func (e *pcapEncoder) packet(p *packet) error {
 	b := binary.LittleEndian.AppendUint32(e.buf[:0], uint32(p.ts.Unix()))
 	b = binary.LittleEndian.AppendUint32(b, uint32(p.ts.Nanosecond()/1000))
@@ -59,14 +67,16 @@ func (e *pcapEncoder) packet(p *packet) error {
 // pcapngEncoder writes pcapng with the pod, node and request in the headers
 // and the direction of each packet.
 type pcapngEncoder struct {
-	w   *pcapng.Writer
-	c   *Capture
-	f   *Filter
-	o   StreamOptions
-	ifc int
+	w     *pcapng.Writer
+	c     *Capture
+	f     *Filter
+	o     StreamOptions
+	ifc   int
+	start []CounterGroup // counters at begin, for the changes at end
 }
 
 func (e *pcapngEncoder) begin() error {
+	e.start = e.counters()
 	if err := e.w.SectionHeader(sectionOptions(e.c.pod, e.o.Meta)...); err != nil {
 		return err
 	}
@@ -77,8 +87,52 @@ func (e *pcapngEncoder) begin() error {
 }
 
 func (e *pcapngEncoder) packet(p *packet) error {
-	flags := pcapng.Uint32(pcapng.EpbFlags, epbFlags(p.pkttype))
-	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, flags)
+	opts := []pcapng.Option{pcapng.Uint32(pcapng.EpbFlags, epbFlags(p.pkttype))}
+	if p.drops > 0 {
+		opts = append(opts, pcapng.Uint64(pcapng.EpbDropCount, p.drops))
+	}
+	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, opts...)
+}
+
+func (e *pcapngEncoder) stats(st *streamStats) error {
+	now := time.Now()
+	return e.w.Stats(e.ifc, now, statsOptions(st, now)...)
+}
+
+// end writes the final statistics with the stop reason and the counter
+// changes during the capture as comments.
+func (e *pcapngEncoder) end(st *streamStats, reason string) error {
+	now := time.Now()
+	opts := append(statsOptions(st, now), pcapng.Comment("capture stopped: "+reason))
+	for _, line := range counterDeltas(e.start, e.counters()) {
+		opts = append(opts, pcapng.Comment(line))
+	}
+	return e.w.Stats(e.ifc, now, opts...)
+}
+
+// counters are the caller's counters and the pod's network counters.
+func (e *pcapngEncoder) counters() []CounterGroup {
+	var gs []CounterGroup
+	if e.o.Meta.Counters != nil {
+		gs = e.o.Meta.Counters()
+	}
+	return append(gs, netCounters(e.c.pid, e.c.ifc.Name))
+}
+
+// statsOptions are the ISB counters. isb_filteraccept - isb_usrdeliv is the
+// user drops (queue full), plus packets still queued in periodic blocks.
+// Socket drops go in isb_ifdrop too: Wireshark shows that one as dropped
+// packets, and dumpcap puts socket drops there.
+func statsOptions(st *streamStats, now time.Time) []pcapng.Option {
+	return []pcapng.Option{
+		pcapng.Timestamp(pcapng.IsbStartTime, st.start),
+		pcapng.Timestamp(pcapng.IsbEndTime, now),
+		pcapng.Uint64(pcapng.IsbIfRecv, st.received.Load()),
+		pcapng.Uint64(pcapng.IsbIfDrop, st.kernelDrops.Load()),
+		pcapng.Uint64(pcapng.IsbOSDrop, st.kernelDrops.Load()),
+		pcapng.Uint64(pcapng.IsbFilterAccept, st.matched.Load()),
+		pcapng.Uint64(pcapng.IsbUsrDeliv, st.written.Load()),
+	}
 }
 
 // epbFlags maps sll_pkttype to epb_flags direction and, for inbound packets,
@@ -114,7 +168,17 @@ func sectionOptions(pod *pods.Pod, m Meta) []pcapng.Option {
 	if m.Request != "" {
 		opts = append(opts, pcapng.Comment("request: "+m.Request))
 	}
-	return append(opts, pcapng.Comment(podComment(pod)), pcapng.Comment(readerNote))
+	opts = append(opts, pcapng.Comment(podComment(pod)))
+	if len(m.Faults) == 0 {
+		opts = append(opts, pcapng.Comment("faults at start: none"))
+	}
+	for _, f := range m.Faults {
+		opts = append(opts, pcapng.Comment(f))
+	}
+	if c := clockComment(); c != "" {
+		opts = append(opts, pcapng.Comment(c))
+	}
+	return append(opts, pcapng.Comment(readerNote))
 }
 
 // podComment describes the pod in one line.
@@ -169,6 +233,9 @@ func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, m Meta) []pcapng.
 	}
 	if pod.HostNetwork {
 		opts = append(opts, pcapng.Comment("hostNetwork pod: capturing the node's eth0"))
+	}
+	if c := offloadComment(ifc); c != "" {
+		opts = append(opts, pcapng.Comment(c))
 	}
 	if expr != "" && f.keepsICMPErrors() {
 		opts = append(opts, pcapng.Comment("The filter also keeps ICMP errors that quote "+

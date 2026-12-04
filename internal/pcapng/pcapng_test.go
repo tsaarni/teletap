@@ -92,6 +92,28 @@ func TestPacket(t *testing.T) {
 		34000000`))
 }
 
+func TestStats(t *testing.T) {
+	var buf bytes.Buffer
+	start, end := time.Unix(0, 1<<32+2), time.Unix(0, 2<<32+3)
+	err := NewWriter(&buf).Stats(0, end,
+		Timestamp(IsbStartTime, start), Timestamp(IsbEndTime, end),
+		Uint64(IsbIfRecv, 1<<32+5), Uint64(IsbOSDrop, 7), Comment("count"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, buf.Bytes(), unhex(t, `
+		05000000 58000000  // type, length 88
+		00000000  // interface 0
+		02000000 03000000  // timestamp high, low
+		0200 0800 01000000 02000000  // isb_starttime high, low
+		0300 0800 02000000 03000000  // isb_endtime
+		0400 0800 0500000001000000  // isb_ifrecv, little-endian uint64
+		0700 0800 0700000000000000  // isb_osdrop
+		0100 0500 636f756e74 000000  // opt_comment "count", padded
+		0000 0000
+		58000000`))
+}
+
 func TestOptionPadding(t *testing.T) {
 	for n := range 9 {
 		b := appendOptions(nil, []Option{{1, bytes.Repeat([]byte{'x'}, n)}})
@@ -137,6 +159,8 @@ func readBlocks(t *testing.T, b []byte) []block {
 			fixed = 8
 		case blockEPB:
 			fixed = 20 + (int(binary.LittleEndian.Uint32(body[12:]))+3)/4*4
+		case blockISB:
+			fixed = 12
 		default:
 			t.Fatalf("unexpected block %#x", typ)
 		}
@@ -170,7 +194,15 @@ func TestRoundTrip(t *testing.T) {
 		w.Packet(0, ts.Add(time.Duration(i)), p, 1500, Uint32(EpbFlags, FlagOutbound))
 	}
 
+	w.Stats(0, ts.Add(time.Second), Timestamp(IsbStartTime, ts), Uint64(IsbUsrDeliv, 3))
+
 	blocks := readBlocks(t, buf.Bytes())
+	isb := blocks[len(blocks)-1]
+	if isb.typ != blockISB || len(isb.opts) != 2 ||
+		binary.LittleEndian.Uint64(isb.opts[1].Value) != 3 {
+		t.Errorf("ISB %+v", isb)
+	}
+	blocks = blocks[:len(blocks)-1]
 	if len(blocks) != 2+len(pkts) {
 		t.Fatalf("%d blocks", len(blocks))
 	}
@@ -212,7 +244,8 @@ func TestOneWritePerBlock(t *testing.T) {
 	w.SectionHeader(Comment("x"))
 	w.Interface(LinkTypeEthernet, 65535)
 	w.Packet(0, time.Now(), make([]byte, 100), 100)
-	if c.n != 3 {
-		t.Errorf("%d writes for 3 blocks", c.n)
+	w.Stats(0, time.Now(), Uint64(IsbIfRecv, 1))
+	if c.n != 4 {
+		t.Errorf("%d writes for 4 blocks", c.n)
 	}
 }

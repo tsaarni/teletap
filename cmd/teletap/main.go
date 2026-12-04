@@ -12,7 +12,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -78,21 +80,37 @@ func main() {
 
 	go s.Faults.Run(2 * time.Second)
 
-	srv := &http.Server{Addr: listen, Handler: s.Handler()}
+	// Requests' contexts are cancelled with errShutdown first, so streams
+	// end with their final records (a pcapng's final statistics say "server
+	// shutdown"). Faults are removed after that, so captures still see them.
+	base, cancelBase := context.WithCancelCause(context.Background())
+	srv := &http.Server{
+		Addr: listen, Handler: s.Handler(),
+		BaseContext: func(net.Listener) context.Context { return base },
+	}
+	done := make(chan struct{})
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		<-sig
 		slog.Info("shutting down, removing faults")
-		s.Faults.Shutdown()
+		cancelBase(errShutdown)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		srv.Shutdown(ctx) // waits for streams to finish, up to the timeout
+		cancel()
 		srv.Close()
+		s.Faults.Shutdown()
+		close(done)
 	}()
 	slog.Info("teletap started", "node", node, "listen", listen, "version", version)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		slog.Error("http server", "err", err)
 		os.Exit(1)
 	}
+	<-done
 }
+
+var errShutdown = errors.New("server shutdown")
 
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {

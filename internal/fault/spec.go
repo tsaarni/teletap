@@ -233,3 +233,91 @@ type Install struct {
 	Drops     uint64 `json:"drops,omitempty"`
 	Queued    uint32 `json:"queued,omitempty"`
 }
+
+// Summary describes the spec in one short line: action, direction, peers,
+// ports and match conditions, e.g. "netem delay 100ms loss 5%; egress;
+// peers demo/app=db; ports 5432".
+func (s *Spec) Summary() string {
+	var act string
+	switch a := s.Action; {
+	case a.Netem != nil:
+		act = "netem" + a.Netem.summary()
+	case a.Reject:
+		act = "reject"
+	case a.DNSAnswer != "":
+		act = "dns_answer " + a.DNSAnswer
+	case a.Close != "":
+		act = "close " + a.Close
+	case a.Redirect != "":
+		act = "redirect to " + a.Redirect
+	}
+	dir := s.Direction
+	if dir == "" {
+		dir = Egress
+	}
+	parts := []string{act, dir}
+	if len(s.Peers) > 0 {
+		parts = append(parts, "peers "+strings.Join(s.Peers, ","))
+	}
+	if len(s.Ports) > 0 {
+		ps := make([]string, len(s.Ports))
+		for i, p := range s.Ports {
+			ps[i] = fmt.Sprint(p)
+		}
+		parts = append(parts, "ports "+strings.Join(ps, ","))
+	}
+	if m := s.Match; m != nil {
+		var ms []string
+		if len(m.TCPFlags) > 0 {
+			ms = append(ms, "tcp_flags "+strings.Join(m.TCPFlags, ","))
+		}
+		if m.AfterBytes > 0 {
+			ms = append(ms, fmt.Sprintf("after_bytes %d", m.AfterBytes))
+		}
+		if m.AfterS > 0 {
+			ms = append(ms, fmt.Sprintf("after %gs", m.AfterS))
+		}
+		if m.ConnectionsPct > 0 {
+			ms = append(ms, fmt.Sprintf("%d%% of connections", m.ConnectionsPct))
+		}
+		if len(m.DNSNames) > 0 {
+			ms = append(ms, "dns_names "+strings.Join(m.DNSNames, ","))
+		}
+		parts = append(parts, "match "+strings.Join(ms, " "))
+	}
+	if s.Disabled {
+		parts = append(parts, "disabled")
+	}
+	return strings.Join(parts, "; ")
+}
+
+// summary is the set impairments, e.g. " delay 100ms loss 5%".
+func (n NetemSpec) summary() string {
+	var b strings.Builder
+	add := func(format string, v any) { fmt.Fprintf(&b, " "+format, v) }
+	if n.DelayMs > 0 {
+		add("delay %gms", n.DelayMs)
+	}
+	if n.JitterMs > 0 {
+		add("jitter %gms", n.JitterMs)
+	}
+	if n.LossPct > 0 {
+		add("loss %g%%", n.LossPct)
+	}
+	if n.LossBurst > 1 {
+		add("burst %g", n.LossBurst)
+	}
+	if n.DuplicatePct > 0 {
+		add("duplicate %g%%", n.DuplicatePct)
+	}
+	if n.CorruptPct > 0 {
+		add("corrupt %g%%", n.CorruptPct)
+	}
+	if n.ReorderPct > 0 {
+		add("reorder %g%%", n.ReorderPct)
+	}
+	if n.RateKbit > 0 {
+		add("rate %dkbit", n.RateKbit)
+	}
+	return b.String()
+}

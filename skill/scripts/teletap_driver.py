@@ -818,9 +818,23 @@ class Capture(_Stream):
         """Packets captured so far: time, direction, addresses, protocol, TCP flags, length."""
         return read_pcap(self.path)
 
+    def stats(self) -> dict | None:
+        """Statistics from the last pcapng statistics block so far (every 5 s and at the end).
+
+        received: packets the socket got; kernel_drops: lost in the socket buffer; matched:
+        passed the filter; written: sent to us; user_drops: matched - written (teletap's queue
+        was full; exact in the final block). comments: in the final block only, why the capture
+        stopped and what changed meanwhile (fault, kernel drop and pod TCP counters). None for
+        legacy pcap or before the first block.
+        """
+        return _last_isb(self.path)
+
     def __repr__(self) -> str:
         state = "running" if self.running else "done"
         err = f" errors={self.errors}" if self.errors else ""
+        st = self.stats()
+        if st and (st["kernel_drops"] or st["user_drops"]):
+            err += f", drops kernel={st['kernel_drops']} user={st['user_drops']}"
         where = f"{self.pod} on {self.node or '?'} -> {self.path}"
         return f"<Capture {where}: {state}, {self.bytes} bytes{err}>"
 
@@ -890,6 +904,45 @@ def _pcapng_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int]]:
                 direction = {1: "in", 2: "out"}.get(flags & 3, "")
             units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
             yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length)
+
+
+_ISB_COUNTERS = {4: "received", 7: "kernel_drops", 6: "matched", 8: "written"}
+
+
+def _last_isb(path: str) -> dict | None:
+    """Counters and comments of the last Interface Statistics Block in a pcapng file.
+
+    Walks block headers only, seeking over packets, so large files stay cheap.
+    """
+    try:
+        f = open(path, "rb")  # noqa: SIM115 (closed below)
+    except FileNotFoundError:
+        return None
+    with f:
+        bo, body = "<", None
+        while len(head := f.read(12)) == 12:
+            if head[:4] == _SHB_TYPE:
+                bo = "<" if head[8:12] == b"\x4d\x3c\x2b\x1a" else ">"
+            elif f.tell() == 12:
+                return None  # legacy pcap
+            btype, blen = _struct.unpack_from(bo + "II", head)
+            if blen < 12 or blen % 4:
+                break
+            if btype != 5:
+                f.seek(blen - 12, 1)
+                continue
+            rest = f.read(blen - 12)
+            if len(rest) < blen - 12:
+                break  # partial last block
+            body = (head + rest)[8 : blen - 4]
+    if body is None:
+        return None
+    opts = _pcapng_options(body[12:], bo)
+    st = {name: _struct.unpack(bo + "Q", opts[code][0])[0] if code in opts else 0
+          for code, name in _ISB_COUNTERS.items()}  # fmt: skip
+    st["user_drops"] = max(st["matched"] - st["written"], 0)
+    st["comments"] = [c.decode(errors="replace") for c in opts.get(1, [])]
+    return st
 
 
 def _pcapng_options(b: bytes, bo: str) -> dict[int, list[bytes]]:

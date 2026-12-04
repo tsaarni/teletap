@@ -13,6 +13,7 @@ const (
 	blockSHB = 0x0A0D0D0A
 	blockIDB = 0x00000001
 	blockEPB = 0x00000006
+	blockISB = 0x00000005
 )
 
 // Option codes. Codes are per block type, so they overlap.
@@ -36,6 +37,14 @@ const (
 
 	EpbFlags     = 2 // uint32, see Flag* and Recv*
 	EpbDropCount = 4 // uint64
+
+	IsbStartTime    = 2 // timestamp, see Timestamp
+	IsbEndTime      = 3 // timestamp
+	IsbIfRecv       = 4 // uint64
+	IsbIfDrop       = 5 // uint64
+	IsbFilterAccept = 6 // uint64
+	IsbOSDrop       = 7 // uint64
+	IsbUsrDeliv     = 8 // uint64
 )
 
 // epb_flags bits 0-1: direction; bits 2-4: reception type.
@@ -64,6 +73,17 @@ func Comment(s string) Option { return String(OptComment, s) }
 
 func Uint32(code uint16, v uint32) Option {
 	return Option{code, binary.LittleEndian.AppendUint32(nil, v)}
+}
+
+func Uint64(code uint16, v uint64) Option {
+	return Option{code, binary.LittleEndian.AppendUint64(nil, v)}
+}
+
+// Timestamp is a time option (isb_starttime, isb_endtime) in nanoseconds,
+// as two 32-bit words like the EPB timestamp. Nanoseconds assume the
+// interface's if_tsresol 9, which Interface adds.
+func Timestamp(code uint16, ts time.Time) Option {
+	return Option{code, appendTimestamp(nil, ts)}
 }
 
 // Writer writes blocks to w, each with a single Write.
@@ -110,6 +130,14 @@ func (w *Writer) Packet(ifc int, ts time.Time, data []byte, origLen int, opts ..
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(data)))
 	b = binary.LittleEndian.AppendUint32(b, uint32(origLen))
 	b = pad(append(b, data...))
+	return w.finish(b, opts)
+}
+
+// Stats writes an Interface Statistics Block for interface ifc, taken at ts.
+func (w *Writer) Stats(ifc int, ts time.Time, opts ...Option) error {
+	b := w.start(blockISB)
+	b = binary.LittleEndian.AppendUint32(b, uint32(ifc))
+	b = appendTimestamp(b, ts)
 	return w.finish(b, opts)
 }
 

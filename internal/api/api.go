@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -247,11 +248,14 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	ref := pod.Ref()
 	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen, Meta: inspect.Meta{
-		Node:    s.Pods.Node,
-		Kernel:  kernelRelease(),
-		Version: s.Version,
-		Request: queryText(r.URL.RawQuery),
+		Node:     s.Pods.Node,
+		Kernel:   kernelRelease(),
+		Version:  s.Version,
+		Request:  queryText(r.URL.RawQuery),
+		Faults:   faultLines(s.Faults.List(), ref),
+		Counters: func() []inspect.CounterGroup { return s.captureCounters(ref) },
 	}}
 	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
 		writeErr(w, 400, err)
@@ -280,9 +284,117 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
 	w.Header().Set("Content-Type", opts.Format.ContentType())
 	w.WriteHeader(200)
+	// Once the capture is ending, a client that doesn't read gets 2 s to
+	// take the rest, so a stalled connection can't hold the stream forever.
+	rc := http.NewResponseController(w)
+	stopDeadline := context.AfterFunc(ctx, func() { rc.SetWriteDeadline(time.Now().Add(2 * time.Second)) })
+	defer stopDeadline()
 	if err := c.Stream(ctx, w, flusher(w), flt, opts); err != nil {
 		slog.Error("capture failed", "pod", pod.Ref(), "err", err)
 	}
+}
+
+// captureCounters are the fault and tracer counters of one pod, read at the
+// start and end of a capture.
+func (s *Server) captureCounters(ref string) []inspect.CounterGroup {
+	gs := faultCounters(s.Faults.List(), ref)
+	if s.Tracer != nil {
+		gs = append(gs, tracerCounters(s.Tracer.Counters(map[string]bool{ref: true}))...)
+	}
+	return gs
+}
+
+// podFaults are the faults affecting the pod. Selected by Status.Pods, not by
+// Installs: close=fin faults have none.
+func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
+	var out []*fault.Fault
+	for _, f := range all {
+		if slices.Contains(f.Status.Pods, ref) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// faultLines describe the faults affecting the pod, e.g. "fault slow: netem
+// delay 100ms; egress; installed egress eth0".
+func faultLines(all []*fault.Fault, ref string) []string {
+	var lines []string
+	for _, f := range podFaults(all, ref) {
+		line := "fault " + f.Name + ": " + f.Summary()
+		var where []string
+		for _, in := range f.Status.Installs {
+			if in.Pod == ref {
+				where = append(where, in.Direction+" "+in.Interface)
+			}
+		}
+		if len(where) > 0 {
+			line += "; installed " + strings.Join(where, ", ")
+		}
+		if f.Status.Error != "" {
+			line += "; error: " + f.Status.Error
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// faultCounters are the counters of the faults affecting the pod, one group
+// per fault: per install on the pod, and the fault's own totals (over all its
+// pods on this node).
+func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
+	var gs []inspect.CounterGroup
+	for _, f := range podFaults(all, ref) {
+		g := inspect.CounterGroup{Name: "fault " + f.Name, Tracked: true}
+		add := func(name string, v uint64) {
+			g.Counters = append(g.Counters, inspect.Counter{Name: name, Value: v})
+		}
+		for _, in := range f.Status.Installs {
+			if in.Pod != ref {
+				continue
+			}
+			at := in.Direction + " " + in.Interface
+			switch {
+			case in.Interface == "cgroup":
+				add("connections redirected", in.Packets)
+			case f.Action.Netem != nil:
+				add(at+" netem sent", in.Packets)
+				add(at+" netem dropped", in.Drops)
+			case f.Action.Reject:
+				add(at+" rejected", in.Packets)
+			default:
+				add(at+" packets", in.Packets)
+			}
+		}
+		scope := ""
+		if len(f.Status.Pods) > 1 {
+			scope = " (all pods)"
+		}
+		add("matched"+scope, f.Status.Matched)
+		add("connections"+scope, f.Status.Connections)
+		add("answered"+scope, f.Status.Answered)
+		gs = append(gs, g)
+	}
+	return gs
+}
+
+// tracerCounters are the tracer's TCP event and kernel drop counters.
+func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
+	var gs []inspect.CounterGroup
+	for _, c := range cs {
+		ev := inspect.CounterGroup{Name: "tcp events", Counters: []inspect.Counter{
+			{Name: "connects", Value: c.Connects},
+			{Name: "retransmits", Value: c.Retransmits},
+			{Name: "resets_sent", Value: c.ResetsSent},
+			{Name: "resets_received", Value: c.ResetsReceived},
+		}}
+		drops := inspect.CounterGroup{Name: "kernel drops"}
+		for _, reason := range slices.Sorted(maps.Keys(c.Drops)) {
+			drops.Counters = append(drops.Counters, inspect.Counter{Name: reason, Value: c.Drops[reason]})
+		}
+		gs = append(gs, ev, drops)
+	}
+	return gs
 }
 
 // queryText is a raw query made readable: unescaped, parameters in their

@@ -379,7 +379,17 @@ paths:
           the filter as a tcpdump expression, the host veth, nanosecond timestamps.
         - Each packet: direction (inbound/outbound) and, for inbound packets, the
           reception type (unicast, multicast, broadcast, promiscuous). In Wireshark:
-          `frame.packet_flags_direction == 2` for what the pod sent.
+          `frame.packet_flags_direction == 2` for what the pod sent. Packets lost
+          since the previous one (socket buffer full, or the client reading too
+          slowly for a 16 MB queue) as its drop count.
+        - Section header also: the faults affecting the pod at start and whether the
+          node's clock is synchronized. Interface also: MTU and offloads.
+        - Interface statistics every 5 s: packets received by the socket, dropped by
+          it, matched by the filter and written. The final block, written when the
+          capture ends by `duration`, `count` or server shutdown (not on client
+          disconnect), has comments with the stop reason and the changes during the
+          capture of the pod's fault counters, traced kernel drop reasons and TCP
+          events, and TCP and eth0 drop counters.
 
         `format=pcap` writes legacy pcap (microsecond timestamps, no metadata).
       operationId: capture

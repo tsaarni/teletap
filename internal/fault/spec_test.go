@@ -63,3 +63,24 @@ func TestDiagReqSerialize(t *testing.T) {
 		t.Fatalf("inet_diag_req_v2 serialized to %d bytes, want 56", n)
 	}
 }
+
+func TestSpecSummary(t *testing.T) {
+	for _, tc := range []struct {
+		spec Spec
+		want string
+	}{
+		{Spec{Action: Action{Netem: &NetemSpec{DelayMs: 100, JitterMs: 10, LossPct: 5, RateKbit: 1000}}},
+			"netem delay 100ms jitter 10ms loss 5% rate 1000kbit; egress"},
+		{Spec{Selection: pods.Selection{Peers: pods.StrList{"demo/app=db"}, Ports: []uint16{5432, 5433}},
+			Direction: Both, Action: Action{Reject: true}},
+			"reject; both; peers demo/app=db; ports 5432,5433"},
+		{Spec{Match: &PacketMatch{AfterS: 30, ConnectionsPct: 10}, Action: Action{Close: "fin"}},
+			"close fin; egress; match after 30s 10% of connections"},
+		{Spec{Match: &PacketMatch{DNSNames: []string{"a.example"}}, Action: Action{DNSAnswer: "nxdomain"}, Disabled: true},
+			"dns_answer nxdomain; egress; match dns_names a.example; disabled"},
+	} {
+		if got := tc.spec.Summary(); got != tc.want {
+			t.Errorf("%q, want %q", got, tc.want)
+		}
+	}
+}
