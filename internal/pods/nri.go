@@ -155,6 +155,19 @@ func (n *NRI) RunPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	return nil
 }
 
+// StopPodSandbox drops a stopped pod at once: its sandbox may be removed much
+// later, and until then its selectors would still match it. Its containers
+// stay known until the removal.
+func (n *NRI) StopPodSandbox(_ context.Context, sb *api.PodSandbox) error {
+	n.mu.Lock()
+	delete(n.pods, sb.GetId())
+	n.mu.Unlock()
+	if n.onChange != nil {
+		n.onChange()
+	}
+	return nil
+}
+
 func (n *NRI) RemovePodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	n.mu.Lock()
 	delete(n.pods, sb.GetId())
