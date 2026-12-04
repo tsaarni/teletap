@@ -166,28 +166,23 @@ func (f *Filter) match(pkt []byte) bool {
 	for etype == 0x8100 && len(pkt) >= off+4 { // VLAN
 		etype, off = binary.BigEndian.Uint16(pkt[off+2:]), off+4
 	}
-	var src, dst net.IP
-	var proto uint8
-	var l4 []byte
-	switch etype {
-	case 0x0800:
-		ip := pkt[off:]
-		if len(ip) < 20 {
-			return false
-		}
-		ihl := int(ip[0]&0x0f) * 4
-		src, dst, proto = net.IP(ip[12:16]), net.IP(ip[16:20]), ip[9]
-		if len(ip) >= ihl {
-			l4 = ip[ihl:]
-		}
-	case 0x86dd:
-		ip := pkt[off:]
-		if len(ip) < 40 {
-			return false
-		}
-		src, dst, proto, l4 = net.IP(ip[8:24]), net.IP(ip[24:40]), ip[6], ip[40:]
-	default:
+	if etype != 0x0800 && etype != 0x86dd {
 		return false
+	}
+	v6 := etype == 0x86dd
+	src, dst, proto, l4, ok := parseIP(v6, pkt[off:])
+	if !ok {
+		return false
+	}
+	// With ports or proto tcp/udp, an ICMP error is matched by the packet it
+	// quotes. Its outer source is the reporter (maybe a router or the node),
+	// not the peer, so the peer check uses the quoted addresses too.
+	if len(f.mt.Ports) > 0 || f.proto == unix.IPPROTO_TCP || f.proto == unix.IPPROTO_UDP {
+		if q := icmpErrorQuote(v6, proto, l4); q != nil {
+			if src, dst, proto, l4, ok = parseIP(v6, q); !ok || len(l4) < 4 {
+				return false // truncated quote
+			}
+		}
 	}
 	if f.proto != 0 && proto != f.proto {
 		return false
@@ -205,4 +200,38 @@ func (f *Filter) match(pkt []byte) bool {
 		}
 	}
 	return true
+}
+
+// parseIP returns the addresses, protocol and payload of an IPv4 or IPv6
+// packet. IPv6 extension headers are not followed: proto is then the first
+// next header. l4 is nil if the IPv4 header is cut short.
+func parseIP(v6 bool, ip []byte) (src, dst net.IP, proto uint8, l4 []byte, ok bool) {
+	if v6 {
+		if len(ip) < 40 {
+			return nil, nil, 0, nil, false
+		}
+		return net.IP(ip[8:24]), net.IP(ip[24:40]), ip[6], ip[40:], true
+	}
+	if len(ip) < 20 {
+		return nil, nil, 0, nil, false
+	}
+	if ihl := int(ip[0]&0x0f) * 4; ihl >= 20 && len(ip) >= ihl {
+		l4 = ip[ihl:]
+	}
+	return net.IP(ip[12:16]), net.IP(ip[16:20]), ip[9], l4, true
+}
+
+// icmpErrorQuote returns the original packet quoted by an ICMP error
+// (destination unreachable, time exceeded, parameter problem and, for
+// ICMPv6, packet too big), or nil for other packets.
+func icmpErrorQuote(v6 bool, proto uint8, l4 []byte) []byte {
+	if len(l4) < 8 {
+		return nil
+	}
+	switch t := l4[0]; {
+	case !v6 && proto == unix.IPPROTO_ICMP && (t == 3 || t == 11 || t == 12),
+		v6 && proto == unix.IPPROTO_ICMPV6 && t >= 1 && t <= 4:
+		return l4[8:]
+	}
+	return nil
 }
