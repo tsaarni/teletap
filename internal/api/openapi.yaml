@@ -55,7 +55,7 @@ tags:
   - name: node
   - name: faults
     description: |
-      Faults are kept in memory, in order, and reconciled via NRI pod events and
+      Injected faults are kept in memory, in order, and reconciled via NRI pod events and
       Kubernetes selector watches (with a 2-second safety-net resync), so faults
       are installed before new pod containers launch and follow restarts,
       rollouts, label edits, and IP changes. They are removed when teletap stops.
@@ -374,7 +374,7 @@ paths:
         pcapng (`format=pcapng`) also records:
         - Section header: node, kernel, teletap version; comments with the request
           query, the pod (namespace/name, labels, IPs, host veth, hostNetwork) and
-          where the capture point sits relative to faults.
+          where the capture point sits relative to injected faults.
         - Interface: `eth0`, `<namespace>/<pod> on <node>`, its addresses and MAC,
           the filter as a tcpdump expression, the host veth, nanosecond timestamps.
         - Each packet: direction (inbound/outbound) and, for inbound packets, the
@@ -387,30 +387,30 @@ paths:
           Pods are `<pod>.<namespace>.pod`, Services `<svc>.<namespace>.svc`
           (ClusterIPs; endpoints are pod IPs). Wireshark shows them only with
           View → Name Resolution → Resolve Network Addresses (`tshark -N n`).
-        - Section header also: the faults affecting the pod at start and whether the
+        - Section header also: the injected faults affecting the pod at start and whether the
           node's clock is synchronized. Interface also: MTU and offloads.
         - Interface statistics every 5 s: packets received by the socket, dropped by
           it, matched by the filter and written. The final block, written when the
           capture ends by `duration`, `count` or server shutdown (not on client
           disconnect), has comments with the stop reason and the changes during the
-          capture of the pod's fault counters, traced kernel drop reasons and TCP
+          capture of the pod's injected-fault counters, traced kernel drop reasons and TCP
           events, and TCP and eth0 drop counters.
         - Events between the packets, as systemd journal entries (pcapng block
           type 9): the pod's TCP events (as `/events`) that pass the `peers`,
-          `ports` and `proto` filter, and changes of faults affecting the pod
+          `ports` and `proto` filter, and changes of injected faults affecting the pod
           (installed, updated, removed, expired). Wireshark shows them as frames
           in the packet list with the event as info (display filter
           `systemd_journal`, or e.g. `frame contains "TELETAP_TYPE=drop"`); tcpdump
           skips them. MESSAGE is a one-line summary, e.g. `connect tcp
-          10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms` or `fault slow installed:
-          netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
+          10.244.1.5:40000 -> 10.244.2.7:8080: 1.2 ms` or `injected fault slow
+          installed: netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
           `TELETAP_SRC`, `TELETAP_DST`, `TELETAP_STATE`, `TELETAP_OLD_STATE`,
-          `TELETAP_CONNECT_MS`, `TELETAP_REASON` (fault changes: `TELETAP_FAULT`,
+          `TELETAP_CONNECT_MS`, `TELETAP_REASON` (injected-fault changes: `TELETAP_FAULT`,
           `TELETAP_CHANGE`). Event times come from the kernel's monotonic clock
           and packet times from the realtime clock, and events are written when
           they arrive: expect small skew and reordering against the packets.
           Without tracing on the node, a section header comment says why and only
-          fault changes are recorded.
+          injected-fault changes are recorded.
         - Comments on the first packet of each TCP or UDP flow (5-tuple, either
           direction, first seen in the capture): when one end is a Service ClusterIP,
           the NAT kube-proxy applied, from a conntrack lookup for the flow on the

@@ -35,8 +35,8 @@ func testFaults() []*fault.Fault {
 func TestFaultLines(t *testing.T) {
 	got := faultLines(testFaults(), "demo/a")
 	want := []string{
-		"fault slow: netem delay 100ms loss 5%; egress; installed egress eth0",
-		"fault finish: close fin; egress",
+		"injected fault slow: netem delay 100ms loss 5%; egress; installed egress eth0",
+		"injected fault finish: close fin; egress",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -46,9 +46,9 @@ func TestFaultLines(t *testing.T) {
 func TestFaultCounters(t *testing.T) {
 	gs := faultCounters(testFaults(), "demo/a")
 	got := fmt.Sprint(gs)
-	want := "[{fault slow [{egress eth0 netem sent 10} {egress eth0 netem dropped 2} {matched (all pods) 0} " +
+	want := "[{injected fault slow [{egress eth0 netem sent 10} {egress eth0 netem dropped 2} {matched (all pods) 0} " +
 		"{connections (all pods) 0} {answered (all pods) 0}] true} " +
-		"{fault finish [{matched 0} {connections 0} {answered 0}] true}]"
+		"{injected fault finish [{matched 0} {connections 0} {answered 0}] true}]"
 	if got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
@@ -140,7 +140,7 @@ func TestAnnotatorStart(t *testing.T) {
 	s := &Server{Faults: fault.New(nil, nil), TracingError: "no BTF"}
 	a := s.faultAnnotator("demo/a")
 	defer a.Close()
-	if got := a.Start(); strings.Join(got, "|") != "faults at start: none|"+faultChangesNote {
+	if got := a.Start(); strings.Join(got, "|") != "injected faults at start: none|"+faultChangesNote {
 		t.Errorf("faults: %q", got)
 	}
 	if got := s.tracerAnnotator("demo/a"); got.Events != nil || got.Close != nil ||

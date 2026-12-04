@@ -38,7 +38,7 @@ type Counter struct {
 }
 
 // CounterDeltas describes what changed between start and end, one line per
-// group, e.g. "fault slow: egress eth0 netem dropped 37". A group only at the
+// group, e.g. "injected fault slow: egress eth0 netem dropped 37". A group only at the
 // end counts from zero; a counter that went down was reset and counts from
 // zero too.
 func CounterDeltas(start, end []CounterGroup) []string {

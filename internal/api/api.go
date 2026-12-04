@@ -302,7 +302,7 @@ func (s *Server) annotators(ctx context.Context, pod *pods.Pod) []inspect.Annota
 }
 
 // faultChangesNote tells where the fault changes are.
-const faultChangesNote = "Fault changes during the capture are systemd journal entries " +
+const faultChangesNote = "Changes of injected faults during the capture are systemd journal entries " +
 	"between the packets (Wireshark display filter: systemd_journal)."
 
 // faultAnnotator records the faults affecting the pod at start, their
@@ -317,7 +317,7 @@ func (s *Server) faultAnnotator(ref string) inspect.Annotator {
 			start = faultCounters(all, ref)
 			lines := faultLines(all, ref)
 			if len(lines) == 0 {
-				lines = []string{"faults at start: none"}
+				lines = []string{"injected faults at start: none"}
 			}
 			return append(lines, faultChangesNote)
 		},
@@ -478,12 +478,12 @@ func eventNote(e *trace.Event) inspect.Note {
 	return n
 }
 
-// faultNote is a fault change as a note, e.g. MESSAGE "fault slow
+// faultNote is a fault change as a note, e.g. MESSAGE "injected fault slow
 // installed: netem delay 50ms; egress; installed egress eth0".
 func faultNote(c fault.Change, ref string) inspect.Note {
 	return inspect.Note{
 		Time:    c.Time,
-		Message: "fault " + c.Fault.Name + " " + c.Kind + ": " + faultDetail(c.Fault, ref),
+		Message: "injected fault " + c.Fault.Name + " " + c.Kind + ": " + faultDetail(c.Fault, ref),
 		Fields: []pcapng.Field{
 			{Name: "TELETAP_TYPE", Value: "fault"},
 			{Name: "TELETAP_FAULT", Value: c.Fault.Name},
@@ -527,12 +527,12 @@ func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
 	return out
 }
 
-// faultLines describe the faults affecting the pod, e.g. "fault slow: netem
+// faultLines describe the faults affecting the pod, e.g. "injected fault slow: netem
 // delay 100ms; egress; installed egress eth0".
 func faultLines(all []*fault.Fault, ref string) []string {
 	var lines []string
 	for _, f := range podFaults(all, ref) {
-		lines = append(lines, "fault "+f.Name+": "+faultDetail(f, ref))
+		lines = append(lines, "injected fault "+f.Name+": "+faultDetail(f, ref))
 	}
 	return lines
 }
@@ -562,7 +562,7 @@ func faultDetail(f *fault.Fault, ref string) string {
 func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, f := range podFaults(all, ref) {
-		g := inspect.CounterGroup{Name: "fault " + f.Name, Tracked: true}
+		g := inspect.CounterGroup{Name: "injected fault " + f.Name, Tracked: true}
 		add := func(name string, v uint64) {
 			g.Counters = append(g.Counters, inspect.Counter{Name: name, Value: v})
 		}

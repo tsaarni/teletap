@@ -193,10 +193,10 @@ func epbFlags(pkttype uint8) uint32 {
 	return pcapng.FlagInbound
 }
 
-// readerNote tells where the capture point is relative to faults.
+// readerNote tells where the capture point is relative to injected faults.
 const readerNote = "Captured on the pod's eth0. Egress is captured after the netem " +
-	"qdisc: egress packets dropped by a fault are not seen, delayed ones show " +
-	"when they leave. Ingress faults sit on the host veth, before eth0: " +
+	"qdisc: egress packets dropped by an injected fault are not seen, delayed ones show " +
+	"when they leave. Injected ingress faults sit on the host veth, before eth0: " +
 	"packets show here after their faults."
 
 // sectionOptions describe the node, the request and the pod, then the

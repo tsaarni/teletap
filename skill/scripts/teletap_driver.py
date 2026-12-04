@@ -854,7 +854,7 @@ def read_pcap(path: str) -> Table:
 
     A partial last packet (capture still running or cut off) is left out. src_name and
     dst_name are the pod or Service (namespace/name) from pcapng name resolution blocks.
-    TCP events and fault changes (pcapng journal entries) are rows with proto "event", the
+    TCP events and injected-fault changes (pcapng journal entries) are rows with proto "event", the
     message in info, and src/dst of the connection, if any. Packet comments (e.g. the Service
     DNAT and the owning process on the first packet of a flow) are in info, joined by "; ".
     """
