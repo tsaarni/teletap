@@ -127,7 +127,7 @@ SERVICE_COLUMNS: tuple[Column, ...] = (
 SOCKET_COLUMNS: tuple[Column, ...] = (
     ("COMMAND", "command"), ("PID", "pid"), ("FD", "fd"), ("POD", "pod"),
     ("CONTAINER", "container"), ("PROTO", "proto"), ("LOCAL", lambda r: _addr(r["local"])),
-    ("REMOTE", lambda r: _addr(r["remote"])),
+    ("REMOTE", lambda r: _addr(r["remote"])), ("PEER", "remote_name"),
     ("STATE", "state"),
     ("RTT_MS", lambda r: (r.get("tcp") or {}).get("rtt_ms")),
     ("RETRANS", lambda r: (r.get("tcp") or {}).get("total_retrans")),
@@ -137,6 +137,7 @@ SOCKET_COLUMNS: tuple[Column, ...] = (
 CONNTRACK_COLUMNS: tuple[Column, ...] = (
     ("PROTO", "proto"), ("STATE", "state"), ("ORIGINAL", lambda r: _flow(r["original"])),
     ("REPLY", lambda r: _flow(r["reply"])), ("NAT", lambda r: _nat(r)),
+    ("PEER", lambda r: _ct_peer(r)),
     ("TIMEOUT", "timeout_s"), ("PODS", "pods"), ("NODE", "node"),
 )  # fmt: skip
 INFO_COLUMNS: tuple[Column, ...] = (
@@ -168,6 +169,13 @@ def _nat(r: dict) -> str:
     return ", ".join(parts) or "-"
 
 
+def _ct_peer(r: dict) -> str:
+    dst, dnat = r.get("dst_name"), r.get("dnat_name")
+    if dst and dnat and dst != dnat:
+        return f"{dst} -> {dnat}"
+    return dst or dnat or "-"
+
+
 def _drops(drops: dict[str, int]) -> str:
     return ",".join(f"{k}={v}" for k, v in sorted(drops.items(), key=lambda kv: -kv[1]))
 
@@ -189,6 +197,7 @@ KILL_COLUMNS: tuple[Column, ...] = (
 EVENT_COLUMNS: tuple[Column, ...] = (
     ("TIME", lambda e: e["time"][11:26]), ("POD", "pod"), ("TYPE", "type"), ("PROTO", "proto"),
     ("SRC", lambda e: _addr(e["src"])), ("DST", lambda e: _addr(e["dst"])),
+    ("PEER", "dst_name"),
     ("DETAIL", lambda e: _event_detail(e)), ("NODE", "node"),
 )  # fmt: skip
 
@@ -473,6 +482,22 @@ class Teletap:
         rows = self._one("GET", "/services", params=params)
         return Table(rows, SERVICE_COLUMNS)
 
+    def ip_names(self) -> dict[str, str]:
+        """Map pod IPs and Service ClusterIPs to namespace/name."""
+        names: dict[str, str] = {}
+        for p in self._rows("GET", "/pods"):
+            if p.get("host_network"):
+                continue
+            ref = f"{p['namespace']}/{p['name']}"
+            for ip in p.get("ips", []):
+                names[ip] = ref
+        with _contextlib.suppress(TeletapError):
+            for s in self._one("GET", "/services"):
+                ref = f"{s['namespace']}/{s['name']}"
+                for ip in s.get("cluster_ips", []):
+                    names[ip] = ref
+        return names
+
     def faults(self) -> Faults:
         """All faults, in order, with status per node: pods, peers, counters, errors."""
         return self._faults(self._each("GET", "/faults"))
@@ -540,26 +565,41 @@ class Teletap:
     # -- inspection
 
     def sockets(self, pods: Any = None, peers: Any = None, ports: Any = None,
-                proto: str | None = None, states: Any = None) -> Table:  # fmt: skip
+                proto: str | None = None, states: Any = None, resolve: bool = True) -> Table:  # fmt: skip
         """Sockets of pods, lsof style: process, addresses, state, TCP rtt/retransmits.
 
         All filters are optional and take a value or a list. states: ESTABLISHED, LISTEN, ...
-        Full TCP info per row in row["tcp"].
+        Full TCP info per row in row["tcp"]. resolve=True annotates remote IPs with Pod/Service names.
         """
         params = _params(pods=pods, peers=peers, ports=ports, proto=proto, states=states)
         rows = self._rows("GET", "/sockets", params=params)
+        if resolve and rows:
+            names = self.ip_names()
+            for r in rows:
+                rip = (r.get("remote") or {}).get("ip")
+                if rip and rip in names:
+                    r["remote_name"] = names[rip]
         return Table(sorted(rows, key=lambda r: (r["pod"], r["pid"], r["fd"])), SOCKET_COLUMNS)
 
     def conntrack(self, pods: Any = None, peers: Any = None, ports: Any = None,
-                  flush: bool = False) -> Table:  # fmt: skip
+                  flush: bool = False, resolve: bool = True) -> Table:  # fmt: skip
         """Conntrack entries (Service NAT) of the nodes. flush=True deletes them.
 
         Without pods, all entries of the nodes. Deleting makes the next packets go through
-        Service load balancing again.
+        Service load balancing again. resolve=True annotates dst/dnat IPs with Pod/Service names.
         """
         params = _params(pods=pods, peers=peers, ports=ports)
         method = "DELETE" if flush else "GET"
         rows = self._rows(method, "/conntrack", params=params)
+        if resolve and rows:
+            names = self.ip_names()
+            for r in rows:
+                dip = (r.get("original") or {}).get("dst", {}).get("ip")
+                if dip and dip in names:
+                    r["dst_name"] = names[dip]
+                nip = (r.get("dnat") or {}).get("ip")
+                if nip and nip in names:
+                    r["dnat_name"] = names[nip]
         return Table(rows, CONNTRACK_COLUMNS)
 
     def counters(self, pods: Any = None) -> Table:
@@ -570,14 +610,15 @@ class Teletap:
     # -- background
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
-               types: Any = None, duration: float = 0) -> Events:  # fmt: skip
+               types: Any = None, duration: float = 0, resolve: bool = True) -> Events:  # fmt: skip
         """Collect TCP events and packet drops in the background, as Events.
 
         types: connect, state, retransmit, reset_sent, reset_received, drop (value or list).
         Runs until ev.stop() or duration seconds (0 = no limit).
         """
         params = _params(pods=pods, peers=peers, ports=ports, types=types, duration=duration)
-        return Events(self.nodes, params)
+        names = self.ip_names() if resolve else {}
+        return Events(self.nodes, params, names)
 
     def pcap(self, pod: str, path: str, peers: Any = None, ports: Any = None,
              proto: str | None = None, duration: float = 60,
@@ -667,9 +708,10 @@ class Events(_Stream):
     ev.wait(type="connect") blocks until such an event arrives. ev.stop() ends collection.
     """
 
-    def __init__(self, nodes: list[Node], params: list) -> None:
+    def __init__(self, nodes: list[Node], params: list, names: dict[str, str] | None = None) -> None:
         super().__init__()
         self.items = Table(columns=EVENT_COLUMNS)
+        self._names = names or {}
         self._cond = _threading.Condition(self._lock)
         for n in nodes:
             self._start(self._read, n, params)
@@ -678,6 +720,9 @@ class Events(_Stream):
         with self._keep(node.open("GET", "/events", params=params, timeout=None)) as resp:
             for line in resp:
                 e = dict(_json.loads(line), node=node.name)
+                dip = (e.get("dst") or {}).get("ip")
+                if dip and dip in self._names:
+                    e["dst_name"] = self._names[dip]
                 with self._cond:
                     self.items.append(e)
                     self._cond.notify_all()

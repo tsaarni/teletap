@@ -58,7 +58,90 @@ func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 	}
 }
 
-// Run reconciles every interval until the process ends.
+// Trigger schedules an immediate reconcile pass (coalesced).
+func (m *Manager) Trigger() {
+	select {
+	case m.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// InstallPod synchronously installs any matching active faults onto a single
+// newly created pod (called from the NRI RunPodSandbox hook before containers
+// start). Resolution reads from the in-memory selector watch cache so this
+// completes in milliseconds without API calls.
+func (m *Manager) InstallPod(p *pods.Pod) {
+	if p == nil || p.HostNetwork {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.order) == 0 {
+		return
+	}
+
+	single := []*pods.Pod{p}
+	tcWant := map[string][]tcEntry{}
+	tcNew := map[string]*tcIface{}
+	var nftWant []nftEntry
+	for _, name := range m.order {
+		e := m.faults[name]
+		if e.spec.Disabled {
+			continue
+		}
+		installs, err := m.resolve(ctx, e, single)
+		if err != nil {
+			slog.Warn("nri fast-path resolve failed", "fault", name, "pod", p.Ref(), "err", err)
+			continue
+		}
+		for _, in := range installs {
+			if e.spec.Action.Reject {
+				nftWant = append(nftWant, nftEntry{Fault: name, Egress: in.egress, Match: in.mt})
+				continue
+			}
+			t := &tcIface{pid: in.pod.PID, dev: "eth0", pod: in.pod.Ref(), direction: Egress}
+			if !in.egress {
+				t = &tcIface{pid: 0, dev: in.pod.HostVeth, pod: in.pod.Ref(), direction: Ingress}
+			}
+			key := in.pod.Sandbox + "/" + t.dev
+			var netem NetemSpec
+			if e.spec.Action.Netem != nil {
+				netem = *e.spec.Action.Netem
+			}
+			tcWant[key] = append(tcWant[key], tcEntry{Fault: name, Match: in.mt, Netem: netem, Prog: e.cond.prog()})
+			tcNew[key] = t
+		}
+	}
+	for key, want := range tcWant {
+		t, ok := m.tc[key]
+		if !ok {
+			t = tcNew[key]
+			m.tc[key] = t
+		}
+		if err := t.apply(want); err != nil {
+			slog.Warn("nri fast-path tc apply failed", "pod", p.Ref(), "interface", t.dev, "err", err)
+		} else {
+			slog.Info("nri fast-path installed tc fault", "pod", p.Ref(), "interface", t.dev, "faults", entryFaults(want))
+		}
+	}
+	if len(nftWant) > 0 {
+		n, ok := m.nft[p.Sandbox]
+		if !ok {
+			n = &nftNS{pid: p.PID, pod: p.Ref()}
+			m.nft[p.Sandbox] = n
+		}
+		if err := n.apply(nftWant); err != nil {
+			slog.Warn("nri fast-path nft apply failed", "pod", p.Ref(), "err", err)
+		} else {
+			slog.Info("nri fast-path installed reject fault", "pod", p.Ref())
+		}
+	}
+}
+
+// Run reconciles on trigger events and every interval until the process ends.
 func (m *Manager) Run(interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -244,6 +327,7 @@ func (m *Manager) reconcile() {
 			m.remove(name)
 		}
 	}
+	m.syncWatches(ctx)
 	local, err := m.r.List(ctx)
 	if err != nil {
 		slog.Error("reconcile: listing pods failed, keeping current state", "err", err)
@@ -364,6 +448,23 @@ func (m *Manager) reconcile() {
 			e.status.Error = strings.Join(es, ", ")
 		}
 	}
+}
+
+func (m *Manager) syncWatches(ctx context.Context) {
+	var sels []pods.Selector
+	for _, name := range m.order {
+		e := m.faults[name]
+		if e.spec.Disabled {
+			continue
+		}
+		if ps, err := pods.ParseSelectors(e.spec.Pods); err == nil {
+			sels = append(sels, ps...)
+		}
+		if ps, err := pods.ParseSelectors(e.spec.Peers); err == nil {
+			sels = append(sels, ps...)
+		}
+	}
+	m.r.SyncSelectors(ctx, sels)
 }
 
 // resolve computes where a fault is installed on this node.

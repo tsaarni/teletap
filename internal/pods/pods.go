@@ -1,10 +1,9 @@
-// Package pods finds the pods on this node through CRI, and resolves
+// Package pods tracks local pods on this node through NRI, and resolves
 // selectors to local pods and to peer addresses through the Kubernetes API.
 package pods
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,8 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"teletap/internal/netns"
 )
@@ -40,16 +37,19 @@ type Pod struct {
 
 func (p *Pod) Ref() string { return p.Namespace + "/" + p.Name }
 
-// Resolver lists local pods and resolves selectors.
+// Resolver lists local pods (via NRI) and resolves selectors.
 type Resolver struct {
 	Node string
-	cri  runtimeapi.RuntimeServiceClient
+	nri  *NRI
 	kube *KubeClient // nil outside a cluster: pods by name/labels and IP peers only
 }
 
-func NewResolver(node string, cri runtimeapi.RuntimeServiceClient, kube *KubeClient) *Resolver {
-	return &Resolver{Node: node, cri: cri, kube: kube}
+func NewResolver(node string, kube *KubeClient) *Resolver {
+	return &Resolver{Node: node, kube: kube}
 }
+
+// SetNRI attaches the NRI pod/container cache to Resolver.
+func (r *Resolver) SetNRI(n *NRI) { r.nri = n }
 
 // Services returns Kubernetes Services (optionally filtered to one namespace)
 // with their ClusterIPs, endpoint addresses, and port mappings.
@@ -60,66 +60,50 @@ func (r *Resolver) Services(ctx context.Context, namespace string) ([]Service, e
 	return r.kube.listServices(ctx, namespace)
 }
 
-// List returns the ready pod sandboxes on this node.
-func (r *Resolver) List(ctx context.Context) ([]*Pod, error) {
-	resp, err := r.cri.ListPodSandbox(ctx, &runtimeapi.ListPodSandboxRequest{
-		Filter: &runtimeapi.PodSandboxFilter{
-			State: &runtimeapi.PodSandboxStateValue{State: runtimeapi.PodSandboxState_SANDBOX_READY},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("cri ListPodSandbox: %w", err)
+// SyncSelectors starts/stops scoped Kubernetes watches for active fault selectors.
+func (r *Resolver) SyncSelectors(ctx context.Context, sels []Selector) {
+	if r.kube != nil {
+		r.kube.SyncSelectors(ctx, sels)
 	}
-	pods := []*Pod{}
-	for _, sb := range resp.Items {
-		p, err := r.sandboxToPod(ctx, sb)
-		if err != nil {
-			continue // sandbox may have gone away meanwhile
-		}
-		pods = append(pods, p)
-	}
-	return pods, nil
 }
 
-func (r *Resolver) sandboxToPod(ctx context.Context, sb *runtimeapi.PodSandbox) (*Pod, error) {
-	req := &runtimeapi.PodSandboxStatusRequest{PodSandboxId: sb.Id, Verbose: true}
-	st, err := r.cri.PodSandboxStatus(ctx, req)
-	if err != nil {
-		return nil, err
+// SetOnKubeChange registers a callback fired when any watched Kubernetes object changes.
+func (r *Resolver) SetOnKubeChange(fn func()) {
+	if r.kube != nil {
+		r.kube.SetOnChange(fn)
 	}
-	var info struct {
-		Pid int `json:"pid"`
+}
+
+// WatchNodePods starts watching local node pods for dynamic label updates.
+func (r *Resolver) WatchNodePods() {
+	if r.kube != nil {
+		r.kube.WatchNodePods(r.Node)
 	}
-	if err := json.Unmarshal([]byte(st.Info["info"]), &info); err != nil {
-		return nil, fmt.Errorf("parse sandbox info: %w", err)
+}
+
+// Close stops background Kubernetes watches.
+func (r *Resolver) Close() {
+	if r.kube != nil {
+		r.kube.Close()
 	}
-	p := &Pod{
-		Namespace: sb.Metadata.Namespace,
-		Name:      sb.Metadata.Name,
-		Node:      r.Node,
-		Labels:    map[string]string{},
-		IPs:       []string{},
-		PID:       info.Pid,
-		Sandbox:   sb.Id,
+}
+
+// List returns the ready pod sandboxes on this node from the NRI cache,
+// overlaid with live Kubernetes labels when available.
+func (r *Resolver) List(_ context.Context) ([]*Pod, error) {
+	if r.nri == nil {
+		return nil, errors.New("nri not configured")
 	}
-	for k, v := range sb.Labels {
-		if !strings.HasPrefix(k, "io.kubernetes.") {
-			p.Labels[k] = v
+	ps, err := r.nri.List()
+	if err != nil || r.kube == nil {
+		return ps, err
+	}
+	for _, p := range ps {
+		if lbls, ok := r.kube.PodLabels(p.Namespace, p.Name); ok {
+			p.Labels = lbls
 		}
 	}
-	if l := st.Status.GetLinux(); l != nil {
-		p.HostNetwork = l.GetNamespaces().GetOptions().GetNetwork() == runtimeapi.NamespaceMode_NODE
-	}
-	if n := st.Status.GetNetwork(); n != nil && n.Ip != "" {
-		p.IPs = append(p.IPs, n.Ip)
-		for _, a := range n.AdditionalIps {
-			p.IPs = append(p.IPs, a.Ip)
-		}
-	}
-	if !p.HostNetwork {
-		p.HostVeth, _ = hostVeth(p.PID)
-	}
-	return p, nil
+	return ps, nil
 }
 
 // hostVeth returns the name of the node-side peer of the pod's eth0.
@@ -192,18 +176,11 @@ func (r *Resolver) MatchQuery(ctx context.Context, peers, ports []string) (Match
 }
 
 // Containers maps processes of a pod to container names.
-func (r *Resolver) Containers(ctx context.Context, sandbox string) ContainerSet {
-	set := ContainerSet{sandbox: "(pause)"}
-	resp, err := r.cri.ListContainers(ctx, &runtimeapi.ListContainersRequest{
-		Filter: &runtimeapi.ContainerFilter{PodSandboxId: sandbox},
-	})
-	if err != nil {
-		return set
+func (r *Resolver) Containers(_ context.Context, sandbox string) ContainerSet {
+	if r.nri == nil {
+		return ContainerSet{sandbox: "(pause)"}
 	}
-	for _, c := range resp.Containers {
-		set[c.Id] = c.Metadata.Name
-	}
-	return set
+	return r.nri.Containers(sandbox)
 }
 
 // ContainerSet maps container IDs to names. Processes are matched to

@@ -14,7 +14,7 @@ teletap can:
 - report TCP events and dropped packets, with the reason the kernel gives (eBPF tracepoints)
 - capture packets to a pcap file (AF_PACKET socket)
 
-You choose pods and peers by Service name, by labels or by IP address. teletap finds the pods on its node through the container runtime (CRI). It asks the Kubernetes API for Services and pods on other nodes. A fault stays on a pod when the pod restarts or moves.
+You choose pods and peers by Service name, by labels or by IP address. teletap tracks local pods through NRI (Node Resource Interface) and watches Services and remote pods through the Kubernetes API. A fault stays on a pod when the pod restarts or moves, and is installed before new pod containers launch.
 
 teletap has no authentication. Use it only in test clusters.
 
@@ -28,7 +28,7 @@ kubectl apply -f https://raw.githubusercontent.com/tsaarni/teletap/main/deploy/t
 
 The command creates the namespace `teletap`. It runs one teletap pod on each node. The pods are privileged. teletap can read pods, Services and EndpointSlices.
 
-teletap needs containerd on the nodes. It looks for the socket at `/run/containerd/containerd.sock`. If your nodes use another path, change `TELETAP_CRI_SOCKET` and the `hostPath` in the manifest.
+teletap needs a container runtime with NRI enabled (containerd 2.x or CRI-O). It connects to `/var/run/nri/nri.sock`. If your nodes use another path, change `TELETAP_NRI_SOCKET` and the `hostPath` in the manifest.
 
 To remove teletap, run `kubectl delete -f` with the same URL. teletap removes all faults when it stops.
 

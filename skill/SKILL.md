@@ -5,7 +5,7 @@ description: "Network fault injection, inspection and tracing of Kubernetes pods
 
 # teletap
 
-teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It finds pods through CRI and works inside their network namespaces: tc netem and nftables for faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection. Faults are kept in memory and reconciled every 2 s, so they follow pod restarts and rollouts. No auth: for test clusters only.
+teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods through NRI (installing faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
 
 Source: the teletap repository (`cmd/`, `internal/`, `deploy/teletap.yaml`, `demo/`). In kind: `make cluster deploy demo` (cluster `teletap`, context `kind-teletap`).
 

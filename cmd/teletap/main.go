@@ -1,16 +1,17 @@
-// teletap is a privileged per-node daemon for network fault injection,
-// inspection and tracing of pods. It runs as one pod per node (DaemonSet) and
-// is reached with kubectl port-forward. See internal/api for the API.
+// teletap runs as a privileged daemon on each Kubernetes node. It injects
+// network faults into local pods and inspects their traffic, serving a REST API
+// on the node's loopback interface (reached via kubectl port-forward).
 //
-// Environment:
+// Configuration (environment):
 //
-//	TELETAP_LISTEN      API address (default 127.0.0.1:9050)
-//	TELETAP_CRI_SOCKET  CRI socket (default /run/containerd/containerd.sock)
+//	TELETAP_LISTEN      listen address (default 127.0.0.1:9050)
+//	TELETAP_NRI_SOCKET  NRI socket (default /var/run/nri/nri.sock)
 //	TELETAP_LOG_LEVEL   debug, info, warn, error (default info)
-//	NODE_NAME           node name reported in status (default hostname)
+//	NODE_NAME           node name reported in responses (default hostname)
 package main
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,43 +19,33 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-
 	"teletap/internal/api"
 	"teletap/internal/fault"
 	"teletap/internal/pods"
 	"teletap/internal/trace"
 )
 
-// version is set at build time: -ldflags "-X main.version=..."
 var version = "dev"
 
 func main() {
 	var level slog.Level
-	if err := level.UnmarshalText([]byte(envOr("TELETAP_LOG_LEVEL", "info"))); err != nil {
-		level = slog.LevelInfo
+	if v := os.Getenv("TELETAP_LOG_LEVEL"); v != "" {
+		_ = level.UnmarshalText([]byte(v))
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
-	listen := envOr("TELETAP_LISTEN", "127.0.0.1:9050")
-	criSock := envOr("TELETAP_CRI_SOCKET", "/run/containerd/containerd.sock")
-	hostname, _ := os.Hostname()
-	node := envOr("NODE_NAME", hostname)
-
-	creds := grpc.WithTransportCredentials(insecure.NewCredentials())
-	conn, err := grpc.NewClient("unix://"+criSock, creds)
-	if err != nil {
-		slog.Error("cri client", "err", err)
-		os.Exit(1)
+	node := os.Getenv("NODE_NAME")
+	if node == "" {
+		node, _ = os.Hostname()
 	}
+	listen := envOr("TELETAP_LISTEN", "127.0.0.1:9050")
+	nriSock := envOr("TELETAP_NRI_SOCKET", "/var/run/nri/nri.sock")
+
 	kube, err := pods.NewKubeClient()
 	if err != nil {
-		slog.Warn("kube API unavailable, Services and remote pods cannot be resolved", "err", err)
+		slog.Warn("kube api unavailable; Service and remote peer selectors will not work", "err", err)
 	}
-	cri := runtimeapi.NewRuntimeServiceClient(conn)
-	s := &api.Server{Pods: pods.NewResolver(node, cri, kube), Version: version}
+	s := &api.Server{Pods: pods.NewResolver(node, kube), Version: version}
 
 	var onPods func([]*pods.Pod)
 	if t, err := trace.New(); err != nil {
@@ -66,6 +57,22 @@ func main() {
 	}
 	s.Faults = fault.New(s.Pods, onPods)
 	s.Faults.CleanupStale()
+	s.Pods.SetOnKubeChange(s.Faults.Trigger)
+	s.Pods.WatchNodePods()
+	defer s.Pods.Close()
+
+	nriCtx, nriCancel := context.WithCancel(context.Background())
+	defer nriCancel()
+	onPodAdded := func(p *pods.Pod) {
+		if s.Tracer != nil {
+			s.Tracer.WatchPod(p)
+		}
+		s.Faults.InstallPod(p)
+	}
+	nri := pods.NewNRI(node, nriSock, onPodAdded, s.Faults.Trigger)
+	s.Pods.SetNRI(nri)
+	go nri.Run(nriCtx)
+
 	go s.Faults.Run(2 * time.Second)
 
 	srv := &http.Server{Addr: listen, Handler: s.Handler()}

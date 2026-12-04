@@ -168,6 +168,27 @@ func (t *Tracer) Watch(local []*pods.Pod) {
 	t.pods = want
 }
 
+// WatchPod adds a single pod's network namespace to the watched BPF map
+// immediately (called synchronously from NRI RunPodSandbox so /events and
+// /counters capture the pod's very first connections).
+func (t *Tracer) WatchPod(p *pods.Pod) {
+	if p == nil || p.HostNetwork || p.PID == 0 {
+		return
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", p.PID), &st); err != nil {
+		return
+	}
+	ns := uint32(st.Ino)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.pods[ns]; !ok {
+		one := uint8(1)
+		t.objs.Watched.Put(ns, one)
+	}
+	t.pods[ns] = p.Ref()
+}
+
 // Run reads events from the ring buffer until the Tracer is closed.
 func (t *Tracer) Run() {
 	rd, err := ringbuf.NewReader(t.objs.Events)

@@ -55,9 +55,10 @@ tags:
   - name: node
   - name: faults
     description: |
-      Faults are kept in memory, in order, and reconciled every 2 seconds against
-      the pods on this node, so they follow pod restarts, rollouts and IP changes.
-      They are removed when teletap stops.
+      Faults are kept in memory, in order, and reconciled via NRI pod events and
+      Kubernetes selector watches (with a 2-second safety-net resync), so faults
+      are installed before new pod containers launch and follow restarts,
+      rollouts, label edits, and IP changes. They are removed when teletap stops.
   - name: inspection
   - name: tracing
     description: Needs a kernel with BTF and BPF support (5.17 or newer). See `GET /`.
