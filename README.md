@@ -95,3 +95,9 @@ This command creates a kind cluster, installs teletap and starts a demo applicat
 ```bash
 make cluster deploy demo
 ```
+
+To get a sample capture to open in Wireshark, run `demo/sample.py`: it captures the HTTPS client for 15 s with its TLS keys while an injected fault resets half of its connections for 5 s, and writes `sample.pcapng`:
+
+```bash
+python3 demo/sample.py
+```

@@ -11,7 +11,7 @@ Source: the teletap repository (`cmd/`, `internal/`, `deploy/teletap.yaml`, `dem
 
 ## Start a session
 
-Run the driver in a pysess session (see the [pysess skill](../pysess/SKILL.md)). Stdlib only.
+Run the driver in a [pysess](https://github.com/tsaarni/pysess) session. Stdlib only.
 
 ```bash
 pysess new -n tt <skill-dir>/scripts/teletap_driver.py
@@ -201,4 +201,4 @@ The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`
 
 ## Application metrics (demo)
 
-The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application.
+The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. For a ready-made sample capture (`python3 demo/sample.py [out.pcapng]`): 15 s of `tls-client` with TLS keys, half of its connections reset from 5 s to 10 s by the fault `sample-reset`.
