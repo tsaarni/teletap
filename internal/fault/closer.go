@@ -203,12 +203,10 @@ func (m *Manager) SetTracer(t *trace.Tracer) {
 }
 
 func (m *Manager) finEvent(ev *trace.Event) {
-	local, err1 := netip.ParseAddr(ev.Src.IP)
-	remote, err2 := netip.ParseAddr(ev.Dst.IP)
-	if err1 != nil || err2 != nil {
+	k := connKey{ev.Pod, ev.Src.AddrPort(), ev.Dst.AddrPort()}
+	if !k.local.IsValid() || !k.remote.IsValid() {
 		return
 	}
-	k := connKey{ev.Pod, netip.AddrPortFrom(local.Unmap(), ev.Src.Port), netip.AddrPortFrom(remote.Unmap(), ev.Dst.Port)}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, st := range m.fin {
@@ -217,7 +215,7 @@ func (m *Manager) finEvent(ev *trace.Event) {
 			continue
 		}
 		for _, in := range e.last {
-			if in.pod.Ref() == ev.Pod && in.mt.Matches(net.IP(remote.AsSlice()), k.local.Port(), k.remote.Port()) {
+			if in.pod.Ref() == ev.Pod && in.mt.Matches(net.IP(k.remote.Addr().AsSlice()), k.local.Port(), k.remote.Port()) {
 				m.pickFin(name, e, st, k, in.pod.PID, ev.Time)
 			}
 		}

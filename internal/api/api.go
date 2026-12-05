@@ -421,7 +421,7 @@ func (s *Server) flowOwner(
 }
 
 func eventNote(e *trace.Event) inspect.Note {
-	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: addrPort(e.Src), Dst: addrPort(e.Dst)}
+	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: e.Src.AddrPort(), Dst: e.Dst.AddrPort()}
 	n.Message = eventMessage(e)
 	add := func(name, v string) {
 		if v != "" {
@@ -497,17 +497,6 @@ func addrText(a *netinfo.Addr) string {
 		return a.IP
 	}
 	return net.JoinHostPort(a.IP, strconv.Itoa(int(a.Port)))
-}
-
-func addrPort(a *netinfo.Addr) netip.AddrPort {
-	if a == nil {
-		return netip.AddrPort{}
-	}
-	ip, err := netip.ParseAddr(a.IP)
-	if err != nil {
-		return netip.AddrPort{}
-	}
-	return netip.AddrPortFrom(ip.Unmap(), a.Port)
 }
 
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {

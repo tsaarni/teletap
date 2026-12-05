@@ -24,6 +24,18 @@ func NewAddr(ip net.IP, port uint16) *Addr {
 	return &Addr{IP: ip.String(), Port: port}
 }
 
+// AddrPort parses a. It returns the zero AddrPort if a is nil or its IP does not parse.
+func (a *Addr) AddrPort() netip.AddrPort {
+	if a == nil {
+		return netip.AddrPort{}
+	}
+	ip, err := netip.ParseAddr(a.IP)
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip.Unmap(), a.Port)
+}
+
 func AddrFrom(a netip.Addr, port uint16) Addr {
 	return Addr{IP: a.Unmap().String(), Port: port}
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -163,16 +162,7 @@ func fillRules(objs *connectObjects, want []redirEntry) error {
 			return fmt.Errorf("redirect rule: %w", err)
 		}
 		for _, n := range e.Match.Nets {
-			ones, _ := n.Mask.Size()
-			key := connectPeerKey{Rule: uint32(i)}
-			if v4 := n.IP.To4(); v4 != nil && len(n.Mask) == 4 {
-				copy(key.Addr[:], net.IPv4(v4[0], v4[1], v4[2], v4[3]).To16())
-				key.Prefixlen = 32 + 96 + uint32(ones)
-			} else {
-				copy(key.Addr[:], n.IP.To16())
-				key.Prefixlen = 32 + uint32(ones)
-			}
-			if err := objs.Peers.Put(key, uint8(1)); err != nil {
+			if err := objs.Peers.Put(connectPeerKey(peerKey(uint32(i), n)), uint8(1)); err != nil {
 				return fmt.Errorf("redirect peers: %w", err)
 			}
 		}

@@ -36,12 +36,12 @@ lint:
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
 	GOOS=linux go vet ./...
 	go tool -modfile=tools/go.mod revive -config tools/revive.toml ./...
-	go tool -modfile=tools/go.mod govibekill cmd internal
+	go tool -modfile=tools/go.mod govibekill ./...
 
 # Checks only what changed since BASE, and also shows hints.
 BASE ?= main
 lint-diff:
-	go tool -modfile=tools/go.mod govibekill -diff $(BASE) cmd internal
+	go tool -modfile=tools/go.mod govibekill -diff $(BASE) ./...
 
 # The image for kind, from bin/teletap. CI builds its images with the
 # Dockerfile, which compiles inside.

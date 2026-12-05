@@ -1,3 +1,4 @@
+// Command client sends steady HTTP or HTTPS load to the demo echoserver and serves its request metrics on /metrics.
 package main
 
 import (
