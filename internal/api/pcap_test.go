@@ -18,7 +18,7 @@ import (
 func testFaults() []*fault.Fault {
 	f := func(name string, a fault.Action, ps []string, ins ...fault.Install) *fault.Fault {
 		return &fault.Fault{
-			Spec:   fault.Spec{Name: name, Action: a},
+			Name: name, Action: a,
 			Status: fault.Status{Pods: ps, Installs: ins},
 		}
 	}

@@ -220,9 +220,9 @@ func (t *tcIface) teardown() {
 	if len(t.installed) > 0 {
 		if h, err := netns.Handle(t.pid); err == nil {
 			if l, err := h.LinkByName(t.dev); err == nil {
-				h.QdiscDel(&netlink.Prio{QdiscAttrs: netlink.QdiscAttrs{
+				h.QdiscDel(&netlink.Prio{
 					LinkIndex: l.Attrs().Index, Handle: rootHandle, Parent: netlink.HANDLE_ROOT,
-				}})
+				})
 			}
 			h.Close()
 		}

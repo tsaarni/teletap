@@ -35,7 +35,7 @@ func TestOpenAPI(t *testing.T) {
 	walk(doc)
 	for _, r := range refs {
 		var cur any = doc
-		for _, part := range strings.Split(strings.TrimPrefix(r, "#/"), "/") {
+		for part := range strings.SplitSeq(strings.TrimPrefix(r, "#/"), "/") {
 			m, ok := cur.(map[string]any)
 			if !ok || m[part] == nil {
 				t.Errorf("unresolved $ref %s", r)

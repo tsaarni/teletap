@@ -594,7 +594,7 @@ func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
 
 func queryText(raw string) string {
 	var parts []string
-	for _, p := range strings.Split(raw, "&") {
+	for p := range strings.SplitSeq(raw, "&") {
 		if u, err := url.QueryUnescape(p); err == nil {
 			p = u
 		}

@@ -42,7 +42,7 @@ func ParseSelector(s string) (Selector, error) {
 	}
 	if strings.Contains(sel.Name, "=") {
 		sel.Labels = map[string]string{}
-		for _, kv := range strings.Split(sel.Name, ",") {
+		for kv := range strings.SplitSeq(sel.Name, ",") {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok || k == "" {
 				return sel, fmt.Errorf("invalid label selector in %q", s)

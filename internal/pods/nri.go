@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -97,9 +98,7 @@ func (n *NRI) Containers(sandbox string) ContainerSet {
 	set := ContainerSet{sandbox: "(pause)"}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	for id, name := range n.containers[sandbox] {
-		set[id] = name
-	}
+	maps.Copy(set, n.containers[sandbox])
 	return set
 }
 

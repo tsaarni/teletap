@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -18,7 +19,7 @@ func dnsWire(name string) ([]byte, error) {
 		return nil, errors.New("empty dns name")
 	}
 	var b []byte
-	for _, l := range strings.Split(name, ".") {
+	for l := range strings.SplitSeq(name, ".") {
 		if len(l) == 0 || len(l) > 63 {
 			return nil, fmt.Errorf("invalid dns name %q", name)
 		}
@@ -33,8 +34,8 @@ func dnsWire(name string) ([]byte, error) {
 
 func nameHash(wire []byte) uint64 {
 	h := uint64(0xcbf29ce484222325)
-	for i := len(wire) - 1; i >= 0; i-- {
-		h = (h ^ uint64(wire[i])) * 0x100000001b3
+	for _, w := range slices.Backward(wire) {
+		h = (h ^ uint64(w)) * 0x100000001b3
 	}
 	return h
 }

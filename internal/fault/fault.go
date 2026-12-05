@@ -105,7 +105,7 @@ func (m *Manager) changed(kind, name string) {
 	if e == nil || !m.subscribed() {
 		return
 	}
-	c := pendingChange{Change: Change{Time: time.Now(), Kind: kind, Pods: slices.Clone(e.status.Pods)}, name: name}
+	c := pendingChange{Time: time.Now(), Kind: kind, Pods: slices.Clone(e.status.Pods), name: name}
 	if kind == "removed" || kind == "expired" {
 		c.Fault = m.view(e)
 	}

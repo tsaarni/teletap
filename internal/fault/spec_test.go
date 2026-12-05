@@ -70,7 +70,7 @@ func TestSpecSummary(t *testing.T) {
 	}{
 		{Spec{Action: Action{Netem: &NetemSpec{DelayMs: 100, JitterMs: 10, LossPct: 5, RateKbit: 1000}}},
 			"netem delay 100ms jitter 10ms loss 5% rate 1000kbit; egress"},
-		{Spec{Selection: pods.Selection{Peers: pods.StrList{"demo/app=db"}, Ports: []uint16{5432, 5433}},
+		{Spec{Peers: pods.StrList{"demo/app=db"}, Ports: []uint16{5432, 5433},
 			Direction: Both, Action: Action{Reject: true}},
 			"reject; both; peers demo/app=db; ports 5432,5433"},
 		{Spec{Match: &PacketMatch{AfterS: 30, ConnectionsPct: 10}, Action: Action{Close: "fin"}},

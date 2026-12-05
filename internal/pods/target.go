@@ -21,12 +21,12 @@ func ParseTarget(s string) (addr string, port uint16, err error) {
 		return s, 0, nil
 	}
 	addr = s
-	if i := strings.LastIndex(s, ":"); i >= 0 {
-		p, perr := strconv.ParseUint(s[i+1:], 10, 16)
+	if before, after, ok := strings.CutLast(s, ":"); ok {
+		p, perr := strconv.ParseUint(after, 10, 16)
 		if perr != nil || p == 0 {
 			return "", 0, fmt.Errorf("invalid port in redirect target %q", s)
 		}
-		addr, port = strings.TrimSuffix(strings.TrimPrefix(s[:i], "["), "]"), uint16(p)
+		addr, port = strings.TrimSuffix(strings.TrimPrefix(before, "["), "]"), uint16(p)
 	}
 	if net.ParseIP(addr) != nil {
 		return addr, port, nil

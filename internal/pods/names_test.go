@@ -10,7 +10,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 var (
@@ -139,8 +138,8 @@ func TestNameMap(t *testing.T) {
 func TestKubePodAddrs(t *testing.T) {
 	pod := func(phase corev1.PodPhase, hostNet bool) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "demo", Name: "a"},
-			Spec:       corev1.PodSpec{HostNetwork: hostNet},
+			Namespace: "demo", Name: "a",
+			Spec: corev1.PodSpec{HostNetwork: hostNet},
 			Status: corev1.PodStatus{Phase: phase, PodIP: "10.244.1.5",
 				PodIPs: []corev1.PodIP{{IP: "10.244.1.5"}, {IP: "fd00::5"}}},
 		}

@@ -92,9 +92,9 @@ func (c *Capture) stream(
 	}
 	annotators := o.Annotators
 	defer func() {
-		for i := len(annotators) - 1; i >= 0; i-- {
-			if annotators[i].Close != nil {
-				annotators[i].Close()
+		for _, annotator := range slices.Backward(annotators) {
+			if annotator.Close != nil {
+				annotator.Close()
 			}
 		}
 	}()

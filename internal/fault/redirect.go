@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -110,9 +111,7 @@ func (r *redirPod) close() {
 
 func (r *redirPod) counts() map[string][2]uint64 {
 	out := map[string][2]uint64{}
-	for f, t := range r.totals {
-		out[f] = t
-	}
+	maps.Copy(out, r.totals)
 	if r.objs == nil {
 		return out
 	}

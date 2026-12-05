@@ -13,7 +13,7 @@ func testManager() *Manager {
 }
 
 func delaySpec(name string, ms float64) Spec {
-	return Spec{Name: name, Selection: pods.Selection{Pods: []string{"demo/app=a"}},
+	return Spec{Name: name, Pods: []string{"demo/app=a"},
 		Action: Action{Netem: &NetemSpec{DelayMs: ms}}}
 }
 

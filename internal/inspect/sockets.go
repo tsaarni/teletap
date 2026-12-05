@@ -148,13 +148,11 @@ func podSockets(pid int, proto string) ([]podSocket, error) {
 func newPodSocket(sk *netlink.Socket, proto, state string) podSocket {
 	id := sk.ID
 	ps := podSocket{
-		SocketRow: SocketRow{
-			Proto: proto,
-			Local: netinfo.NewAddr(id.Source, id.SourcePort),
-			State: state,
-			RecvQ: sk.RQueue,
-			SendQ: sk.WQueue,
-		},
+		Proto:     proto,
+		Local:     netinfo.NewAddr(id.Source, id.SourcePort),
+		State:     state,
+		RecvQ:     sk.RQueue,
+		SendQ:     sk.WQueue,
 		inode:     sk.INode,
 		localPort: id.SourcePort,
 	}
