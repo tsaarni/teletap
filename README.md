@@ -18,7 +18,7 @@ teletap can:
 
 You choose pods and peers by Service name, by labels or by IP address. teletap tracks local pods through NRI (Node Resource Interface) and watches Services and remote pods through the Kubernetes API. An injected fault stays on a pod when the pod restarts or moves, and is installed before new pod containers launch.
 
-teletap has no authentication. Use it only in test clusters.
+teletap listens on localhost by default and does not implement authentication.
 
 ## Install
 
@@ -30,9 +30,20 @@ kubectl apply -f https://raw.githubusercontent.com/tsaarni/teletap/main/deploy/t
 
 The command creates the namespace `teletap`. It runs one teletap pod on each node. The pods are privileged. teletap can read pods, Services and EndpointSlices.
 
-teletap needs Linux 6.6 or later (TCX) and a container runtime with NRI enabled (containerd 2.x or CRI-O). It connects to `/var/run/nri/nri.sock`. If your nodes use another path, change `TELETAP_NRI_SOCKET` and the `hostPath` in the manifest.
+teletap needs Linux 6.6 or later (TCX) and a container runtime with NRI enabled (containerd 2.x or CRI-O). It connects to `/var/run/nri/nri.sock`. If your nodes use another path, see [Configuration](#configuration) and change the `hostPath` in the manifest to match.
 
 To remove teletap, run `kubectl delete -f` with the same URL. teletap removes all injected faults when it stops.
+
+## Configuration
+
+teletap reads these environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `TELETAP_LISTEN` | `127.0.0.1:9050` | Listen address |
+| `TELETAP_NRI_SOCKET` | `/var/run/nri/nri.sock` | NRI socket path |
+| `TELETAP_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn` or `error` |
+| `NODE_NAME` | Hostname | Node name in responses |
 
 ## Use
 
