@@ -176,6 +176,10 @@ func TestEncoders(t *testing.T) {
 	if binary.LittleEndian.Uint32(idb) != 1 || binary.LittleEndian.Uint32(idb[12:]) != 128 {
 		t.Errorf("pcapng: IDB % x", idb[:16])
 	}
+	if !bytes.Contains(out, []byte("TELETAP_EVENT_NAME=capture.stop\nTELETAP_STOP_REASON=count\n")) ||
+		!bytes.Contains(out, []byte("MESSAGE=capture stopped: count; fault slow: no change\n")) {
+		t.Error("pcapng: no capture.stop entry")
+	}
 	for _, s := range []string{"node worker", "Linux " + KernelRelease(), "teletap v1", "request: pod=demo/server",
 		"pod demo/server; IPs 10.244.1.5; host veth veth1", "demo/server on worker",
 		"\x00tcp and (port 80)", "veth peer veth1", "ICMP errors", "fault slow: netem delay 100ms; egress",

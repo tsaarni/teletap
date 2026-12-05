@@ -71,7 +71,7 @@ An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <acti
 - `direction`: `"egress"` (default) for packets from the pods to the peers, `"ingress"` for packets from the peers to the pods, `"both"`.
 - Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, or `redirect=...`.
 - Match: optional conditions narrowing the packets, checked by BPF; the status then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`.
-- Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them.
+- Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them. A later fault on the same traffic gets nothing: its `matched` stays 0.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
 - `set()` raises if a node cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
 
@@ -122,7 +122,6 @@ Faults are declarative: they are kept and reconciled, so they apply to pods and 
 - The install counters (`packets`, `drops`) are netem's; `close` faults have no netem, see `matched` and `connections`. For `redirect`, `matched` counts connects to the peers and `connections` those redirected.
 - `redirect` acts on new connections: `kill` existing ones to move them. Redirected connections no longer go to the original peer, so faults and `kill` with that peer miss them; select them by the target (or by `ports`).
 - DNS names are matched in the question, case-insensitively, at most 128 bytes in wire format. DNS over TCP is not matched. Pods resolve through search domains (`echo` is tried as `echo.demo.svc.cluster.local` first), so name the full name.
-- Packets dropped by egress netem never reach `pcap` (captured after the qdisc); `reject` drops before the interface too.
 - `fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `direction`, `match`, `action`); `apply` also takes that nested form.
 
 ## Inspection
@@ -149,53 +148,59 @@ ev                                   # <Events running: 7 {'drop:QDISC_DROP': 3,
 ev.where(type="drop")                # Table: time, pod, type, src, dst, detail, node
 ev.stop()
 
-cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, on whichever node; 0 = until stop
-cap.stop(); cap.packets().where(flags=lambda f: "S" in f)                # or open the file in wireshark
-cap.packets().where(dir="out")                                           # what the pod sent
+cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, whichever node; 0 = until cap.stop()
 tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
-tt.pcap("demo/app=client", "/tmp/x.pcap", format="pcap")                 # legacy pcap, no metadata
-tt.pcap("demo/app=tls-client", "/tmp/t.pcapng", tls_keys=True)          # with TLS keys: Wireshark decrypts
-cap.stats()  # {'received', 'kernel_drops', 'matched', 'written', 'user_drops', 'comments': [stop reason, counter changes]}
-cap.packets().where(proto="event")                                       # TCP events and injected-fault changes in the capture
+tt.pcap("demo/app=client", "/tmp/x.pcap", format="pcap")                 # legacy pcap: packets only
+tt.pcap("demo/app=tls-client", "/tmp/t.pcapng", tls_keys=True)          # with TLS keys: tshark decrypts, treat the file as secret
+cap.wait(); cap.stop()
 ```
 
-Captures are pcapng: kernel timestamps (ns), the direction of each packet (`dir` column: `in`/`out`), and the node, pod, request and filter as comments and interface details. See them with `capinfos /tmp/x.pcapng` (or Wireshark: Statistics → Capture File Properties). Names of pod and Service IPs are in the file too (`<pod>.<namespace>.pod`, `<svc>.<namespace>.svc`); `cap.packets()` shows them as `src_name`/`dst_name` (`namespace/name`, raw addresses in `src`/`dst`), Wireshark only with View → Name Resolution → Resolve Network Addresses (`tshark -N n -r /tmp/x.pcapng`). Filter by direction with `tshark -r /tmp/x.pcapng -Y 'frame.packet_flags_direction == 2'` (2 = outbound, 1 = inbound). No local Wireshark tools: `docker run --rm -v /tmp:/x nicolaka/netshoot capinfos /x/x.pcapng`.
+Read captures with tshark and the Wireshark plugin `wireshark/teletap.lua` from the teletap repository. If `tshark -G plugins` does not list it, add `-X lua_script:<repo>/wireshark/teletap.lua` (both at once fail with a duplicate registration). The driver writes whole blocks only, so a running capture can be read.
 
-Drops: kernel drops (socket buffer full) and user drops (client too slow, teletap's 16 MB queue full) are counted at the packet after the gap (Wireshark `frame.drop_count`) and in statistics blocks every 5 s; `cap.stats()` reads the last one, `repr(cap)` shows non-zero drops. The SHB comments list the injected faults on the pod at start and the clock sync, the interface comment MTU and offloads (offloaded TX checksums show as bad in Wireshark). The final statistics block (only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`) adds why it stopped and the changes of injected-fault counters (`injected fault slow: matched 188, netem egress eth0 sent 167, netem egress eth0 dropped 22`), kernel drop reasons and the pod's TCP counters (`pod network (nstat): …` `RetransSegs`, `OutRsts`, listen drops, `TCPTimeouts`, eth0 drops) in its comments: `cap.stats()["comments"]`; `capinfos` shows only the number of statistics blocks, `tshark -X read_format:"MIME Files Format" -r x.pcapng -V` shows every block.
+The pcapng file holds:
 
-Events in the capture: the pod's TCP events (types below) matching the capture's `peers`/`ports`/`proto`, and the injected faults on the pod are systemd journal entries between the packets: one per fault active at the start (`active`, before the first packet), its changes (`installed`, `updated`, `removed`, `expired`), and one per fault at the end (`counters`, before the final statistics block, so only when that block is written). Wireshark lists them as frames (protocol `systemd Journal`, info = the message, e.g. `TCP retransmit 10.244.1.5:40000 -> 10.244.2.7:8080 (ESTABLISHED)`, `TCP connected … in 1.2 ms`, `TCP RST received … (SYN_SENT)`, `kernel drop TCP …: QDISC_DROP (netem loss or full queue)`, `injected fault slow installed: netem delay 50ms; egress; installed egress eth0`); tcpdump skips them. Filters: `tshark -r /tmp/x.pcapng -Y systemd_journal` (events only), `-Y 'tcp or systemd_journal'`, `-Y 'systemd_journal.message contains "drop"'` or `-Y 'frame contains "TELETAP_TYPE=retransmit"'` (fields `TELETAP_TYPE`, `_PROTO`, `_SRC`, `_DST`, `_COMMUNITY_ID`, `_STATE`, `_OLD_STATE`, `_CONNECT_MS`, `_REASON`, `_FAULT`, `_CHANGE`, `_FAULT_SPEC`, `_FAULT_COUNTERS` are not dissected individually). Fault entries carry `TELETAP_FAULT_SPEC`, the fault as JSON as in the API; `active`, `removed`, `expired` and `counters` entries also `TELETAP_FAULT_COUNTERS`, JSON totals since the fault was created (`matched`, `connections`, `answered` for all pods of the fault on the node, `installs` for this pod; subtract the `active` values for the change during the capture, the `counters` message has it). TCP and UDP events with both addresses and ports carry `TELETAP_COMMUNITY_ID`, the [Community ID](https://github.com/corelight/community-id-spec) flow hash: Wireshark computes the same for packets when the `communityid` protocol is enabled (Analyze → Enabled Protocols, or `tshark --enable-protocol communityid`), so `communityid.hash == "1:…" or teletap.community_id == "1:…"` shows an event with its connection's packets. `CLOSE -> SYN_SENT` has none: the kernel reports it before it picks the local port. Wireshark 5.0.0 has no systemd journal dissector (`systemd_journal` matches nothing): use `frame contains "__REALTIME_TIMESTAMP="` or the Lua plugin below. `cap.packets()` shows them as rows with proto `event` and the message in `info`. Event times are the kernel's monotonic clock and events are written as they arrive: expect small skew and reordering against packets; Wireshark keeps file order (sort by Time to interleave strictly). Without tracing on the node only injected-fault changes are there, and an SHB comment says why.
+- Packets of the pod's eth0. Egress is captured after netem, so packets an egress fault drops never show; ingress faults act on the host veth, before eth0. Names of pod and Service IPs (`tshark -N n`).
+- Comments on the first packet of each TCP/UDP flow: `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` (often on the SYN-ACK: kube-proxy's NAT entry comes after the SYN), `SNAT: peer sees source ip:port`, `socket owner: curl pid 123 (container app)`.
+- Events as systemd journal entries between the packets: the pod's TCP events that match the capture filter, the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
+- TLS keys (`tls_keys=True`) for handshakes in the capture, from the `SSLKEYLOGFILE` (absolute path) of the process owning the socket.
 
-Per-flow comments: the first packet of each TCP/UDP flow (5-tuple, either direction, first seen in the capture) carries packet comments: `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` (and `SNAT: peer sees source ip:port` if the source was rewritten) when one end is a Service ClusterIP (kube-proxy's NAT from a conntrack lookup on the node; matches a client capture to the server's), and `socket owner: curl pid 123 (container app)` (node PID) owning the pod's socket (for a connection not yet accepted: the listener's), recorded by BPF tracing when the connection started or the socket was bound, so short-lived sockets (e.g. nslookup's DNS query) are covered; sockets still open when teletap started are found by a scan at startup (a shared socket names one of its processes). The client's SYN is captured before kube-proxy creates the NAT entry, so the DNAT comment is often on the second packet (SYN-ACK); one retry, then none. No comment on a miss (socket opened and closed while teletap wasn't running, no tracing on the node, NAT not by conntrack, e.g. eBPF kube-proxy replacement). `cap.packets()` shows them in `info` (joined by `; `); Wireshark: packet comments (Expert Info / packet details), `tshark -r /tmp/x.pcapng -Y frame.comment -T fields -e frame.number -e frame.comment`, `-Y 'frame.comment contains "DNAT"'`.
+Plugin fields are `teletap.` and the journal field name in lower case without `TELETAP_`. A field without a value is left out.
 
-TLS keys (`tls_keys=True`, pcapng only): the capture gets Decryption Secrets Blocks with the TLS key log lines of the handshakes in it, so Wireshark/tshark decrypt without `tls.keylog_file`. Keys come only for handshakes (ClientHello) in the capture, from the `SSLKEYLOGFILE` of the pod's process owning the socket (needs the app to set it, absolute path, and tracing for the socket owner); the demo's `tls-client` and `echoserver` have it. The file then holds session secrets: treat it as secret. The final statistics comment tells `tls keys: N handshakes seen, M with keys` and why not (owner unknown, no `SSLKEYLOGFILE`); without tracing an SHB comment says no keys and why.
-
-Wireshark plugin `wireshark/teletap.lua` (Wireshark 4.0+): copy it to the personal Lua plugins folder (e.g. `~/.local/lib/wireshark/plugins`) or run `tshark -X lua_script:wireshark/teletap.lua`. It makes the events and flow comments filterable fields, and sets the Protocol (`teletap`) and Info columns of events. Comment fields are hidden in the packet tree (the comments show there already) but work in filters and columns.
-
-| Field | Value | Example filter |
-|---|---|---|
-| `teletap.message` | event message; present on every event | `teletap.message contains "refuse"` |
-| `teletap.type` | `connect`, `state`, `retransmit`, `reset_sent`, `reset_received`, `drop`, `fault` | `teletap.type == "retransmit"` |
-| `teletap.src`, `teletap.dst`, `teletap.proto` | connection, `ip:port` | `teletap.dst contains ":80"` |
-| `teletap.community_id` | Community ID of the connection | `teletap.community_id == "1:Kp5pzE17H0P5Gyz8IPUchZf1KAU="` |
-| `teletap.state`, `teletap.old_state` | TCP state (`state`: after and before) | `teletap.state == "SYN_SENT"` |
-| `teletap.connect_ms` | connect time, number | `teletap.connect_ms > 100` |
-| `teletap.reason` | kernel drop reason | `teletap.reason == "NETFILTER_DROP"` |
-| `teletap.fault`, `teletap.change` | injected fault and `active`/`installed`/`updated`/`removed`/`expired`/`counters` | `teletap.change == "active"` |
-| `teletap.fault_spec`, `teletap.fault_counters` | fault as JSON, counters as JSON | `teletap.fault_spec contains "netem"` |
-| `teletap.dnat`, `teletap.snat` | Service NAT comment, `svc:port -> pod ip:port` | `teletap.dnat contains "coredns"` |
-| `teletap.process`, `teletap.pid`, `teletap.container` | socket owner: command, node PID, container | `teletap.process == "nslookup"` |
-
-With tshark, print fields with `-T fields -e teletap.process -e teletap.dnat`.
-
-| Event type | Detail |
+| Field | Value |
 |---|---|
-| `connect` | Handshake done, `connect_ms` from SYN to established |
-| `state` | Other TCP state changes, `old_state` -> `state`; `CLOSE -> SYN_SENT` has no local port yet |
-| `retransmit` | Retransmitted segment, with socket state (`SYN_SENT` = connect retries) |
-| `reset_sent`, `reset_received` | RST, with socket state |
-| `drop` | Packet freed by the kernel with a reason: `QDISC_DROP` (netem loss), `NETFILTER_DROP` (reject, firewalls), `NO_SOCKET` (nothing listening, or socket gone), ... |
+| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
+| `teletap.message` | one-line summary, also the Info column |
+| `teletap.source_address`, `.source_port`, `.destination_address`, `.destination_port`, `.network_transport` | the source of socket events is the pod's end; ports are numbers |
+| `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
+| `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
+| `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
+| `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop`; its message also lists the counter changes during the capture: injected faults, TCP events, kernel drops, nstat, TLS keys |
+| `teletap.dnat`, `.snat`, `.process`, `.pid`, `.container` | from the packet comments, on the packet |
 
-For socket events `src` is the pod's end. A socket that has not bound a port yet shows its address without port.
+```bash
+tshark -r x.pcapng -Y teletap.event_name -T fields -e frame.number -e teletap.event_name -e teletap.message
+tshark -r x.pcapng -Y 'teletap.event_name == "capture.stop"' -T fields -e teletap.message
+tshark -r x.pcapng -Y 'teletap.event_name contains "fault."' -T fields -e teletap.event_name -e teletap.fault_counters
+tshark -r x.pcapng --enable-protocol communityid -Y 'communityid.hash == "1:…" or teletap.community_id == "1:…"'  # event and its connection
+tshark -r x.pcapng -Y 'teletap.process == "curl"'                                                                # packets of curl's flows
+```
+
+- `fault.counters` and `capture.stop` are written only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`.
+- Event times come from the kernel's monotonic clock and events are written as they arrive: expect small skew and reordering against the packets.
+- Without tracing on the node there are only fault events, and a section header comment says why.
+- Packets lost in the kernel or in teletap's 16 MB queue (client too slow) are counted in `frame.drop_count` of the packet after the gap.
+
+Event types of `tt.events()`, and their names in captures:
+
+| Event type | In captures | Detail |
+|---|---|---|
+| `connect` | `tcp.connect` | Handshake done, `connect_ms` (captures: `duration_ms`) from SYN to established |
+| `state` | `tcp.state` | Other TCP state changes, `old_state` -> `state`; `CLOSE -> SYN_SENT` has no local port yet |
+| `retransmit` | `tcp.retransmit` | Retransmitted segment, with socket state (`SYN_SENT` = connect retries) |
+| `reset_sent`, `reset_received` | `tcp.reset_sent`, `tcp.reset_received` | RST, with socket state |
+| `drop` | `skb.drop` | Packet freed by the kernel with a reason: `QDISC_DROP` (netem loss), `NETFILTER_DROP` (reject, firewalls), `NO_SOCKET` (nothing listening, or socket gone), ... |
+
+For socket events `src` (in captures `source_address`/`source_port`) is the pod's end. A socket that has not bound a port yet shows its address without port.
 
 ## REST API
 
@@ -203,4 +208,4 @@ The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`
 
 ## Application metrics (demo)
 
-The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. For a ready-made sample capture (`python3 demo/sample.py [out.pcapng]`): 15 s of `tls-client` with TLS keys, half of its connections reset from 5 s to 10 s by the fault `sample-reset`.
+The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. `tls-client` resets each connection when it closes it, so RSTs alone do not show that a `close="reset"` fault acted: check its `matched` and `connections`. For a ready-made sample capture (`python3 demo/sample.py [out.pcapng]`, prints a summary with tshark): 15 s of `tls-client` with TLS keys, its DNS delayed by `sample-slow-dns` for the whole capture, half of its connections reset from 5 s to 10 s by `sample-reset`.

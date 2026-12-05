@@ -2,16 +2,19 @@
 """Make a sample teletap capture from the kind demo (make cluster deploy demo)."""
 
 import argparse
+import collections
+import contextlib
 import os
+import shutil
+import subprocess
 import sys
 import time
 
-sys.path.insert(
-    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "skill", "scripts")
-)
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "skill", "scripts"))
 from teletap_driver import Teletap  # noqa: E402
 
-FAULT = "sample-reset"
+SLOW, RESET = "sample-slow-dns", "sample-reset"
 
 
 def main() -> int:
@@ -22,35 +25,47 @@ def main() -> int:
     path = os.path.abspath(args.output)
 
     with Teletap(args.context) as tt:
-        cap = tt.pcap("demo/app=tls-client", path, duration=15, tls_keys=True)
+        # Separate peers: each packet gets only the first matching fault.
+        tt.set(SLOW, "demo/app=tls-client", "kube-system/kube-dns", delay_ms=5)
         try:
+            cap = tt.pcap("demo/app=tls-client", path, duration=15, tls_keys=True)
             time.sleep(5)
-            print(tt.set(FAULT, "demo/app=tls-client", "demo/echo",
+            print(tt.set(RESET, "demo/app=tls-client", "demo/echo",
                          connections_pct=50, after_bytes=1750, close="reset"))  # fmt: skip
             time.sleep(5)
+            tt.delete(RESET)
+            cap.wait(timeout=30)
         finally:
-            try:
-                print(tt.delete(FAULT))
-            except Exception as e:
-                print(f"removing fault {FAULT}: {e}", file=sys.stderr)
-        cap.wait(timeout=30)
+            for name in (RESET, SLOW):
+                with contextlib.suppress(Exception):
+                    tt.delete(name)
         print(cap)
-        stats = cap.stats() or {}
-        for k in ("received", "kernel_drops", "written", "user_drops"):
-            print(f"{k}: {stats.get(k)}")
-        for c in stats.get("comments", []):
-            print(f"  {c}")
-        packets = cap.packets()
-        events = packets.where(proto="event")
-        resets = packets.where(flags=lambda f: "R" in (f or ""))
-        print(f"{len(packets)} records: {len(events)} events, {len(resets)} TCP resets")
-        for e in events.where(info=lambda i: "injected fault" in (i or "")):
-            print(f"  {e['info']}")
     print(f"wrote {path}")
+    summary(path)
     if cap.errors:
         print(f"errors: {cap.errors}", file=sys.stderr)
         return 1
     return 0
+
+
+def summary(path: str) -> None:
+    """Print the events in the capture with tshark and the teletap Wireshark plugin."""
+    tshark = shutil.which("tshark")
+    if not tshark:
+        print("no tshark: open the file in Wireshark with wireshark/teletap.lua")
+        return
+    cmd = [tshark, "-r", path]
+    plugins = subprocess.run([tshark, "-G", "plugins"], capture_output=True, text=True).stdout
+    if "teletap.lua" not in plugins:
+        cmd += ["-X", "lua_script:" + os.path.join(ROOT, "wireshark", "teletap.lua")]
+    cmd += ["-Y", "teletap.event_name", "-T", "fields"]
+    cmd += ["-e", "teletap.event_name", "-e", "teletap.message"]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    events = [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
+    print("events:", dict(collections.Counter(name for name, _ in events).most_common()))
+    for name, msg in events:
+        if name.startswith(("fault.", "capture.")):
+            print(f"  {name}: {msg}")
 
 
 if __name__ == "__main__":

@@ -298,9 +298,10 @@ func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (ins
 	return inspect.TLSKeys(owner)
 }
 
-const faultChangesNote = "Injected faults are systemd journal entries (TELETAP_TYPE=fault): one per " +
-	"fault active at the start (TELETAP_CHANGE=active), changes during the capture between the " +
-	"packets, and the counters at the end (TELETAP_CHANGE=counters). TELETAP_FAULT_SPEC is the " +
+const faultChangesNote = "Injected faults are systemd journal entries (TELETAP_EVENT_NAME=fault.*): one per " +
+	"fault active at the start (fault.active), changes during the capture between the packets " +
+	"(fault.installed, fault.updated, fault.removed, fault.expired), and the counters at the end " +
+	"(fault.counters). TELETAP_FAULT_SPEC is the " +
 	"fault as JSON, as in the API. TELETAP_FAULT_COUNTERS is JSON with the totals since the fault " +
 	"was created: matched, connections and answered count all pods of the fault on this node, " +
 	"installs only this pod."
@@ -471,20 +472,33 @@ func eventNote(e *trace.Event) inspect.Note {
 	n.Message = eventMessage(e)
 	add := func(name, v string) {
 		if v != "" {
-			n.Fields = append(n.Fields, pcapng.Field{Name: "TELETAP_" + name, Value: v})
+			n.Fields = append(n.Fields, pcapng.Field{Name: name, Value: v})
 		}
 	}
-	add("TYPE", e.Type)
-	add("PROTO", e.Proto)
-	add("SRC", addrText(e.Src))
-	add("DST", addrText(e.Dst))
-	add("COMMUNITY_ID", netinfo.CommunityID(e.Proto, n.Src, n.Dst))
-	add("STATE", e.State)
-	add("OLD_STATE", e.OldState)
-	if e.Type == "connect" {
-		add("CONNECT_MS", strconv.FormatFloat(e.ConnectMs, 'f', 3, 64))
+	name := "tcp." + e.Type
+	if e.Type == "drop" {
+		name = "skb.drop"
 	}
-	add("REASON", e.Reason)
+	add(inspect.FieldEventName, name)
+	add(inspect.FieldTransport, e.Proto)
+	addAddr := func(addrField, portField string, a *netinfo.Addr) {
+		if a == nil {
+			return
+		}
+		add(addrField, a.IP)
+		if a.Port != 0 {
+			add(portField, strconv.Itoa(int(a.Port)))
+		}
+	}
+	addAddr(inspect.FieldSrcAddress, inspect.FieldSrcPort, e.Src)
+	addAddr(inspect.FieldDstAddress, inspect.FieldDstPort, e.Dst)
+	add(inspect.FieldCommunityID, netinfo.CommunityID(e.Proto, n.Src, n.Dst))
+	add(inspect.FieldTCPState, e.State)
+	add(inspect.FieldTCPOldState, e.OldState)
+	if e.Type == "connect" {
+		add(inspect.FieldDurationMs, strconv.FormatFloat(e.ConnectMs, 'f', 3, 64))
+	}
+	add(inspect.FieldDropReason, e.Reason)
 	return n
 }
 
@@ -530,10 +544,9 @@ func faultNote(t time.Time, kind string, f *fault.Fault, ref string) inspect.Not
 		Time:    t,
 		Message: "injected fault " + f.Name + " " + kind + ": " + faultDetail(f, ref),
 		Fields: []pcapng.Field{
-			{Name: "TELETAP_TYPE", Value: "fault"},
-			{Name: "TELETAP_FAULT", Value: f.Name},
-			{Name: "TELETAP_CHANGE", Value: kind},
-			{Name: "TELETAP_FAULT_SPEC", Value: string(spec)},
+			{Name: inspect.FieldEventName, Value: "fault." + kind},
+			{Name: inspect.FieldFaultName, Value: f.Name},
+			{Name: inspect.FieldFaultSpec, Value: string(spec)},
 		},
 	}
 }
@@ -568,7 +581,7 @@ func faultCountersField(f *fault.Fault, ref string) pcapng.Field {
 		}
 	}
 	b, _ := json.Marshal(c)
-	return pcapng.Field{Name: "TELETAP_FAULT_COUNTERS", Value: string(b)}
+	return pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)}
 }
 
 func addrText(a *netinfo.Addr) string {

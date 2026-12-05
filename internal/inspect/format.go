@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -155,14 +156,26 @@ func (e *pcapngEncoder) end(st *streamStats, reason string) error {
 	if err := e.notes(func(a Annotator) func() []Note { return a.EndNotes }); err != nil {
 		return err
 	}
-	now := time.Now()
-	opts := append(statsOptions(st, now), pcapng.Comment("capture stopped: "+reason))
+	lines := []string{"capture stopped: " + reason}
 	for _, a := range e.o.Annotators {
 		if a.End != nil {
-			opts = appendComments(opts, a.End())
+			lines = append(lines, a.End()...)
 		}
 	}
-	return e.w.Stats(e.ifc, now, opts...)
+	now := time.Now()
+	stop := Note{Time: now, Message: strings.Join(lines, "; "), Fields: []pcapng.Field{
+		{Name: FieldEventName, Value: "capture.stop"},
+		{Name: fieldStopReason, Value: reason},
+		{Name: fieldPacketsReceived, Value: strconv.FormatUint(st.received.Load(), 10)},
+		{Name: fieldPacketsMatched, Value: strconv.FormatUint(st.matched.Load(), 10)},
+		{Name: fieldPacketsWritten, Value: strconv.FormatUint(st.written.Load(), 10)},
+		{Name: fieldKernelDrops, Value: strconv.FormatUint(st.kernelDrops.Load(), 10)},
+		{Name: fieldUserDrops, Value: strconv.FormatUint(st.userDrops.Load(), 10)},
+	}}
+	if err := e.note(&stop); err != nil {
+		return err
+	}
+	return e.w.Stats(e.ifc, now, appendComments(statsOptions(st, now), lines)...)
 }
 
 func appendComments(opts []pcapng.Option, cs []string) []pcapng.Option {

@@ -397,8 +397,9 @@ paths:
           events, and TCP and eth0 drop counters.
         - Events between the packets, as systemd journal entries (pcapng block
           type 9): the pod's TCP events (as `/events`) that pass the `peers`,
-          `ports` and `proto` filter, and changes of injected faults affecting the pod
-          (installed, updated, removed, expired). Wireshark shows them as frames
+          `ports` and `proto` filter, the injected faults affecting the pod: active
+          at the start, changes during the capture, and counters at the end, and
+          `capture.stop` with the stop reason, packet counts and counter changes. Wireshark shows them as frames
           in the packet list with the event as info (display filter
           `systemd_journal`; Wireshark 5.0.0 lacks that dissector, use
           `frame contains "__REALTIME_TIMESTAMP="` or the Lua plugin
@@ -406,10 +407,20 @@ paths:
           tcpdump skips them. MESSAGE is a one-line summary, e.g. `TCP connected
           10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms`, `kernel drop TCP
           10.244.2.7:8080 -> 10.244.1.5: NO_SOCKET (no socket for the port)` or
-          `injected fault slow installed: netem delay 50ms; egress`, and fields `TELETAP_TYPE`, `TELETAP_PROTO`,
-          `TELETAP_SRC`, `TELETAP_DST`, `TELETAP_STATE`, `TELETAP_OLD_STATE`,
-          `TELETAP_CONNECT_MS`, `TELETAP_REASON` (injected-fault changes: `TELETAP_FAULT`,
-          `TELETAP_CHANGE`). Event times come from the kernel's monotonic clock
+          `injected fault slow installed: netem delay 50ms; egress`, and fields
+          `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.state`, `tcp.retransmit`,
+          `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `fault.active`,
+          `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`,
+          `fault.counters`, `capture.stop`), `TELETAP_NETWORK_TRANSPORT`, `TELETAP_SOURCE_ADDRESS`,
+          `TELETAP_SOURCE_PORT`, `TELETAP_DESTINATION_ADDRESS`, `TELETAP_DESTINATION_PORT`,
+          `TELETAP_COMMUNITY_ID` (Community ID flow hash), `TELETAP_TCP_STATE`,
+          `TELETAP_TCP_OLD_STATE`, `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
+          `TELETAP_FAULT_NAME`, `TELETAP_FAULT_SPEC` (the fault as JSON) and
+          `TELETAP_FAULT_COUNTERS` (JSON totals), `TELETAP_STOP_REASON`,
+          `TELETAP_PACKETS_RECEIVED`, `TELETAP_PACKETS_MATCHED`, `TELETAP_PACKETS_WRITTEN`,
+          `TELETAP_PACKETS_KERNEL_DROPPED`, `TELETAP_PACKETS_USER_DROPPED`; fields
+          without a value are left out.
+          Event times come from the kernel's monotonic clock
           and packet times from the realtime clock, and events are written when
           they arrive: expect small skew and reordering against the packets.
           Without tracing on the node, a section header comment says why and only

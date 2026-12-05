@@ -1,10 +1,22 @@
 local p = Proto("teletap", "teletap")
 
 local names = {
-	"MESSAGE", "TYPE", "PROTO", "SRC", "DST", "COMMUNITY_ID", "STATE", "OLD_STATE", "REASON",
-	"FAULT", "CHANGE", "FAULT_SPEC", "FAULT_COUNTERS",
+	"MESSAGE", "EVENT_NAME", "NETWORK_TRANSPORT", "SOURCE_ADDRESS", "DESTINATION_ADDRESS", "COMMUNITY_ID",
+	"TCP_STATE", "TCP_OLD_STATE", "DROP_REASON", "FAULT_NAME", "FAULT_SPEC", "FAULT_COUNTERS", "STOP_REASON",
 }
-local journal = { CONNECT_MS = ProtoField.double("teletap.connect_ms", "Connect time (ms)") }
+local counts = {
+	"PACKETS_RECEIVED", "PACKETS_MATCHED", "PACKETS_WRITTEN", "PACKETS_KERNEL_DROPPED", "PACKETS_USER_DROPPED",
+}
+local journal = {
+	SOURCE_PORT = ProtoField.uint16("teletap.source_port", "SOURCE_PORT"),
+	DESTINATION_PORT = ProtoField.uint16("teletap.destination_port", "DESTINATION_PORT"),
+	DURATION_MS = ProtoField.double("teletap.duration_ms", "DURATION_MS"),
+}
+local numeric = { SOURCE_PORT = tonumber, DESTINATION_PORT = tonumber, DURATION_MS = tonumber }
+for _, n in ipairs(counts) do
+	journal[n] = ProtoField.uint64("teletap." .. n:lower(), n)
+	numeric[n] = function(v) return UInt64.new(tonumber(v)) end
+end
 for _, n in ipairs(names) do
 	journal[n] = ProtoField.string("teletap." .. n:lower(), n)
 end
@@ -37,7 +49,7 @@ function p.dissector(tvb, pinfo, tree)
 			local f = journal[name]
 			if f then
 				local at = tvb(pos - 1 + #full, #value)
-				root():add(f, at, f == journal.CONNECT_MS and tonumber(value) or value)
+				root():add(f, at, numeric[name] and numeric[name](value) or value)
 			end
 			if name == "MESSAGE" then
 				pinfo.cols.protocol = "teletap"
@@ -46,24 +58,21 @@ function p.dissector(tvb, pinfo, tree)
 		end
 	end
 
-	local function hidden(f, v)
-		tree:add(f, v):set_hidden()
-	end
 	for _, c in ipairs({ comments() }) do
 		local text = tostring(c.value)
 		local d = text:match("^Service DNAT: (.+)$")
 		local sn = text:match("^SNAT: peer sees source (.+)$")
 		local comm, n, rest = text:match("^socket owner: (.+) pid (%d+)(.*)$")
 		if d then
-			hidden(dnat, d)
+			root():add(dnat, d)
 		elseif sn then
-			hidden(snat, sn)
+			root():add(snat, sn)
 		elseif comm then
-			hidden(process, comm)
-			hidden(pid, tonumber(n))
+			root():add(process, comm)
+			root():add(pid, tonumber(n))
 			local ctr = rest:match("%(container (.+)%)")
 			if ctr then
-				hidden(container, ctr)
+				root():add(container, ctr)
 			end
 		end
 	end

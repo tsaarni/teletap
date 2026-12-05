@@ -493,7 +493,8 @@ class Teletap:
         return Table(rows, KILL_COLUMNS)
 
     def sockets(self, pods: Any = None, peers: Any = None, ports: Any = None,
-                proto: str | None = None, states: Any = None, resolve: bool = True) -> Table:  # fmt: skip
+                proto: str | None = None, states: Any = None,
+                resolve: bool = True) -> Table:  # fmt: skip
         params = _params(pods=pods, peers=peers, ports=ports, proto=proto, states=states)
         rows = self._rows("GET", "/sockets", params=params)
         if resolve and rows:
@@ -609,7 +610,9 @@ class _Stream:
 class Events(_Stream):
     """TCP events and drops collected in the background from all nodes. ev.items has them all."""
 
-    def __init__(self, nodes: list[Node], params: list, names: dict[str, str] | None = None) -> None:
+    def __init__(
+        self, nodes: list[Node], params: list, names: dict[str, str] | None = None
+    ) -> None:
         super().__init__()
         self.items = Table(columns=EVENT_COLUMNS)
         self._names = names or {}
@@ -673,11 +676,19 @@ class Capture(_Stream):
                     continue
                 raise
             self.node = node.name
+            # Only whole blocks go to the file, so readers never see a cut one.
+            buf, pcapng = b"", None
             with self._keep(resp), open(self.path, "wb") as f:
                 while chunk := resp.read1(65536):
-                    f.write(chunk)
-                    f.flush()
-                    self.bytes += len(chunk)
+                    buf += chunk
+                    if pcapng is None and len(buf) >= 4:
+                        pcapng = buf[:4] == b"\x0a\x0d\x0d\x0a"
+                    n = _whole_blocks(buf, pcapng, start=self.bytes == 0)
+                    if n:
+                        f.write(buf[:n])
+                        f.flush()
+                        self.bytes += n
+                        buf = buf[n:]
             return
         raise TeletapError(f"no pod matching {self.pod!r} on any node")
 
@@ -690,224 +701,36 @@ class Capture(_Stream):
         self._stop()
         return self
 
-    def packets(self) -> Table:
-        return read_pcap(self.path)
-
-    def stats(self) -> dict | None:
-        return _last_isb(self.path)
-
     def __repr__(self) -> str:
         state = "running" if self.running else "done"
         err = f" errors={self.errors}" if self.errors else ""
-        st = self.stats()
-        if st and (st["kernel_drops"] or st["user_drops"]):
-            err += f", drops kernel={st['kernel_drops']} user={st['user_drops']}"
         where = f"{self.pod} on {self.node or '?'} -> {self.path}"
         return f"<Capture {where}: {state}, {self.bytes} bytes{err}>"
 
 
-PACKET_COLUMNS: tuple[Column, ...] = (
-    ("TIME", "time"), ("DIR", "dir"), ("SRC", "src"), ("DST", "dst"), ("SRC_NAME", "src_name"),
-    ("DST_NAME", "dst_name"), ("PROTO", "proto"), ("FLAGS", "flags"), ("LEN", "len"),
-    ("INFO", "info"),
-)  # fmt: skip
+def _whole_blocks(buf: bytes, pcapng: bool | None, start: bool) -> int:
+    """Return the length of the whole blocks (pcapng) or records (pcap) at the start of buf.
 
-_SHB_TYPE = b"\x0a\x0d\x0d\x0a"
-_TCP_FLAGS = ((0x02, "S"), (0x10, "."), (0x08, "P"), (0x01, "F"), (0x04, "R"))
-
-
-def read_pcap(path: str) -> Table:
-    """Read a pcapng or pcap file into a Table of packets, leaving out a partial last one."""
-    with open(path, "rb") as f:
-        data = f.read()
-    names: dict[str, str] = {}
-    packets = _pcapng_packets(data, names) if data[:4] == _SHB_TYPE else _pcap_packets(data)
-    rows = []
-    for ns, direction, pkt, length, comments in packets:
-        sec, frac = divmod(ns, 1_000_000_000)
-        row = {"time": _time.strftime("%H:%M:%S", _time.gmtime(sec)) + f".{frac:09d}",
-               "dir": direction, "src": "", "dst": "", "src_name": None, "dst_name": None,
-               "proto": "", "flags": "", "len": length, "info": "; ".join(comments)}  # fmt: skip
-        if isinstance(pkt, dict):
-            row.update(proto="event", info=pkt.get("MESSAGE", ""), len=None)
-            for k in ("src", "dst"):
-                row[k] = pkt.get(f"TELETAP_{k.upper()}", "")
-                row[f"{k}_name"] = names.get(_host(row[k]))
+    buf starts at a block boundary, and at the start of the stream if start. teletap writes
+    little-endian files."""
+    if pcapng is None:
+        return 0
+    off = 24 if start and not pcapng else 0
+    if len(buf) < off:
+        return 0
+    while True:
+        if pcapng and off + 8 <= len(buf):
+            n = _struct.unpack_from("<I", buf, off + 4)[0]
+        elif not pcapng and off + 16 <= len(buf):
+            n = 16 + _struct.unpack_from("<I", buf, off + 8)[0]
         else:
-            _decode(pkt, row, names)
-        rows.append(row)
-    return Table(rows, PACKET_COLUMNS)
+            return off
+        if n < 12 or off + n > len(buf):
+            return off
+        off += n
 
 
-def _host(addr: str) -> str:
-    if addr.startswith("["):
-        return addr[1:].partition("]")[0]
-    return addr.rpartition(":")[0] if addr.count(":") == 1 else addr
-
-
-def _pcap_packets(data: bytes) -> Iterator[tuple[int, str, bytes, int, list[str]]]:
-    off = 24
-    while off + 16 <= len(data):
-        sec, usec, caplen, length = _struct.unpack_from("<IIII", data, off)
-        pkt = data[off + 16 : off + 16 + caplen]
-        if len(pkt) < caplen:
-            return
-        off += 16 + caplen
-        yield sec * 1_000_000_000 + usec * 1000, "", pkt, length, []
-
-
-def _pcapng_packets(
-    data: bytes, names: dict[str, str]
-) -> Iterator[tuple[int, str, bytes | dict[str, str], int, list[str]]]:
-    bo, off, tsresol = "<", 0, []
-    while off + 12 <= len(data):
-        if data[off : off + 4] == _SHB_TYPE:
-            bo = "<" if data[off + 8 : off + 12] == b"\x4d\x3c\x2b\x1a" else ">"
-            tsresol = []
-        btype, blen = _struct.unpack_from(bo + "II", data, off)
-        if blen < 12 or off + blen > len(data):
-            return
-        body = data[off + 8 : off + blen - 4]
-        off += blen
-        if btype == 1:
-            opts = _pcapng_options(body[8:], bo)
-            tsresol.append(_tsresol(opts.get(9, [b"\x06"])[0]))
-        elif btype == 4:
-            _nrb_names(body, bo, names)
-        elif btype == 6 and len(body) >= 20:
-            ifc, hi, lo, caplen, length = _struct.unpack_from(bo + "IIIII", body)
-            pkt = body[20 : 20 + caplen]
-            opts = _pcapng_options(body[20 + (caplen + 3) // 4 * 4 :], bo)
-            direction = ""
-            if 2 in opts and len(opts[2][0]) >= 4:
-                flags = _struct.unpack_from(bo + "I", opts[2][0])[0]
-                direction = {1: "in", 2: "out"}.get(flags & 3, "")
-            units = tsresol[ifc] if ifc < len(tsresol) else 1_000_000
-            comments = [c.decode(errors="replace") for c in opts.get(1, [])]
-            yield ((hi << 32 | lo) * 1_000_000_000 // units, direction, pkt, length, comments)
-        elif btype == 9:
-            fields = _journal_fields(body)
-            usec = int(fields.get("__REALTIME_TIMESTAMP", "0") or 0)
-            yield usec * 1000, "", fields, 0, []
-
-
-def _journal_fields(body: bytes) -> dict[str, str]:
-    fields, off = {}, 0
-    body = body.rstrip(b"\0")
-    while off < len(body):
-        end = body.find(b"\n", off)
-        if end < 0:
-            end = len(body)
-        line = body[off:end]
-        if b"=" in line:
-            name, _, value = line.partition(b"=")
-            off = end + 1
-        else:
-            name, n = line, _struct.unpack_from("<Q", body, end + 1)[0]
-            value, off = body[end + 9 : end + 9 + n], end + 10 + n
-        fields[name.decode(errors="replace")] = value.decode(errors="replace")
-    return fields
-
-
-def _nrb_names(body: bytes, bo: str, names: dict[str, str]) -> None:
-    for typ, values in _pcapng_options(body, bo).items():
-        if typ not in (1, 2):
-            continue
-        family, n = (_socket.AF_INET, 4) if typ == 1 else (_socket.AF_INET6, 16)
-        for v in values:
-            if len(v) <= n:
-                continue
-            name = v[n:].split(b"\0")[0].decode(errors="replace")
-            parts = name.rsplit(".", 2)
-            if len(parts) == 3 and parts[2] in ("pod", "svc"):
-                name = f"{parts[1]}/{parts[0]}"
-            names[_socket.inet_ntop(family, v[:n])] = name
-
-
-_ISB_COUNTERS = {4: "received", 7: "kernel_drops", 6: "matched", 8: "written"}
-
-
-def _last_isb(path: str) -> dict | None:
-    try:
-        f = open(path, "rb")  # noqa: SIM115
-    except FileNotFoundError:
-        return None
-    with f:
-        bo, body = "<", None
-        while len(head := f.read(12)) == 12:
-            if head[:4] == _SHB_TYPE:
-                bo = "<" if head[8:12] == b"\x4d\x3c\x2b\x1a" else ">"
-            elif f.tell() == 12:
-                return None
-            btype, blen = _struct.unpack_from(bo + "II", head)
-            if blen < 12 or blen % 4:
-                break
-            if btype != 5:
-                f.seek(blen - 12, 1)
-                continue
-            rest = f.read(blen - 12)
-            if len(rest) < blen - 12:
-                break
-            body = (head + rest)[8 : blen - 4]
-    if body is None:
-        return None
-    opts = _pcapng_options(body[12:], bo)
-    st = {name: _struct.unpack(bo + "Q", opts[code][0])[0] if code in opts else 0
-          for code, name in _ISB_COUNTERS.items()}  # fmt: skip
-    st["user_drops"] = max(st["matched"] - st["written"], 0)
-    st["comments"] = [c.decode(errors="replace") for c in opts.get(1, [])]
-    return st
-
-
-def _pcapng_options(b: bytes, bo: str) -> dict[int, list[bytes]]:
-    opts: dict[int, list[bytes]] = {}
-    off = 0
-    while off + 4 <= len(b):
-        code, n = _struct.unpack_from(bo + "HH", b, off)
-        if code == 0:
-            break
-        opts.setdefault(code, []).append(b[off + 4 : off + 4 + n])
-        off += 4 + (n + 3) // 4 * 4
-    return opts
-
-
-def _tsresol(v: bytes) -> int:
-    n = v[0] if v else 6
-    return 2 ** (n & 0x7F) if n & 0x80 else 10**n
-
-
-def _decode(pkt: bytes, row: dict, names: dict[str, str]) -> None:
-    if len(pkt) < 14:
-        return
-    etype, off = _struct.unpack_from("!H", pkt, 12)[0], 14
-    while etype in (0x8100, 0x88A8) and len(pkt) >= off + 4:
-        etype, off = _struct.unpack_from("!H", pkt, off + 2)[0], off + 4
-    ip = pkt[off:]
-    if etype == 0x0800 and len(ip) >= 20:
-        proto, hl = ip[9], (ip[0] & 0x0F) * 4
-        src, dst, l4 = _socket.inet_ntop(_socket.AF_INET, ip[12:16]), _socket.inet_ntop(
-            _socket.AF_INET, ip[16:20]), ip[hl:]  # fmt: skip
-    elif etype == 0x86DD and len(ip) >= 40:
-        proto, l4 = ip[6], ip[40:]
-        src, dst = _socket.inet_ntop(_socket.AF_INET6, ip[8:24]), _socket.inet_ntop(
-            _socket.AF_INET6, ip[24:40])  # fmt: skip
-    else:
-        row["proto"] = f"0x{etype:04x}"
-        return
-    row["src_name"], row["dst_name"] = names.get(src), names.get(dst)
-    if etype == 0x86DD:
-        src, dst = f"[{src}]", f"[{dst}]"
-    names = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmp6"}
-    row["proto"] = names.get(proto, str(proto))
-    if proto in (6, 17) and len(l4) >= 4:
-        sp, dp = _struct.unpack_from("!HH", l4)
-        src, dst = f"{src}:{sp}", f"{dst}:{dp}"
-        if proto == 6 and len(l4) >= 14:
-            row["flags"] = "".join(c for bit, c in _TCP_FLAGS if l4[13] & bit)
-    row["src"], row["dst"] = src, dst
-
-
-_API = (Teletap, fault_spec, Fault, Events, Capture, Table, read_pcap, TeletapError)
+_API = (Teletap, fault_spec, Fault, Events, Capture, Table, TeletapError)
 
 
 def _summary(obj: Any) -> str:

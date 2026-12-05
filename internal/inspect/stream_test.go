@@ -375,13 +375,13 @@ func TestStreamNames(t *testing.T) {
 				}
 			}
 		default:
-			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB"}[b.typ])
+			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB", 9: "SJE"}[b.typ])
 		}
 	}
 	want := []string{
 		"SHB", "IDB", `NRB 10.0.0.1="a.demo.pod\x00"`, `NRB fd00::1="a.demo.pod\x00"`,
 		`NRB 10.0.0.2="b.demo.pod\x00"`, "EPB", "EPB", "EPB", "EPB",
-		`NRB fd00::3="echo.demo.svc\x00"`, "EPB", "ISB",
+		`NRB fd00::3="echo.demo.svc\x00"`, "EPB", "SJE", "ISB",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("blocks\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -551,6 +551,9 @@ func TestStreamNotes(t *testing.T) {
 		switch b.typ {
 		case 9:
 			body := strings.TrimRight(string(b.body), "\x00")
+			if strings.Contains(body, "TELETAP_EVENT_NAME=capture.stop\n") {
+				body = "capture.stop"
+			}
 			got = append(got, strings.ReplaceAll(body, "\n", "|"))
 		default:
 			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB"}[b.typ])
@@ -561,7 +564,7 @@ func TestStreamNotes(t *testing.T) {
 		"__REALTIME_TIMESTAMP=1000002|MESSAGE=fault slow installed: netem delay 50ms; egress|TELETAP_TYPE=fault|",
 		"EPB",
 		"__REALTIME_TIMESTAMP=1000002|MESSAGE=TCP retransmit 10.0.0.1:1234 -> 10.0.0.2:80|",
-		"EPB", "EPB", "ISB",
+		"EPB", "EPB", "capture.stop", "ISB",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("blocks\n%q\nwant\n%q", got, want)

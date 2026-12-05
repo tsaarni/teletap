@@ -75,20 +75,23 @@ func TestEventNote(t *testing.T) {
 		{trace.Event{Type: "connect", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 40000},
 			Dst: &netinfo.Addr{IP: "10.0.0.2", Port: 80}, State: "ESTABLISHED", ConnectMs: 1.234},
 			"TCP connected 10.0.0.1:40000 -> 10.0.0.2:80 in 1.2 ms",
-			"TYPE=connect PROTO=tcp SRC=10.0.0.1:40000 DST=10.0.0.2:80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
-				"STATE=ESTABLISHED CONNECT_MS=1.234"},
+			"EVENT_NAME=tcp.connect NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=40000 " +
+				"DESTINATION_ADDRESS=10.0.0.2 DESTINATION_PORT=80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
+				"TCP_STATE=ESTABLISHED DURATION_MS=1.234"},
 		{trace.Event{Type: "state", Proto: "tcp", Src: &netinfo.Addr{IP: "fd00::1", Port: 80},
 			Dst: &netinfo.Addr{IP: "fd00::2", Port: 5000}, State: "CLOSE_WAIT", OldState: "ESTABLISHED"},
 			"TCP state [fd00::1]:80 -> [fd00::2]:5000: ESTABLISHED -> CLOSE_WAIT",
-			"TYPE=state PROTO=tcp SRC=[fd00::1]:80 DST=[fd00::2]:5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
-				"STATE=CLOSE_WAIT OLD_STATE=ESTABLISHED"},
+			"EVENT_NAME=tcp.state NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=fd00::1 SOURCE_PORT=80 " +
+				"DESTINATION_ADDRESS=fd00::2 DESTINATION_PORT=5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
+				"TCP_STATE=CLOSE_WAIT TCP_OLD_STATE=ESTABLISHED"},
 		{trace.Event{Type: "drop", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.2", Port: 80},
 			Dst: &netinfo.Addr{IP: "10.0.0.1"}, Reason: "NO_SOCKET"},
 			"kernel drop TCP 10.0.0.2:80 -> 10.0.0.1: NO_SOCKET (no socket for the port)",
-			"TYPE=drop PROTO=tcp SRC=10.0.0.2:80 DST=10.0.0.1 REASON=NO_SOCKET"},
+			"EVENT_NAME=skb.drop NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.2 SOURCE_PORT=80 " +
+				"DESTINATION_ADDRESS=10.0.0.1 DROP_REASON=NO_SOCKET"},
 		{trace.Event{Type: "retransmit", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 1}},
 			"TCP retransmit 10.0.0.1:1 -> *",
-			"TYPE=retransmit PROTO=tcp SRC=10.0.0.1:1 DST=*"},
+			"EVENT_NAME=tcp.retransmit NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=1"},
 	} {
 		tc.e.Time = ts
 		n := eventNote(&tc.e)
@@ -120,7 +123,7 @@ func TestFaultNotes(t *testing.T) {
 	}
 
 	n := faultNote(ts, "active", fs[0], "demo/a")
-	want := "TYPE=fault\nFAULT=slow\nCHANGE=active\n" +
+	want := "EVENT_NAME=fault.active\nFAULT_NAME=slow\n" +
 		`FAULT_SPEC={"name":"slow","action":{"netem":{"delay_ms":100,"loss_pct":5}}}`
 	if n.Message != "injected fault slow active: netem delay 100ms loss 5%; egress; installed egress eth0" ||
 		fields(n) != want || !n.Time.Equal(ts) || n.Proto != "" {
@@ -137,7 +140,7 @@ func TestFaultNotes(t *testing.T) {
 
 	for kind, counters := range map[string]bool{"installed": false, "updated": false, "removed": true, "expired": true} {
 		n := faultChangeNote(fault.Change{Time: ts, Kind: kind, Fault: fs[0]}, "demo/a")
-		if strings.Contains(fields(n), "FAULT_COUNTERS={\"matched\":7,") != counters || !strings.Contains(fields(n), "CHANGE="+kind) {
+		if strings.Contains(fields(n), "FAULT_COUNTERS={\"matched\":7,") != counters || !strings.Contains(fields(n), "EVENT_NAME=fault."+kind) {
 			t.Errorf("%s: %s", kind, fields(n))
 		}
 	}
@@ -150,7 +153,7 @@ func TestFaultNotes(t *testing.T) {
 		"injected fault slow: matched (all pods) 7, netem egress eth0 sent 5",
 		"injected fault finish (added during capture): no change",
 	} {
-		if notes[i].Message != want || !strings.Contains(fields(notes[i]), "CHANGE=counters") ||
+		if notes[i].Message != want || !strings.Contains(fields(notes[i]), "EVENT_NAME=fault.counters") ||
 			!strings.Contains(fields(notes[i]), "FAULT_COUNTERS={") {
 			t.Errorf("counters %d: %q\n%s", i, notes[i].Message, fields(notes[i]))
 		}
