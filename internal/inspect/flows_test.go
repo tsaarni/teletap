@@ -60,8 +60,7 @@ func testNAT(nat *fakeNAT) Annotator {
 
 // testComments returns the comments the tracker makes for packet p.
 func (t *tracker) testComments(p *packet) []string {
-	_, c := t.packet(p)
-	return c
+	return t.packet(p).comments
 }
 
 // TestFlowNAT: a NAT lookup only for flows with a ClusterIP end, on the
@@ -216,7 +215,7 @@ func TestTrackerNames(t *testing.T) {
 		v4(ipv4(icmp4, clusterIP, podIP, 0, icmp(0, 0, nil))),
 		v4(ipv4(udp, podIP, "224.0.0.251", 0, ports(5353, 5353))),
 	} {
-		names, _ := tr.packet(flowPkt(f, true))
+		names := tr.packet(flowPkt(f, true)).names
 		for _, r := range names {
 			got = append(got, r.Addr.String()+"="+r.Name)
 		}
@@ -231,7 +230,7 @@ func TestTrackerNames(t *testing.T) {
 		tr.addrs[netip.AddrFrom4([4]byte{192, 0, byte(i >> 8), byte(i)})] = true
 	}
 	lookups = nil
-	if names, _ := tr.packet(flowPkt(tcp4(podIP, "10.244.2.2", 1, 2), true)); names != nil || lookups != nil {
+	if names := tr.packet(flowPkt(tcp4(podIP, "10.244.2.2", 1, 2), true)).names; names != nil || lookups != nil {
 		t.Errorf("at the cap: %v, lookups %q", names, lookups)
 	}
 }

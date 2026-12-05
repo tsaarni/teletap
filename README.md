@@ -83,6 +83,7 @@ Besides the packets, the file records:
 | Between packets | TCP events (eBPF) | `TCP retransmit 10.244.1.5:40000 -> 10.96.0.20:80 (ESTABLISHED)` |
 | | kernel drops, with reason | `kernel drop TCP …: QDISC_DROP (netem loss or full queue)` |
 | | injected-fault changes | `injected fault slow installed: …` |
+| Before the packets needing them (`tls_keys=true`) | TLS session keys of the handshakes in the capture, from the app's `SSLKEYLOGFILE`: Wireshark decrypts without setup | `SERVER_HANDSHAKE_TRAFFIC_SECRET …` |
 | Final statistics | stop reason and counter changes | `injected fault slow: matched 188, …, netem egress eth0 dropped 22` |
 
 Events are pcapng systemd journal entries; Wireshark shows them as rows in the packet list. The Wireshark plugin [wireshark/teletap.lua](wireshark/teletap.lua) turns the events and comments into `teletap.*` fields you can filter on; copy it to your Lua plugins folder (Help → About Wireshark → Folders).

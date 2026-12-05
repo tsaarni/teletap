@@ -158,7 +158,7 @@ func readNg(t *testing.T, b []byte) []ngBlock {
 			fixed = 20 + (int(binary.LittleEndian.Uint32(body[12:]))+3)/4*4
 		}
 		blk := ngBlock{typ: typ, opts: map[uint16][][]byte{}}
-		if typ == 9 { // no options
+		if typ == 9 || typ == 10 { // no options
 			blk.body, body = body, nil
 		}
 		for o := body[fixed:]; len(o) >= 4; {

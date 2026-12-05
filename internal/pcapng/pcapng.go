@@ -19,7 +19,12 @@ const (
 	blockEPB = 0x00000006
 	blockISB = 0x00000005
 	blockSJE = 0x00000009 // systemd Journal Export Block
+	blockDSB = 0x0000000A // Decryption Secrets Block
 )
+
+// SecretsTLSKeyLog is the Decryption Secrets Block type of TLS key log
+// (SSLKEYLOGFILE) lines.
+const SecretsTLSKeyLog = 0x544c534b
 
 // Option codes. Codes are per block type, so they overlap.
 const (
@@ -210,6 +215,16 @@ func (w *Writer) Journal(ts time.Time, fields ...Field) error {
 		b = append(b, f.Value+"\n"...)
 	}
 	return w.finish(pad(b), nil)
+}
+
+// Secrets writes a Decryption Secrets Block: secrets of type typ, e.g. TLS
+// key log lines (SecretsTLSKeyLog). Readers use them for the packets after
+// the block.
+func (w *Writer) Secrets(typ uint32, data []byte) error {
+	b := w.start(blockDSB)
+	b = binary.LittleEndian.AppendUint32(b, typ)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(data)))
+	return w.finish(pad(append(b, data...)), nil)
 }
 
 // appendTimestamp appends ts in nanoseconds as two 32-bit words, high then

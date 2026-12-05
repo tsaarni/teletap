@@ -18,12 +18,13 @@ import (
 // Annotator adds context to a pcapng capture. Nil fields are unused. They are
 // called from the writer goroutine, except Events, which runs in its own.
 type Annotator struct {
-	Start  func() []string                              // SHB comments
-	Flow   func(f Flow) (comments []string, retry bool) // first packet of a new TCP/UDP flow; retry: call once more on the flow's next packet
-	Name   func(netip.Addr) (string, bool)              // NRB, once per new address
-	Events func(ctx context.Context, out chan<- Note)   // journal entries, until ctx is done
-	End    func() []string                              // final ISB comments
-	Close  func()                                       // after Events returned; also on early failure
+	Start   func() []string                              // SHB comments
+	Flow    func(f Flow) (comments []string, retry bool) // first packet of a new TCP/UDP flow; retry: call once more on the flow's next packet
+	Name    func(netip.Addr) (string, bool)              // NRB, once per new address
+	Secrets func(f Flow, payload []byte) []byte          // each TCP packet with payload: TLS key log lines to write (DSB) before it
+	Events  func(ctx context.Context, out chan<- Note)   // journal entries, until ctx is done
+	End     func() []string                              // final ISB comments
+	Close   func()                                       // after Events returned; also on early failure
 }
 
 // Flow is a TCP or UDP packet's flow, in the packet's direction.
@@ -35,7 +36,7 @@ type Flow struct {
 
 // Process is the owner of a socket.
 type Process struct {
-	PID       int // in the node's PID namespace
+	PID       int // in teletap's PID namespace (the node's, with hostPID)
 	Comm      string
 	Container string // "" if unknown
 }
@@ -72,12 +73,21 @@ func newFlowKey(proto uint8, src, dst netip.AddrPort) flowKey {
 }
 
 // tracker follows a capture's addresses and flows for the annotators: names
-// for new addresses, comments for new flows. Only the writer uses it.
+// for new addresses, comments for new flows, secrets for TCP payloads. Only
+// the writer uses it.
 type tracker struct {
-	names []func(netip.Addr) (string, bool)
-	flow  []func(Flow) ([]string, bool) // at most 64: one bit each in flows
-	addrs map[netip.Addr]bool           // looked up (found or not), and the pod's own
-	flows map[flowKey]uint64            // per flow, bit i: flow[i] is due a retry
+	names   []func(netip.Addr) (string, bool)
+	flow    []func(Flow) ([]string, bool) // at most 64: one bit each in flows
+	secrets []func(Flow, []byte) []byte
+	addrs   map[netip.Addr]bool // looked up (found or not), and the pod's own
+	flows   map[flowKey]uint64  // per flow, bit i: flow[i] is due a retry
+}
+
+// annotations are what the tracker adds around a packet.
+type annotations struct {
+	names    []pcapng.NameRecord // NRB before it
+	secrets  []byte              // TLS key log DSB before it
+	comments []string            // its comments
 }
 
 func newTracker(as []Annotator, own []netip.Addr) *tracker {
@@ -89,6 +99,9 @@ func newTracker(as []Annotator, own []netip.Addr) *tracker {
 		if a.Flow != nil && len(t.flow) < 64 {
 			t.flow = append(t.flow, a.Flow)
 		}
+		if a.Secrets != nil {
+			t.secrets = append(t.secrets, a.Secrets)
+		}
 	}
 	for _, a := range own {
 		t.addrs[a] = true
@@ -96,34 +109,67 @@ func newTracker(as []Annotator, own []netip.Addr) *tracker {
 	return t
 }
 
-// packet returns the names of p's addresses new to the capture (outer source
-// and destination) and p's comments: the Flow annotators' on the first packet
-// of a TCP or UDP flow, and on the next one for those due a retry. Non-first
-// IPv4 fragments have no ports and no comments.
-func (t *tracker) packet(p *packet) ([]pcapng.NameRecord, []string) {
+// packet returns p's annotations: the names of its addresses new to the
+// capture (outer source and destination); its comments: the Flow annotators'
+// on the first packet of a TCP or UDP flow, and on the next one for those due
+// a retry; and the Secrets annotators' secrets for a TCP payload. Non-first
+// IPv4 fragments have no ports, comments or secrets.
+func (t *tracker) packet(p *packet) annotations {
+	var a annotations
 	v6, ip, ok := ipPacket(p.data)
 	if !ok {
-		return nil, nil
+		return a
 	}
 	s, d, proto, l4, ok := parseIP(v6, ip)
 	if !ok {
-		return nil, nil
+		return a
 	}
 	src, _ := netip.AddrFromSlice(s)
 	dst, _ := netip.AddrFromSlice(d)
 	src, dst = src.Unmap(), dst.Unmap()
-	names := t.name(src, nil)
-	names = t.name(dst, names)
+	a.names = t.name(src, nil)
+	a.names = t.name(dst, a.names)
 	if proto != unix.IPPROTO_TCP && proto != unix.IPPROTO_UDP || len(l4) < 4 ||
 		!v6 && binary.BigEndian.Uint16(ip[6:])&0x1fff != 0 {
-		return names, nil
+		return a
 	}
-	return names, t.comments(Flow{
+	f := Flow{
 		Proto: proto,
 		Src:   netip.AddrPortFrom(src, binary.BigEndian.Uint16(l4[0:])),
 		Dst:   netip.AddrPortFrom(dst, binary.BigEndian.Uint16(l4[2:])),
 		Out:   p.pkttype == unix.PACKET_OUTGOING,
-	})
+	}
+	a.comments = t.comments(f)
+	if proto == unix.IPPROTO_TCP && len(t.secrets) > 0 {
+		if payload := tcpPayload(v6, ip, l4); len(payload) > 0 {
+			for _, fn := range t.secrets {
+				a.secrets = append(a.secrets, fn(f, payload)...)
+			}
+		}
+	}
+	return a
+}
+
+// tcpPayload returns the payload of the TCP segment l4 in IP packet ip, as
+// captured: without Ethernet padding, as far as the IP length tells (0 in
+// GSO frames over 64 KB).
+func tcpPayload(v6 bool, ip, l4 []byte) []byte {
+	if len(l4) < 20 {
+		return nil
+	}
+	end := int(binary.BigEndian.Uint16(ip[2:])) // IPv4 total length
+	if v6 {
+		end = 40 + int(binary.BigEndian.Uint16(ip[4:])) // IPv6 header + payload length
+	}
+	hdr := len(ip) - len(l4)
+	if end > hdr && end < len(ip) {
+		l4 = l4[:end-hdr]
+	}
+	off := int(l4[12]>>4) * 4
+	if off < 20 || off > len(l4) {
+		return nil
+	}
+	return l4[off:]
 }
 
 // name appends the name of a, if new and found, to recs. Each address is

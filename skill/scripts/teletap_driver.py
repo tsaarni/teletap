@@ -634,16 +634,20 @@ class Teletap:
 
     def pcap(self, pod: str, path: str, peers: Any = None, ports: Any = None,
              proto: str | None = None, duration: float = 60, count: int | None = None,
-             format: str = "pcapng", snaplen: int | None = None) -> Capture:  # fmt: skip
+             format: str = "pcapng", snaplen: int | None = None,
+             tls_keys: bool = False) -> Capture:  # fmt: skip
         """Capture one pod's eth0 into a pcapng (or format="pcap") file in the background.
 
         peers, ports, proto filter (either end). snaplen keeps that many bytes per packet
         (128: headers only). Stops after duration seconds (0 = no limit), count packets,
         or cap.stop(). pcapng records the direction of each packet, kernel timestamps (ns)
-        and the pod, node and request as comments.
+        and the pod, node and request as comments. tls_keys=True (pcapng only) embeds the
+        TLS keys of the handshakes in the capture, from the app's SSLKEYLOGFILE, so
+        Wireshark decrypts them: the file then holds secrets.
         """
         params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration=duration,
-                         count=count, format=format, snaplen=snaplen)  # fmt: skip
+                         count=count, format=format, snaplen=snaplen,
+                         tls_keys="true" if tls_keys else None)  # fmt: skip
         return Capture(self.nodes, pod, path, params)
 
 

@@ -158,6 +158,19 @@ func TestJournal(t *testing.T) {
 		40000000`))
 }
 
+func TestSecrets(t *testing.T) {
+	var buf bytes.Buffer
+	if err := NewWriter(&buf).Secrets(SecretsTLSKeyLog, []byte("CLIENT_RANDOM a b\n")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, buf.Bytes(), unhex(t, `
+		0a000000 28000000  // type 10, length 40
+		4b534c54 12000000  // TLSK, 18 bytes
+		434c49454e545f52414e444f4d206120620a  // CLIENT_RANDOM a b\n
+		0000  // padding
+		28000000`))
+}
+
 func TestOptionPadding(t *testing.T) {
 	for n := range 9 {
 		b := appendOptions(nil, []Option{{1, bytes.Repeat([]byte{'x'}, n)}})

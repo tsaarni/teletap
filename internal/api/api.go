@@ -221,9 +221,21 @@ func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
 // pcap streams a pcapng (format=pcap: legacy pcap) of one pod's eth0.
 // pod=SELECTOR must match exactly one pod on this node, 404 if none, as it may
 // be on another node. peers, ports and proto filter the packets. count=N stops
-// after N packets, snaplen=N keeps N bytes per packet.
+// after N packets, snaplen=N keeps N bytes per packet. tls_keys=true (pcapng
+// only) adds the TLS keys of the handshakes in the capture.
 func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	format, err := inspect.ParseFormat(q.Get("format"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	opts := inspect.StreamOptions{Format: format, Snaplen: inspect.MaxSnaplen}
+	tlsKeys, err := tlsKeysParam(q.Get("tls_keys"), format)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	pod, err := s.Pods.One(r.Context(), q.Get("pod"))
 	if err != nil {
 		code := 400
@@ -240,11 +252,6 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	}
 	flt, err := inspect.NewFilter(mt, q.Get("proto"))
 	if err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	opts := inspect.StreamOptions{Snaplen: inspect.MaxSnaplen}
-	if opts.Format, err = inspect.ParseFormat(q.Get("format")); err != nil {
 		writeErr(w, 400, err)
 		return
 	}
@@ -270,7 +277,7 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	defer c.Close()
 	if opts.Format == inspect.FormatPcapng {
 		opts.Node, opts.Version, opts.Request = s.Pods.Node, s.Version, queryText(r.URL.RawQuery)
-		opts.Annotators = s.annotators(ctx, pod)
+		opts.Annotators = s.annotators(ctx, pod, tlsKeys)
 	}
 	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
 	w.Header().Set("Content-Type", opts.Format.ContentType())
@@ -285,9 +292,25 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tlsKeysParam parses tls_keys, which needs pcapng.
+func tlsKeysParam(v string, f inspect.Format) (bool, error) {
+	if v == "" {
+		return false, nil
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid tls_keys %q", v)
+	}
+	if on && f != inspect.FormatPcapng {
+		return false, errors.New("tls_keys needs format=pcapng")
+	}
+	return on, nil
+}
+
 // annotators add the pod's faults, TCP events, peer names, Service NAT and
-// socket owners to a pcapng capture. The capture closes them.
-func (s *Server) annotators(ctx context.Context, pod *pods.Pod) []inspect.Annotator {
+// socket owners to a pcapng capture, and with tlsKeys the TLS keys of its
+// handshakes. The capture closes them.
+func (s *Server) annotators(ctx context.Context, pod *pods.Pod, tlsKeys bool) []inspect.Annotator {
 	ref := pod.Ref()
 	as := []inspect.Annotator{
 		s.faultAnnotator(ref),
@@ -295,10 +318,25 @@ func (s *Server) annotators(ctx context.Context, pod *pods.Pod) []inspect.Annota
 		{Name: s.Pods.NameOf},
 		inspect.NAT(s.Pods.IsClusterIP, s.Pods.NameOf), // its comments before the process
 	}
-	if owner := s.flowOwner(ctx, pod); owner != nil {
+	owner, why := s.flowOwner(ctx, pod)
+	if owner != nil {
 		as = append(as, processComments(owner))
 	}
+	if tlsKeys {
+		as = append(as, tlsKeysAnnotator(owner, why))
+	}
 	return as
+}
+
+// tlsKeysAnnotator adds the TLS keys of the capture's handshakes, found
+// through the sockets' owners, or tells why there are none.
+func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), why string) inspect.Annotator {
+	if owner == nil {
+		return inspect.Annotator{Start: func() []string {
+			return []string{"TLS keys: none in this capture, the sockets' owning processes are unknown: " + why}
+		}}
+	}
+	return inspect.TLSKeys(owner)
 }
 
 // faultChangesNote tells where the fault changes are.
@@ -415,17 +453,22 @@ func processComments(owner func(proto uint8, local, remote netip.AddrPort) (insp
 
 // flowOwner returns the lookup of the pod's process owning a flow's socket:
 // the one connected to remote, or else the one listening or bound on local's
-// port. From the tracer, with the container named by its cgroup. nil without
-// tracing or owners, or for a hostNetwork pod.
+// port. From the tracer, with the container named by its cgroup. nil, and
+// why, without tracing or owners, or for a hostNetwork pod.
 func (s *Server) flowOwner(
 	ctx context.Context, pod *pods.Pod,
-) func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
-	if s.Tracer == nil || !s.Tracer.Owners() || pod.HostNetwork {
-		return nil
+) (func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), string) {
+	switch {
+	case s.Tracer == nil:
+		return nil, "tracing is unavailable: " + s.TracingError
+	case !s.Tracer.Owners():
+		return nil, "socket owners are not traced on this node"
+	case pod.HostNetwork:
+		return nil, "not looked up for hostNetwork pods"
 	}
 	ns, err := trace.Netns(pod.PID)
 	if err != nil {
-		return nil
+		return nil, "the pod's network namespace is unknown: " + err.Error()
 	}
 	containers := func() pods.ContainerSet { return s.Pods.Containers(ctx, pod.Sandbox) }
 	names := pods.NewCgroupNames(pod.PID, containers)
@@ -435,7 +478,7 @@ func (s *Server) flowOwner(
 			return inspect.Process{}, false
 		}
 		return inspect.Process{PID: o.PID, Comm: o.Comm, Container: names.Name(o.CgroupID)}, true
-	}
+	}, ""
 }
 
 // eventNote is a TCP event as a note, e.g. MESSAGE "TCP connected

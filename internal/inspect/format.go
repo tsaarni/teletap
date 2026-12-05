@@ -112,9 +112,14 @@ func (e *pcapngEncoder) ownNames(own []netip.Addr) error {
 }
 
 func (e *pcapngEncoder) packet(p *packet) error {
-	names, comments := e.track.packet(p)
-	if len(names) > 0 {
-		if err := e.w.Names(names...); err != nil {
+	a := e.track.packet(p)
+	if len(a.names) > 0 {
+		if err := e.w.Names(a.names...); err != nil {
+			return err
+		}
+	}
+	if len(a.secrets) > 0 {
+		if err := e.w.Secrets(pcapng.SecretsTLSKeyLog, a.secrets); err != nil {
 			return err
 		}
 	}
@@ -122,7 +127,7 @@ func (e *pcapngEncoder) packet(p *packet) error {
 	if p.drops > 0 {
 		opts = append(opts, pcapng.Uint64(pcapng.EpbDropCount, p.drops))
 	}
-	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, appendComments(opts, comments)...)
+	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, appendComments(opts, a.comments)...)
 }
 
 // note writes n as a systemd journal entry: MESSAGE, then n's fields.

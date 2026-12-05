@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
@@ -176,5 +177,37 @@ func TestProcessComments(t *testing.T) {
 	want := "17 10.244.1.10:5353 10.96.0.10:53|6 10.244.1.10:40001 10.244.1.7:8080"
 	if strings.Join(queries, "|") != want {
 		t.Errorf("queries %q", queries)
+	}
+}
+
+// TestPcapTLSKeysParam: tls_keys needs pcapng, checked before the pod.
+func TestPcapTLSKeysParam(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"pod=a&format=pcap&tls_keys=true", "tls_keys needs format=pcapng"},
+		{"pod=a&tls_keys=yes", "invalid tls_keys"},
+	} {
+		rec := httptest.NewRecorder()
+		(&Server{}).pcap(rec, httptest.NewRequest("GET", "/pcap?"+tc.query, nil))
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Errorf("%s: %d %s", tc.query, rec.Code, rec.Body)
+		}
+	}
+	if on, err := tlsKeysParam("false", inspect.FormatPcap); on || err != nil {
+		t.Errorf("tls_keys=false with pcap: %v %v", on, err)
+	}
+}
+
+// TestTLSKeysUnavailable: without socket owners the capture says why it has
+// no keys.
+func TestTLSKeysUnavailable(t *testing.T) {
+	s := &Server{TracingError: "no BTF"}
+	owner, why := s.flowOwner(context.Background(), nil)
+	a := tlsKeysAnnotator(owner, why)
+	if a.Secrets != nil || strings.Join(a.Start(), "|") !=
+		"TLS keys: none in this capture, the sockets' owning processes are unknown: tracing is unavailable: no BTF" {
+		t.Errorf("%q", a.Start())
 	}
 }
