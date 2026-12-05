@@ -177,6 +177,29 @@ def _mib(v: Any) -> Any:
     return None if v is None else round(v / 2**20, 1)
 
 
+SAMPLE_COLUMNS: tuple[Column, ...] = (
+    ("TIME", lambda r: r["timestamp"][11:23]),
+) + STATS_COLUMNS
+SUMMARY_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "name"), ("SAMPLES", "samples"),
+    ("CPU_AVG", lambda r: _get(r, "cpu", "usage_cores", "avg")),
+    ("CPU_P95", lambda r: _get(r, "cpu", "usage_cores", "p95")),
+    ("CPU_MAX", lambda r: _get(r, "cpu", "usage_cores", "max")),
+    ("THROTTLED%", lambda r: _get(r, "cpu", "throttled_pct", "avg")),
+    ("MEM_MAX_MIB", lambda r: _mib(_get(r, "memory", "working_set_bytes", "max"))),
+    ("MEM%_MAX", lambda r: _get(r, "memory", "limit_utilization_pct", "max")),
+    ("OOM", lambda r: _get(r, "memory", "oom_kills", "delta")),
+    ("CPU_PSI%", lambda r: _get(r, "pressure", "cpu_some_pct", "avg")),
+    ("MEM_PSI%", lambda r: _get(r, "pressure", "memory_some_pct", "avg")),
+    ("RETRANS", lambda r: _get(r, "network", "retransmits", "delta")),
+    ("NODE", "node"),
+)  # fmt: skip
+COMPARE_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "container"), ("FIELD", "field"), ("BEFORE", "before"),
+    ("AFTER", "after"), ("CHANGE%", "change_pct"),
+)  # fmt: skip
+
+
 def _drops(drops: dict[str, int]) -> str:
     return ",".join(f"{k}={v}" for k, v in sorted(drops.items(), key=lambda kv: -kv[1]))
 
@@ -260,6 +283,130 @@ class Fault(dict):
     def __exit__(self, *exc: Any) -> None:
         if self._tt:
             self._tt.delete(self["name"])
+
+
+class Recording(dict):
+    """A recording on all nodes: its spec and per node its status. Deleted on exit as a context manager."""
+
+    _tt: Teletap | None = None
+
+    def __repr__(self) -> str:
+        spec = " ".join(
+            f"{k}={_json.dumps(v) if isinstance(v, (dict, list)) and k != 'pods' else _cell(v)}"
+            for k, v in self.items()
+            if k not in ("name", "created", "expires", "status")
+        )
+        lines = [f"recording {self['name']}: {spec}"]
+        for node, st in sorted(self.get("status", {}).items()):
+            if not st.get("pods") and not st.get("error"):
+                continue
+            parts = [f"pods {_cell(st.get('pods'))}", f"samples {st.get('samples', 0)}"]
+            if st.get("late"):
+                parts.append(f"late {st['late']}")
+            if st.get("crossed"):
+                parts.append(f"crossed {_cell(st['crossed'])}")
+            if st.get("error"):
+                parts.append(f"ERROR {st['error']}")
+            lines.append(f"  {node}: " + " | ".join(parts))
+        if len(lines) == 1:
+            lines.append("  (no matching pods)")
+        return "\n".join(lines)
+
+    def _query(self, path: str, last_s: float | None, from_: Any, to: Any, pods: Any,
+               containers: Any, fields: Any) -> list:  # fmt: skip
+        assert self._tt
+        params = _params(last_s=last_s, pods=pods, containers=containers, fields=fields,
+                         **{"from": _time_param(from_), "to": _time_param(to)})  # fmt: skip
+        url = "/recordings/" + _urlparse.quote(self["name"], safe="") + path
+        rows = []
+        for n, rs in self._tt._each("GET", url, params=params, missing_ok=True):
+            for p in rs:
+                for c in p["containers"]:
+                    row = {k: v for k, v in p.items() if k != "containers"}
+                    rows.append({**row, "node": n.name, **c})
+        return rows
+
+    def samples(self, last_s: float | None = None, from_: Any = None, to: Any = None,
+                pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
+        """Samples per container in time order, as stats() rows; window by last_s or from_/to (datetime or RFC 3339)."""
+        rows = self._query("/samples", last_s, from_, to, pods, containers, fields)
+        return Table(sorted(rows, key=lambda r: (r["timestamp"], r["pod"], r["name"])), SAMPLE_COLUMNS)
+
+    def summary(self, last_s: float | None = None, from_: Any = None, to: Any = None,
+                pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
+        """Per container over the window: gauges as {min, avg, max, p95, last}, cumulative fields as {delta}."""
+        rows = self._query("/summary", last_s, from_, to, pods, containers, fields)
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), SUMMARY_COLUMNS)
+
+    def refresh(self) -> Recording:
+        """The recording as it is now."""
+        assert self._tt
+        return self._tt.recording(self["name"])
+
+    def delete(self) -> Recording:
+        assert self._tt
+        return self._tt.delete_recording(self["name"])
+
+    def __enter__(self) -> Recording:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._tt:
+            with _contextlib.suppress(TeletapError):
+                self.delete()
+
+
+def compare(before: Table, after: Table, fields: Any = None) -> Table:
+    """Compare two summaries per container: gauges by avg, cumulative fields as a rate per second."""
+    def leaves(row: dict) -> dict[str, float]:
+        secs = max(_seconds(row["to"]) - _seconds(row["from"]), 1e-9)
+        out: dict[str, float] = {}
+
+        def walk(v: Any, path: str) -> None:
+            if isinstance(v, dict) and "avg" in v:
+                out[path] = v["avg"]
+            elif isinstance(v, dict) and "delta" in v:
+                out[path + "_per_s"] = round(v["delta"] / secs, 4)
+            elif isinstance(v, dict):
+                for k, x in v.items():
+                    walk(x, f"{path}.{k}" if path else k)
+
+        for k in ("cpu", "memory", "paging", "pressure", "pids", "disk", "network"):
+            walk(row.get(k), k)
+        return out
+
+    want = _as_list(fields)
+    old = {(r["pod"], r["name"]): leaves(r) for r in before}
+    rows = []
+    for r in after:
+        a = old.get((r["pod"], r["name"]))
+        if a is None:
+            continue
+        for field, v in leaves(r).items():
+            if field not in a or (want and not any(field.startswith(w) for w in want)):
+                continue
+            change = None if a[field] == 0 else round(100 * (v - a[field]) / abs(a[field]), 1)
+            if not want and (change is None or abs(change) < 10) and not (a[field] == 0 and v):
+                continue
+            rows.append({"pod": r["pod"], "container": r["name"], "field": field,
+                         "before": a[field], "after": v, "change_pct": change})  # fmt: skip
+    return Table(rows, COMPARE_COLUMNS)
+
+
+def _seconds(t: str) -> float:
+    import datetime as _dt
+
+    return _dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+
+
+def _time_param(t: Any) -> Any:
+    if t is None or isinstance(t, str):
+        return t
+    if isinstance(t, (int, float)):
+        import datetime as _dt
+
+        t = _dt.datetime.fromtimestamp(t, _dt.UTC)
+    return t.isoformat()
 
 
 class Faults(list):
@@ -403,11 +550,26 @@ class Teletap:
         for n in self.nodes:
             _wait_port(n)
 
-    def _each(self, method: str, path: str, body: Any = None, params: Any = None) -> list:
+    def _each(self, method: str, path: str, body: Any = None, params: Any = None,
+              missing_ok: bool = False) -> list:  # fmt: skip
+        """Call every node. With missing_ok, nodes answering 404 are left out, and all of them is an error."""
+
+        def call(n: Node) -> Any:
+            try:
+                return n.json(method, path, body, params)
+            except TeletapError as e:
+                if missing_ok and e.status == 404:
+                    return None
+                raise
+
         def all_nodes() -> list:
             with _futures.ThreadPoolExecutor(len(self.nodes)) as ex:
-                fs = [ex.submit(n.json, method, path, body, params) for n in self.nodes]
-                return [(n, f.result()) for n, f in zip(self.nodes, fs, strict=True)]
+                fs = [ex.submit(call, n) for n in self.nodes]
+                out = [(n, f.result()) for n, f in zip(self.nodes, fs, strict=True)]
+            found = [(n, r) for n, r in out if r is not None]
+            if missing_ok and not found:
+                raise TeletapError(f"{path}: not found", 404)
+            return found
 
         try:
             return all_nodes()
@@ -516,6 +678,43 @@ class Teletap:
             yield self.apply(list(faults))
         finally:
             self.apply(previous, check=False)
+
+    def _recordings(self, per_node: Any) -> list[Recording]:
+        merged: dict[str, Recording] = {}
+        for node, recs in per_node:
+            for r in recs:
+                status = r.pop("status")
+                m = merged.setdefault(r["name"], Recording({**r, "status": {}}))
+                m._tt = self
+                m["status"][node.name] = status
+        return list(merged.values())
+
+    def record(self, name: str, pods: Any, containers: Any = None, *, interval_s: float = 1,
+               ttl_s: float | None = None, processes: Any = None, smaps: str | None = None,
+               threads: Any = None, mountpoints: Any = None, files: Any = None,
+               thresholds: list[dict] | None = None) -> Recording:  # fmt: skip
+        """Start (or replace) sampling stats every interval_s on every node; thresholds: [dict(name, metric, above|below)]."""
+        spec = {"name": name, "pods": _as_list(pods), "containers": _as_list(containers),
+                "interval_s": interval_s, "ttl_s": ttl_s, "processes": _as_list(processes),
+                "smaps": smaps, "threads": _as_list(threads), "mountpoints": _as_list(mountpoints),
+                "files": _as_list(files), "thresholds": thresholds}  # fmt: skip
+        spec = {k: v for k, v in spec.items() if v not in (None, [])}
+        path = "/recordings/" + _urlparse.quote(name, safe="")
+        return self._recordings((n, [r]) for n, r in self._each("PUT", path, spec))[0]
+
+    def recordings(self) -> list[Recording]:
+        return self._recordings(self._each("GET", "/recordings"))
+
+    def recording(self, name: str) -> Recording:
+        path = "/recordings/" + _urlparse.quote(name, safe="")
+        return self._recordings((n, [r]) for n, r in self._each("GET", path, missing_ok=True))[0]
+
+    def delete_recording(self, name: str) -> Recording:
+        path = "/recordings/" + _urlparse.quote(name, safe="")
+        return self._recordings((n, [r]) for n, r in self._each("DELETE", path, missing_ok=True))[0]
+
+    def clear_recordings(self) -> list[Recording]:
+        return self._recordings(self._each("DELETE", "/recordings"))
 
     def kill(self, pods: Any, peers: Any = None, ports: Any = None, fin: bool = False) -> Table:
         body = {"pods": _as_list(pods), "peers": _as_list(peers), "ports": _as_list(ports)}
@@ -777,7 +976,7 @@ def _whole_blocks(buf: bytes, pcapng: bool | None, start: bool) -> int:
         off += n
 
 
-_API = (Teletap, fault_spec, Fault, Events, Capture, Table, TeletapError)
+_API = (Teletap, fault_spec, Fault, Recording, compare, Events, Capture, Table, TeletapError)
 
 
 def _summary(obj: Any) -> str:

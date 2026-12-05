@@ -1,4 +1,4 @@
-// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack, stats and trace events.
+// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack, stats, recordings and trace events.
 package api
 
 import (
@@ -22,6 +22,7 @@ import (
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/pcapng"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/recording"
 	"github.com/tsaarni/teletap/internal/trace"
 )
 
@@ -32,6 +33,7 @@ var openapi []byte
 type Server struct {
 	Pods         *pods.Resolver
 	Faults       *fault.Manager
+	Recordings   *recording.Manager
 	Tracer       *trace.Tracer
 	TracingError string
 	Version      string
@@ -66,13 +68,13 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 		"GET /events":           s.events,
 		"GET /stats":            s.stats,
 
-		"GET /recordings":                notImplemented,
-		"DELETE /recordings":             notImplemented,
-		"GET /recordings/{name}":         notImplemented,
-		"PUT /recordings/{name}":         notImplemented,
-		"DELETE /recordings/{name}":      notImplemented,
-		"GET /recordings/{name}/samples": notImplemented,
-		"GET /recordings/{name}/summary": notImplemented,
+		"GET /recordings":                s.listRecordings,
+		"DELETE /recordings":             s.clearRecordings,
+		"GET /recordings/{name}":         s.getRecording,
+		"PUT /recordings/{name}":         s.putRecording,
+		"DELETE /recordings/{name}":      s.deleteRecording,
+		"GET /recordings/{name}/samples": s.listSamples,
+		"GET /recordings/{name}/summary": s.getSummary,
 	}
 }
 

@@ -203,18 +203,18 @@ func pct(d, total float64) *float64 {
 	if total <= 0 {
 		return nil
 	}
-	return new(round(100*d/total, 2))
+	return new(Round(100*d/total, 2))
 }
 
-// round rounds to n decimals, to keep the JSON short: cores to 4, seconds to 3, percentages to 2.
-func round(v float64, n int) float64 {
+// Round rounds to n decimals, to keep the JSON short: cores to 4, seconds to 3, percentages to 2.
+func Round(v float64, n int) float64 {
 	p := math.Pow10(n)
 	return math.Round(v*p) / p
 }
 
-func cores(cpuSeconds, window float64) *float64 { return new(round(cpuSeconds/window, 4)) }
+func cores(cpuSeconds, window float64) *float64 { return new(Round(cpuSeconds/window, 4)) }
 
-func seconds(v float64) float64 { return round(v, 3) }
+func seconds(v float64) float64 { return Round(v, 3) }
 
 // delta returns cur-prev of a cumulative counter, 0 if it went back (a reset).
 func delta(cur, prev uint64) uint64 {

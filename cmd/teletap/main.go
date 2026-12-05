@@ -15,6 +15,7 @@ import (
 	"github.com/tsaarni/teletap/internal/api"
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/recording"
 	"github.com/tsaarni/teletap/internal/trace"
 )
 
@@ -49,6 +50,7 @@ func main() {
 		go t.Run()
 	}
 	s.Faults = fault.New(s.Pods, onPods)
+	s.Recordings = recording.New(s.Pods, s.Network)
 	if s.Tracer != nil {
 		s.Faults.SetTracer(s.Tracer)
 	}

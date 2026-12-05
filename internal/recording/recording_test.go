@@ -1,0 +1,124 @@
+package recording
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/tsaarni/teletap/internal/resource"
+)
+
+func row(t0 time.Time, i int, usage, timeS float64, procs []resource.ProcessStats) resource.PodStats {
+	return resource.PodStats{
+		Timestamp: t0.Add(time.Duration(i) * time.Second), WindowS: 1, Pod: "demo/a", Node: "n",
+		Network: resource.NetworkStats{Retransmits: uint64(10 * i)},
+		Containers: []any{resource.ContainerStats{
+			Name:      "app",
+			CPU:       &resource.CPU{UsageCores: new(usage), TimeS: timeS},
+			Processes: procs,
+		}},
+	}
+}
+
+func TestSummarize(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	proc := func(pid int, timeS float64) []resource.ProcessStats {
+		return []resource.ProcessStats{{PID: pid, Command: "app", CPU: resource.ProcessCPU{TimeS: timeS}}}
+	}
+	rows := []resource.PodStats{
+		row(t0, 0, 0.1, 10, proc(1, 10)),
+		row(t0, 1, 0.5, 11, proc(1, 11)),
+		// The container restarted: its CPU time starts again from zero, in a new process.
+		row(t0, 2, 0.3, 2, proc(2, 2)),
+	}
+	sum, err := Summarize(rows, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(sum)
+	var got []map[string]any
+	json.Unmarshal(b, &got)
+	if len(got) != 1 || got[0]["samples"] != 3.0 || got[0]["to"] != "2026-01-01T00:00:02Z" {
+		t.Fatalf("summary = %s", b)
+	}
+	c := got[0]["containers"].([]any)[0].(map[string]any)
+	cpu := c["cpu"].(map[string]any)
+	usage := cpu["usage_cores"].(map[string]any)
+	if usage["min"] != 0.1 || usage["max"] != 0.5 || usage["last"] != 0.3 || usage["avg"] != 0.3 || usage["p95"] != 0.5 {
+		t.Errorf("usage_cores = %v", usage)
+	}
+	if d := cpu["time_s"].(map[string]any)["delta"]; d != 3.0 {
+		t.Errorf("time_s delta = %v, want 1 + 2 after the restart", d)
+	}
+	if c["name"] != "app" {
+		t.Errorf("name = %v", c["name"])
+	}
+	procs := c["processes"].([]any)
+	if len(procs) != 2 || procs[0].(map[string]any)["pid"] != 1.0 {
+		t.Errorf("processes = %v", procs)
+	}
+	if d := got[0]["network"].(map[string]any)["retransmits"].(map[string]any)["delta"]; d != 20.0 {
+		t.Errorf("retransmits delta = %v", d)
+	}
+
+	sum, _ = Summarize(rows, []string{"network.retransmits"})
+	b, _ = json.Marshal(sum)
+	got = nil
+	json.Unmarshal(b, &got)
+	if n := got[0]["network"].(map[string]any); len(n) != 1 || n["retransmits"] == nil {
+		t.Errorf("network with fields: %s", b)
+	}
+
+	sum, _ = Summarize(rows, []string{"cpu.usage_cores"})
+	b, _ = json.Marshal(sum)
+	got = nil
+	json.Unmarshal(b, &got)
+	c = got[0]["containers"].([]any)[0].(map[string]any)
+	if got[0]["network"] != nil || c["cpu"].(map[string]any)["time_s"] != nil || c["processes"] != nil {
+		t.Errorf("with fields: %s", b)
+	}
+}
+
+func TestSpecValidate(t *testing.T) {
+	ok := Spec{Name: "r", Pods: []string{"demo/a"}, Thresholds: []Threshold{{Name: "mem", Metric: "memory.limit_utilization_pct", Above: new(90.0)}}}
+	if err := ok.validate(); err != nil || ok.IntervalS != 1 {
+		t.Errorf("validate = %v, interval %v", err, ok.IntervalS)
+	}
+	for _, s := range []Spec{
+		{Name: "a b", Pods: []string{"x"}},
+		{Name: "r"},
+		{Name: "r", Pods: []string{"x"}, IntervalS: 0.01},
+		{Name: "r", Pods: []string{"x"}, Smaps: "rollup"},
+		{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "cpu.time_s", Above: new(1.0)}}},
+		{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "cpu.usage_cores"}}},
+	} {
+		if s.validate() == nil {
+			t.Errorf("validate(%+v) = nil, want an error", s)
+		}
+	}
+}
+
+func TestSameSpec(t *testing.T) {
+	a := Spec{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "m", Above: new(1.0)}}}
+	b := a
+	b.Thresholds = []Threshold{{Name: "t", Metric: "m", Above: new(1.0)}}
+	b.TTLSec = 30
+	if !sameSpec(a, b) {
+		t.Error("specs differing in ttl_s only are not the same")
+	}
+	b.IntervalS = 2
+	if sameSpec(a, b) {
+		t.Error("specs differing in interval_s are the same")
+	}
+}
+
+func TestThresholds(t *testing.T) {
+	e := &entry{spec: Spec{Thresholds: []Threshold{
+		{Name: "busy", Metric: "cpu.usage_cores", Above: new(0.4)},
+		{Name: "idle", Metric: "cpu.usage_cores", Below: new(0.2)},
+	}}}
+	got := e.thresholds([]resource.PodStats{row(time.Now(), 0, 0.5, 1, nil)})
+	if len(got) != 1 || !got["busy:demo/a/app"] {
+		t.Errorf("crossed = %v", got)
+	}
+}

@@ -128,7 +128,7 @@ func readProcs(dir string, o Options) map[int]*procSample {
 	out := map[int]*procSample{}
 	for _, pid := range cgroupPIDs(dir) {
 		p, err := readProc(pid, o)
-		if err == nil && matchAny(o.Processes, p.command) {
+		if err == nil && MatchAny(o.Processes, p.command) {
 			out[pid] = p
 		}
 	}
@@ -166,7 +166,7 @@ func readProc(pid int, o Options) (*procSample, error) {
 		return nil, err
 	}
 	p.pid = pid
-	if !matchAny(o.Processes, p.command) {
+	if !MatchAny(o.Processes, p.command) {
 		return p, nil
 	}
 	if b, err := os.ReadFile(dir + "/status"); err == nil {
@@ -334,7 +334,7 @@ func readThreads(dir string, patterns []string) map[int]threadSample {
 		td := dir + "/task/" + e.Name()
 		comm, err := os.ReadFile(td + "/comm")
 		name := strings.TrimSpace(string(comm))
-		if err != nil || !matchAny(patterns, name) {
+		if err != nil || !MatchAny(patterns, name) {
 			continue
 		}
 		b, err := os.ReadFile(td + "/schedstat")
@@ -403,7 +403,8 @@ func (p *procSample) stats(prev *procSample, window float64) ProcessStats {
 
 func sortedPIDs(m map[int]*procSample) []int { return slices.Sorted(maps.Keys(m)) }
 
-func matchAny(patterns []string, s string) bool {
+// MatchAny reports whether s matches one of the patterns, with the syntax of path.Match.
+func MatchAny(patterns []string, s string) bool {
 	for _, p := range patterns {
 		if ok, _ := path.Match(p, s); ok {
 			return true

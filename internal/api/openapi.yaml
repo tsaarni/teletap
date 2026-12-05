@@ -819,8 +819,10 @@ components:
       name: fields
       in: query
       description: |
-        Keep only these fields of the containers and processes, as JSON paths
-        such as `cpu.usage_cores` or `memory` (all of it). Default all.
+        Keep only these fields, as JSON paths such as `cpu.usage_cores`, `memory`
+        (all of it) or `network.retransmits`. Paths apply to the containers and
+        their processes, and those starting with `network` to the pod's network
+        stats. Default all.
       schema: { type: array, items: { type: string } }
       explode: true
     from:

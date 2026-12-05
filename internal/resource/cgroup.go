@@ -74,7 +74,7 @@ func (s *cgroupSample) stats(prev *cgroupSample, window float64, st *ContainerSt
 		CPUs:       s.cpus,
 	}
 	if quota, period, ok := parseCPUMax(s.cpuMax); ok {
-		cpu.LimitCores = new(round(quota/period, 4))
+		cpu.LimitCores = new(Round(quota/period, 4))
 	}
 	if prev != nil && window > 0 {
 		cpu.UsageCores = cores(float64(delta(s.cpu["usage_usec"], prev.cpu["usage_usec"]))/1e6, window)

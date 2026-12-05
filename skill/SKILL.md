@@ -150,6 +150,27 @@ tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only
 - `network` is the pod's TCP event totals since teletap started (connects, retransmits, resets, drops by reason), from tracing; left out without it and for `host_network` pods. Stats include `host_network` pods.
 - `processes` and `threads` match `comm` (15 characters) with `*` patterns. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
 
+## Recordings: stats over time
+
+```python
+with tt.record("r", ["demo/app=client", "demo/echo"], interval_s=1, ttl_s=600) as r:
+    time.sleep(10)
+    base = r.summary(last_s=10)                       # per container: gauges {min, avg, max, p95, last}, cumulative {delta}
+    with tt.set("slow", "demo/app=client", "demo/echo", delay_ms=200):
+        time.sleep(10)
+        during = r.summary(last_s=10)
+    compare(base, during)                              # fields that changed 10% or more; fields=[...] for chosen ones
+r.samples(last_s=5)                                    # the samples, as stats() rows with TIME
+r.summary(fields=["cpu.usage_cores", "network.retransmits"])
+tt.record("m", "demo/echo", thresholds=[dict(name="mem", metric="memory.limit_utilization_pct", above=90)])
+tt.recording("m"); tt.recordings(); tt.delete_recording("m"); tt.clear_recordings()
+```
+
+- A recording samples every node's matching containers every `interval_s` (default 1, minimum 0.1) and keeps the last 3600 rounds. It follows pods as they come and go, and ends at `ttl_s`, on `delete`, at the end of a `with` block, or when teletap stops. `record` with the same spec (only `ttl_s` changed) keeps the samples; another spec starts over.
+- Windows: `last_s`, or `from_`/`to` as datetimes, epoch seconds or RFC 3339. Node clocks decide what is in the window.
+- `summary` rows are per pod and container, so nodes merge. Cumulative fields become `{delta}` over the window, counting a restart of the counter (a container restart) as from zero. `compare` turns deltas into `_per_s` rates, so windows of different lengths compare.
+- `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.
+
 Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected); tables print them as `ip:port`.
 
 ## Events and packet capture (background)
@@ -221,7 +242,7 @@ For socket events the source is the pod's end. A socket that has not bound a por
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
 
 ## Application metrics (demo)
 
