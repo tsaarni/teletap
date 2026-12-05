@@ -13,8 +13,10 @@ char LICENSE[] SEC("license") = "GPL";
 #define FAMILY_INET6 10
 #define ST_ESTABLISHED 1
 #define ST_SYN_SENT    2
+#define ST_TIME_WAIT   6
 #define ST_CLOSE       7
 #define ST_LISTEN      10
+#define ST_NEW_SYN_RECV 12
 #define SOCK_STREAM_   1
 #define SOCK_DGRAM_    2
 #define S_IFMT_        00170000
@@ -160,6 +162,10 @@ static __always_inline void fill_sock(struct event *e, const struct sock *sk)
 	e->sport = BPF_CORE_READ(sk, __sk_common.skc_num);
 	e->dport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
 	e->new_state = BPF_CORE_READ(sk, __sk_common.skc_state);
+	// inet_put_port() clears skc_num before the move to CLOSE, but inet_sport keeps the port.
+	// Only full sockets are an inet_sock: time-wait and request sockets are smaller.
+	if (e->sport == 0 && e->new_state != ST_TIME_WAIT && e->new_state != ST_NEW_SYN_RECV)
+		e->sport = bpf_ntohs(BPF_CORE_READ((const struct inet_sock *)sk, inet_sport));
 	if (e->family == FAMILY_INET) {
 		__be32 s = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
 		__be32 d = BPF_CORE_READ(sk, __sk_common.skc_daddr);
