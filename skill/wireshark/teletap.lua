@@ -45,6 +45,7 @@ function p.dissector(tvb, pinfo, tree)
 	local s = tvb:raw()
 	if s:sub(1, 21) == "__REALTIME_TIMESTAMP=" then
 		-- A field starts a line. pos is 1-based in "\n" .. s, so the value is at tvb offset pos - 1 + #full.
+		-- Repeated fields add one tree item each. Multi-line values (name, newline, 64-bit length) are not parsed yet.
 		for pos, full, value in ("\n" .. s):gmatch("\n()([%u%d_]+)=([^\n]*)") do
 			local name = full:gsub("^TELETAP_", "")
 			local f = journal[name]

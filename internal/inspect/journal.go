@@ -1,17 +1,19 @@
 package inspect
 
-// Fields of the journal entries in captures: TELETAP_ and the OpenTelemetry attribute name, upper case
-// with dots as underscores, or a teletap name where OpenTelemetry has none.
+// Fields of the capture journal entries, for any event source: TELETAP_ and the OpenTelemetry attribute
+// name, upper case with dots as underscores, or a teletap name where OpenTelemetry has none.
 const (
-	FieldEventName     = "TELETAP_EVENT_NAME"
-	FieldTransport     = "TELETAP_NETWORK_TRANSPORT"
-	FieldSrcAddress    = "TELETAP_SOURCE_ADDRESS"
-	FieldSrcPort       = "TELETAP_SOURCE_PORT"
-	FieldDstAddress    = "TELETAP_DESTINATION_ADDRESS"
-	FieldDstPort       = "TELETAP_DESTINATION_PORT"
-	FieldCommunityID   = "TELETAP_COMMUNITY_ID"
-	FieldTCPState      = "TELETAP_TCP_STATE"
-	FieldTCPOldState   = "TELETAP_TCP_OLD_STATE"
+	// FieldEventName is <area>.<action>, such as tcp.connect, fault.installed or capture.stop.
+	FieldEventName   = "TELETAP_EVENT_NAME"
+	FieldTransport   = "TELETAP_NETWORK_TRANSPORT"
+	FieldSrcAddress  = "TELETAP_SOURCE_ADDRESS"
+	FieldSrcPort     = "TELETAP_SOURCE_PORT"
+	FieldDstAddress  = "TELETAP_DESTINATION_ADDRESS"
+	FieldDstPort     = "TELETAP_DESTINATION_PORT"
+	FieldCommunityID = "TELETAP_COMMUNITY_ID"
+	FieldTCPState    = "TELETAP_TCP_STATE"
+	FieldTCPOldState = "TELETAP_TCP_OLD_STATE"
+	// FieldDurationMs is for any timed event, not only connects.
 	FieldDurationMs    = "TELETAP_DURATION_MS"
 	FieldDropReason    = "TELETAP_DROP_REASON"
 	FieldFaultName     = "TELETAP_FAULT_NAME"
@@ -28,7 +30,8 @@ const (
 	fieldStopSummary = "TELETAP_STOP_SUMMARY"
 )
 
-// journalFields lists every field teletap writes besides MESSAGE. The Wireshark plugin must know them all.
+// journalFields lists every field teletap writes besides MESSAGE. A test checks that skill/wireshark/teletap.lua
+// knows them all. The plugin reads single-line values only.
 var journalFields = []string{
 	FieldEventName, FieldTransport, FieldSrcAddress, FieldSrcPort, FieldDstAddress, FieldDstPort,
 	FieldCommunityID, FieldTCPState, FieldTCPOldState, FieldDurationMs, FieldDropReason,

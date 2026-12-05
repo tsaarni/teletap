@@ -15,7 +15,8 @@ import (
 	"github.com/tsaarni/teletap/internal/pcapng"
 )
 
-// Annotator adds comments, names, TLS secrets and events to a capture. All fields are optional.
+// Annotator adds comments, names, TLS secrets and events to a capture. All fields are optional. To put
+// a new event source on the capture timeline, add an Annotator with Events.
 type Annotator struct {
 	// Start and End return comments for the capture start and end.
 	Start func() []string
@@ -23,8 +24,10 @@ type Annotator struct {
 	Flow    func(f Flow) (comments []string, retry bool)
 	Name    func(netip.Addr) (string, bool)
 	Secrets func(f Flow, payload []byte) []byte
-	Events  func(ctx context.Context, out chan<- Note)
-	End     func() []string
+	// Events sends timestamped notes from any source. Today these are TCP tracing and fault changes; others
+	// could be container logs, system calls or eBPF probes in applications.
+	Events func(ctx context.Context, out chan<- Note)
+	End    func() []string
 	// StartNotes and EndNotes return events for the capture start, after Start, and for the capture end,
 	// before End.
 	StartNotes func() []Note
