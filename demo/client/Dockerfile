@@ -1,4 +1,5 @@
-FROM golang:1.27 AS build
+ARG GO_IMAGE
+FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download

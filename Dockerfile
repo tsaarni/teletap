@@ -1,10 +1,14 @@
+# The Go image of all builds: the stages below, and make test. The Debian
+# release in the tag fixes the clang version of make bpf.
+ARG GO_IMAGE=golang:1.27.4-trixie
+
 # BPF code generator: make bpf. The generated files are committed, so the
 # teletap build below needs no clang.
-FROM golang:1.27 AS bpf
+FROM ${GO_IMAGE} AS bpf
 RUN apt-get update && apt-get install -y --no-install-recommends clang llvm libbpf-dev bpftool && rm -rf /var/lib/apt/lists/*
 
 # Runs on the build machine's architecture and cross-compiles for the target.
-FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
