@@ -2,6 +2,10 @@
 
 Commands and setup: [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## No backward compatibility
+
+Prefer clean design over compatibility: break the API freely. Keep no aliases, dual fields, deprecation notes or old-to-new mappings. Use one name for one thing everywhere.
+
 ## Build and test
 
 - Build and test only with make: `make build`, `make test`, `make lint`, `make bpf`.
