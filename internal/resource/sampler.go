@@ -209,6 +209,9 @@ func KeepNetwork(n any, fields []string) (any, error) {
 	for _, p := range paths {
 		copyPath(m, out, p)
 	}
+	if len(out) == 0 {
+		return nil, nil
+	}
 	return out, nil
 }
 

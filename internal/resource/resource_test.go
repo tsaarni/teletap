@@ -1,8 +1,10 @@
 package resource
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +188,29 @@ func TestOptionsValidate(t *testing.T) {
 	}
 	if err := (Options{Processes: []string{"*"}, Smaps: "rollup", Files: []string{"/data/**"}}).Validate(); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestKeepNetwork(t *testing.T) {
+	n := NetworkStats{Retransmits: 3, Drops: map[string]uint64{"NO_SOCKET": 1}}
+	for _, tc := range []struct {
+		fields []string
+		want   string
+	}{
+		{nil, "full"},
+		{[]string{"network"}, "full"},
+		{[]string{"cpu.usage_cores"}, "nil"},
+		{[]string{"network.missing"}, "nil"},
+		{[]string{"network.drops.NO_SOCKET"}, "map[drops:map[NO_SOCKET:1]]"},
+	} {
+		got, err := KeepNetwork(n, tc.fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := fmt.Sprint(got)
+		switch {
+		case tc.want == "nil" && got != nil, tc.want == "full" && !reflect.DeepEqual(got, any(n)), tc.want != "nil" && tc.want != "full" && s != tc.want:
+			t.Errorf("KeepNetwork(%v) = %v, want %s", tc.fields, got, tc.want)
+		}
 	}
 }

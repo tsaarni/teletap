@@ -120,6 +120,9 @@ func (s *Server) windowRows(w http.ResponseWriter, r *http.Request) ([]resource.
 					cs = append(cs, c)
 				}
 			}
+			if len(cs) == 0 {
+				continue
+			}
 			row.Containers = cs
 			rows = append(rows, row)
 		}

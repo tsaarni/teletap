@@ -382,7 +382,13 @@ def compare(before: Table, after: Table, fields: Any = None) -> Table:
         a = old.get((r["pod"], r["name"]))
         if a is None:
             continue
-        for field, v in leaves(r).items():
+        b = leaves(r)
+        # A counter missing on one side, such as a drop reason first seen during a fault, was 0 there.
+        for field in set(a) ^ set(b):
+            if field.endswith("_per_s"):
+                a.setdefault(field, 0)
+                b.setdefault(field, 0)
+        for field, v in sorted(b.items()):
             if field not in a or (want and not any(field.startswith(w) for w in want)):
                 continue
             change = None if a[field] == 0 else round(100 * (v - a[field]) / abs(a[field]), 1)
