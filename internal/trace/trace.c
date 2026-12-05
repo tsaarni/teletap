@@ -92,7 +92,7 @@ struct owner_key {
 
 struct owner {
 	__u64 cgroup_id; // cgroup v2 ID, the inode of the cgroup's directory
-	__u32 tgid;      // in the node's PID namespace
+	__u32 tgid;      // in teletap's PID namespace (the node's, with hostPID)
 	char comm[16];
 	__u32 pad;
 };
@@ -107,6 +107,53 @@ struct {
 	__type(key, struct owner_key);
 	__type(value, struct owner);
 } owners SEC(".maps");
+
+// teletap's PID namespace, by its inode set by userspace before loading.
+// Owner PIDs are recorded as teletap sees them in /proc: in kind the node is a
+// container with a PID namespace of its own. Its level (depth below the root
+// namespace) can't be learned in userspace, which only sees the namespaces
+// below its own: ns_tgid finds it in the first process visible to teletap,
+// then remembers it, plus one (0: not found yet). Each program group finds
+// it for itself, the same.
+const volatile __u32 pidns_inum = 0;
+__u32 pidns_level1 = 0;
+
+#define MAX_PIDNS_LEVEL 32 // the kernel's MAX_PID_NS_LEVEL
+
+// ns_tgid returns the ID of task's thread group (process) in teletap's PID
+// namespace, or 0 if the process is not visible in it.
+static __always_inline __u32 ns_tgid(struct task_struct *task)
+{
+	struct pid *pid = BPF_CORE_READ(task, group_leader, thread_pid);
+	if (!pid)
+		return 0;
+	__u32 top = BPF_CORE_READ(pid, level), lo = 0, hi = top, known = pidns_level1;
+	if (known) {
+		lo = hi = known - 1;
+		if (top < lo)
+			return 0;
+	}
+	for (__u32 n = 0; n < MAX_PIDNS_LEVEL; n++) {
+		__u32 l = lo + n;
+		if (l > hi)
+			break;
+		l &= MAX_PIDNS_LEVEL - 1; // numbers is a flexible array
+		struct upid up;
+		if (bpf_core_read(&up, sizeof(up), &pid->numbers[l]))
+			return 0;
+		if (BPF_CORE_READ(up.ns, ns.inum) == pidns_inum) {
+			if (!known)
+				pidns_level1 = l + 1;
+			return up.nr;
+		}
+	}
+	return 0;
+}
+
+static __always_inline __u32 current_tgid(void)
+{
+	return ns_tgid((struct task_struct *)bpf_get_current_task());
+}
 
 static __always_inline int is_watched(__u32 ns)
 {
@@ -342,25 +389,31 @@ static __always_inline void sock_key(struct owner_key *k, const struct sock *sk,
 		map_v4(k->raddr, BPF_CORE_READ(sk, __sk_common.skc_daddr));
 }
 
-// record_owner records the current process as the owner of the key's socket.
-static __always_inline void record_owner(const struct owner_key *k)
+// record_owner records the current process, tgid in teletap's PID namespace,
+// as the owner of the key's socket. A process not visible to teletap (tgid 0)
+// is not recorded.
+static __always_inline void record_owner(const struct owner_key *k, __u32 tgid)
 {
+	if (!tgid)
+		return;
 	struct owner o = {};
 	o.cgroup_id = bpf_get_current_cgroup_id();
-	o.tgid = bpf_get_current_pid_tgid() >> 32;
+	o.tgid = tgid;
 	bpf_get_current_comm(o.comm, sizeof(o.comm));
 	bpf_map_update_elem(&owners, k, &o, BPF_ANY);
 }
 
 // record_task records task as the owner of the key's socket unless an owner
-// is recorded already: the hooks' records are newer. It returns whether it
-// recorded. The cgroup ID is what bpf_get_current_cgroup_id returns for the
+// is recorded already (the hooks' records are newer) or the task is not
+// visible in teletap's PID namespace. It returns whether it recorded. The cgroup ID is what bpf_get_current_cgroup_id returns for the
 // task: its default hierarchy (v2) cgroup's kernfs ID.
 static __always_inline int record_task(const struct owner_key *k, struct task_struct *task)
 {
 	struct owner o = {};
+	o.tgid = ns_tgid(task);
+	if (!o.tgid)
+		return 0; // not visible to teletap
 	o.cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
-	o.tgid = BPF_CORE_READ(task, tgid);
 	BPF_CORE_READ_INTO(&o.comm, task, comm);
 	return bpf_map_update_elem(&owners, k, &o, BPF_NOEXIST) == 0;
 }
@@ -371,7 +424,7 @@ static __always_inline void record_sock(const struct sock *sk, __u8 proto, int r
 	if (!sk || !is_watched(sk_netns(sk)))
 		return;
 	sock_key(&k, sk, proto, remote);
-	record_owner(&k);
+	record_owner(&k, current_tgid());
 }
 
 // TCP client: the source port is assigned, the SYN not sent yet.
@@ -439,10 +492,11 @@ static __always_inline void udp_sent(struct owner_key *k, const struct sock *sk)
 	if (!is_watched(k->netns))
 		return;
 	k->proto = IPPROTO_UDP;
+	__u32 tgid = current_tgid();
 	struct owner *o = bpf_map_lookup_elem(&owners, k);
-	if (o && o->tgid == bpf_get_current_pid_tgid() >> 32)
+	if (o && o->tgid == tgid)
 		return;
-	record_owner(k);
+	record_owner(k, tgid);
 }
 
 SEC("fentry/udp_send_skb")

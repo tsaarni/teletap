@@ -71,6 +71,8 @@ const (
 	traceProgOnTaskFile     = "on_task_file"
 	traceProgOnUdp6Send     = "on_udp6_send"
 	traceProgOnUdpSend      = "on_udp_send"
+	traceVarPidnsInum       = "pidns_inum"
+	traceVarPidnsLevel1     = "pidns_level1"
 	traceVarUnusedEvent     = "unused_event"
 	traceVarUnusedOwner     = "unused_owner"
 	traceVarUnusedOwnerKey  = "unused_owner_key"
@@ -147,6 +149,8 @@ type traceMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type traceVariableSpecs struct {
+	PidnsInum      *ebpf.VariableSpec `ebpf:"pidns_inum"`
+	PidnsLevel1    *ebpf.VariableSpec `ebpf:"pidns_level1"`
 	UnusedEvent    *ebpf.VariableSpec `ebpf:"unused_event"`
 	UnusedOwner    *ebpf.VariableSpec `ebpf:"unused_owner"`
 	UnusedOwnerKey *ebpf.VariableSpec `ebpf:"unused_owner_key"`
@@ -191,6 +195,8 @@ func (m *traceMaps) Close() error {
 //
 // It can be passed to loadTraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type traceVariables struct {
+	PidnsInum      *ebpf.Variable `ebpf:"pidns_inum"`
+	PidnsLevel1    *ebpf.Variable `ebpf:"pidns_level1"`
 	UnusedEvent    *ebpf.Variable `ebpf:"unused_event"`
 	UnusedOwner    *ebpf.Variable `ebpf:"unused_owner"`
 	UnusedOwnerKey *ebpf.Variable `ebpf:"unused_owner_key"`

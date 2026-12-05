@@ -105,6 +105,14 @@ func New() (*Tracer, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Set before the program groups copy spec, so that all see it.
+	pidns, err := pidNamespace()
+	if err != nil {
+		return nil, fmt.Errorf("PID namespace: %w", err)
+	}
+	if err := spec.Variables["pidns_inum"].Set(pidns); err != nil {
+		return nil, err
+	}
 	cache := btf.NewCache()
 	if err := spec.LoadAndAssign(&t.maps, &ebpf.CollectionOptions{Cache: cache}); err != nil {
 		return nil, fmt.Errorf("load BPF: %w", err)
@@ -126,6 +134,18 @@ func New() (*Tracer, error) {
 	t.reasons = dropReasons()
 	t.bootTime = bootTime()
 	return t, nil
+}
+
+// pidNamespace returns the inode of teletap's PID namespace. Socket owners
+// are recorded with their PIDs in it, as teletap's /proc shows them: with
+// hostPID that is the node's, which in kind (nodes are containers) is not the
+// root namespace.
+func pidNamespace() (uint32, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat("/proc/self/ns/pid", &st); err != nil {
+		return 0, err
+	}
+	return uint32(st.Ino), nil
 }
 
 // load loads the named programs, sharing t's maps, and if attach is set
@@ -446,7 +466,7 @@ func (t *Tracer) Counters(pods map[string]bool) []Counters {
 // opened and closed while teletap wasn't running is not known, and of a
 // socket shared by processes only one is.
 type Owner struct {
-	PID      int // in the node's PID namespace
+	PID      int // in teletap's PID namespace (the node's, with hostPID)
 	Comm     string
 	CgroupID uint64 // cgroup v2 ID: the inode of the cgroup's directory
 }
