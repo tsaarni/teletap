@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/tsaarni/teletap/internal/api"
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/pods"
 	"github.com/tsaarni/teletap/internal/recording"
+	"github.com/tsaarni/teletap/internal/resource"
 	"github.com/tsaarni/teletap/internal/trace"
 )
 
@@ -39,21 +41,20 @@ func main() {
 	if err != nil {
 		slog.Warn("kube api unavailable; Service and remote peer selectors will not work", "err", err)
 	}
-	s := &api.Server{Pods: pods.NewResolver(node, kube), Version: version}
+	events := event.NewHub()
+	s := &api.Server{Pods: pods.NewResolver(node, kube), Events: events, Version: version}
 
 	var onPods func([]*pods.Pod)
-	if t, err := trace.New(); err != nil {
-		slog.Warn("BPF tracing unavailable, no network events or network stats", "err", err)
+	if t, err := trace.New(events); err != nil {
+		slog.Warn("BPF tracing unavailable, no network events, network stats or socket owners in captures", "err", err)
 		s.TracingError = err.Error()
 	} else {
 		s.Tracer, onPods = t, t.Watch
 		go t.Run()
 	}
 	s.Faults = fault.New(s.Pods, onPods)
-	s.Recordings = recording.New(s.Pods, s.Network)
-	if s.Tracer != nil {
-		s.Faults.SetTracer(s.Tracer)
-	}
+	s.Recordings = recording.New(s.Pods, s.Network, events)
+	s.Faults.SetEvents(events)
 	s.Faults.CleanupStale()
 	s.Pods.SetOnKubeChange(s.Faults.Trigger)
 	s.Pods.WatchNodePods()
@@ -67,7 +68,7 @@ func main() {
 		}
 		s.Faults.InstallPod(p)
 	}
-	nri := pods.NewNRI(node, nriSock, onPodAdded, s.Faults.Trigger)
+	nri := pods.NewNRI(node, nriSock, onPodAdded, s.Faults.Trigger, containerEvents(events))
 	s.Pods.SetNRI(nri)
 	go nri.Run(nriCtx)
 
@@ -102,9 +103,58 @@ func main() {
 
 var errShutdown = errors.New("server shutdown")
 
+// containerEvents returns an NRI callback that publishes container start, exit and OOM kill events.
+func containerEvents(events *event.Hub) func(pods.ContainerChange) {
+	oom, err := resource.NewOOMWatcher(func(pod, container string) {
+		events.Publish(&event.Event{Time: time.Now().UTC(), Pod: pod, EventName: event.ContainerOOMKill, Container: container})
+	})
+	if err != nil {
+		slog.Warn("no OOM kill events", "err", err)
+	} else {
+		go oom.Run()
+	}
+	return func(c pods.ContainerChange) {
+		ctr := c.Container
+		if c.Stopped {
+			// Before the exit event, so that an OOM kill that ended the container comes first.
+			var kills uint64
+			if oom != nil {
+				kills = oom.Remove(ctr.ID)
+			}
+			events.Publish(&event.Event{
+				Time: time.Now().UTC(), Pod: c.Pod, EventName: event.ContainerExit, Container: ctr.Name,
+				ExitCode: new(c.ExitCode), Reason: exitReason(c, kills),
+			})
+			return
+		}
+		if oom != nil && ctr.Cgroup != "" {
+			if err := oom.Add(ctr.ID, c.Pod, ctr.Name, ctr.Cgroup); err != nil {
+				slog.Warn("cannot watch OOM kills", "pod", c.Pod, "container", ctr.Name, "err", err)
+			}
+		}
+		if !c.Existing {
+			events.Publish(&event.Event{Time: time.Now().UTC(), Pod: c.Pod, EventName: event.ContainerStart, Container: ctr.Name, PID: ctr.PID})
+		}
+	}
+}
+
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
 	}
 	return def
+}
+
+// exitReason returns the reason of a stopped container as containerd sets it in the Kubernetes container
+// status. NRI does not have it yet when the container stops.
+func exitReason(c pods.ContainerChange, oomKills uint64) string {
+	switch {
+	case c.Reason != "":
+		return c.Reason
+	case oomKills > 0:
+		return "OOMKilled"
+	case c.ExitCode == 0:
+		return "Completed"
+	}
+	return "Error"
 }

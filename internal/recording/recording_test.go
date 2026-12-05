@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/resource"
 )
 
@@ -118,7 +119,42 @@ func TestThresholds(t *testing.T) {
 		{Name: "idle", Metric: "cpu.usage_cores", Below: new(0.2)},
 	}}}
 	got := e.thresholds([]resource.PodStats{row(time.Now(), 0, 0.5, 1, nil)})
-	if len(got) != 1 || !got["busy:demo/a/app"] {
-		t.Errorf("crossed = %v", got)
+	busy, idle := got["busy:demo/a/app"], got["idle:demo/a/app"]
+	if len(got) != 2 || !busy.over || busy.value != 0.5 || busy.limit != 0.4 || idle.over || idle.limit != 0.2 {
+		t.Errorf("checks = %+v", got)
+	}
+}
+
+func TestCrossings(t *testing.T) {
+	over := check{threshold: "busy", metric: "cpu.usage_cores", pod: "demo/a", container: "app", value: 0.5, limit: 0.4, hasValue: true, over: true}
+	under := over
+	under.value, under.over = 0.1, false
+	k := "busy:demo/a/app"
+	pod := map[string]bool{"demo/a": true}
+
+	crossed, events := crossings(map[string]check{}, map[string]check{k: over}, pod)
+	if len(crossed) != 1 || len(events) != 1 || events[0].EventName != event.ThresholdCrossed ||
+		*events[0].MetricValue != 0.5 || *events[0].ThresholdValue != 0.4 || events[0].Container != "app" {
+		t.Fatalf("crossed = %v, events = %+v", crossed, events)
+	}
+	if _, events = crossings(crossed, map[string]check{k: over}, pod); len(events) != 0 {
+		t.Errorf("still over: events = %+v", events)
+	}
+	// The container restarts: it stays crossed until a sample with a value is back under.
+	stopped, events := crossings(crossed, map[string]check{}, pod)
+	if len(stopped) != 1 || len(events) != 0 {
+		t.Errorf("container stopped: crossed = %v, events = %+v", stopped, events)
+	}
+	noValue := check{threshold: "busy", pod: "demo/a", container: "app"}
+	if stopped, events = crossings(stopped, map[string]check{k: noValue}, pod); len(stopped) != 1 || len(events) != 0 {
+		t.Errorf("first sample without rates: crossed = %v, events = %+v", stopped, events)
+	}
+	cleared, events := crossings(stopped, map[string]check{k: under}, pod)
+	if len(cleared) != 0 || len(events) != 1 || events[0].EventName != event.ThresholdCleared || *events[0].MetricValue != 0.1 {
+		t.Errorf("back under: crossed = %v, events = %+v", cleared, events)
+	}
+	// The pod went away: no longer crossed, but not cleared either.
+	if gone, events := crossings(crossed, map[string]check{}, map[string]bool{}); len(gone) != 0 || len(events) != 0 {
+		t.Errorf("pod gone: crossed = %v, events = %+v", gone, events)
 	}
 }

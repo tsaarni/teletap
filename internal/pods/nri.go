@@ -15,10 +15,11 @@ import (
 
 // NRI tracks the pods and containers on this node through the container runtime's NRI plugin interface. It is the source of local pods.
 type NRI struct {
-	node       string
-	sock       string
-	onPodAdded func(*Pod)
-	onChange   func()
+	node        string
+	sock        string
+	onPodAdded  func(*Pod)
+	onChange    func()
+	onContainer func(ContainerChange)
 
 	mu         sync.RWMutex
 	synced     bool
@@ -26,15 +27,28 @@ type NRI struct {
 	containers map[string]map[string]*Container
 }
 
-// NewNRI returns an NRI for the runtime socket sock. onPodAdded runs when a pod starts and onChange when the pod set changes.
-func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
+// ContainerChange is a container that started or stopped, or one already running when NRI synchronized.
+type ContainerChange struct {
+	Pod       string
+	Container Container
+	Stopped   bool
+	ExitCode  int
+	Reason    string
+	// Existing is set for containers running at synchronization: they did not start now.
+	Existing bool
+}
+
+// NewNRI returns an NRI for the runtime socket sock. The callbacks, which may be nil, run when a pod
+// starts, the pod set changes, and a container starts or stops.
+func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func(), onContainer func(ContainerChange)) *NRI {
 	return &NRI{
-		node:       node,
-		sock:       sock,
-		onPodAdded: onPodAdded,
-		onChange:   onChange,
-		pods:       map[string]*Pod{},
-		containers: map[string]map[string]*Container{},
+		node:        node,
+		sock:        sock,
+		onPodAdded:  onPodAdded,
+		onChange:    onChange,
+		onContainer: onContainer,
+		pods:        map[string]*Pod{},
+		containers:  map[string]map[string]*Container{},
 	}
 }
 
@@ -117,13 +131,22 @@ func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs [
 			nextPods[p.Sandbox] = p
 		}
 	}
+	podRefs := make(map[string]string, len(sandboxes))
+	for _, sb := range sandboxes {
+		podRefs[sb.GetId()] = sandboxRef(sb)
+	}
 	nextCtrs := make(map[string]map[string]*Container, len(nextPods))
+	var running []ContainerChange
 	for _, c := range ctrs {
 		sbID := c.GetPodSandboxId()
 		if nextCtrs[sbID] == nil {
 			nextCtrs[sbID] = map[string]*Container{}
 		}
-		nextCtrs[sbID][c.GetId()] = nriContainer(c)
+		ctr := nriContainer(c)
+		nextCtrs[sbID][c.GetId()] = ctr
+		if ctr.PID != 0 {
+			running = append(running, ContainerChange{Pod: podRefs[sbID], Container: *ctr, Existing: true})
+		}
 	}
 	n.mu.Lock()
 	n.pods = nextPods
@@ -133,6 +156,9 @@ func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs [
 	slog.Info("nri synchronized", "pods", len(nextPods), "containers", len(ctrs))
 	if n.onChange != nil {
 		n.onChange()
+	}
+	for _, c := range running {
+		n.containerChanged(c)
 	}
 	return nil, nil
 }
@@ -188,17 +214,32 @@ func (n *NRI) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.C
 
 // PostStartContainer records the process of a started container.
 func (n *NRI) PostStartContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
-	n.setContainer(pod.GetId(), nriContainer(ctr))
+	c := nriContainer(ctr)
+	n.setContainer(pod.GetId(), c)
+	n.containerChanged(ContainerChange{Pod: sandboxRef(pod), Container: *c})
 	return nil
 }
 
 // StopContainer records that a container has no process.
 func (n *NRI) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
 	c := nriContainer(ctr)
+	stopped := *c
 	c.PID, c.Cgroup, c.Started = 0, "", time.Time{}
 	n.setContainer(pod.GetId(), c)
+	n.containerChanged(ContainerChange{
+		Pod: sandboxRef(pod), Container: stopped, Stopped: true,
+		ExitCode: int(ctr.GetExitCode()), Reason: ctr.GetStatusReason(),
+	})
 	return nil, nil
 }
+
+func (n *NRI) containerChanged(c ContainerChange) {
+	if n.onContainer != nil {
+		n.onContainer(c)
+	}
+}
+
+func sandboxRef(sb *api.PodSandbox) string { return sb.GetNamespace() + "/" + sb.GetName() }
 
 func (n *NRI) setContainer(sandbox string, c *Container) {
 	n.mu.Lock()

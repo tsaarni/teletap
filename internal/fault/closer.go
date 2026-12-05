@@ -10,10 +10,10 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/netns"
-	"github.com/tsaarni/teletap/internal/trace"
 )
 
 type connKey struct {
@@ -189,9 +189,9 @@ func shutdownConn(pid int, k connKey) error {
 	return shutdownSocket(inspect.SocketOwners([]uint32{inode}), inode)
 }
 
-// SetTracer makes close=fin faults pick up new connections from the tracer's ESTABLISHED events.
-func (m *Manager) SetTracer(t *trace.Tracer) {
-	ch := t.Subscribe()
+// SetEvents makes close=fin faults pick up new connections from the ESTABLISHED events in events.
+func (m *Manager) SetEvents(events *event.Hub) {
+	ch := events.Subscribe()
 	go func() {
 		for ev := range ch {
 			if ev.TCPState != "ESTABLISHED" {
@@ -202,7 +202,7 @@ func (m *Manager) SetTracer(t *trace.Tracer) {
 	}()
 }
 
-func (m *Manager) finEvent(ev *trace.Event) {
+func (m *Manager) finEvent(ev *event.Event) {
 	k := connKey{ev.Pod, ev.Source(), ev.Destination()}
 	if !k.local.IsValid() || !k.remote.IsValid() {
 		return

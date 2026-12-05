@@ -27,51 +27,10 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/pods"
 )
-
-// Event is a TCP event or packet drop in a pod, named like the capture journal fields. In socket events
-// the source is the pod's end. Empty fields are omitted.
-type Event struct {
-	Time        time.Time `json:"time"`
-	Pod         string    `json:"pod"`
-	EventName   string    `json:"event_name"`
-	Transport   string    `json:"network_transport,omitempty"`
-	SrcAddress  string    `json:"source_address,omitempty"`
-	SrcPort     uint16    `json:"source_port,omitempty"`
-	DstAddress  string    `json:"destination_address,omitempty"`
-	DstPort     uint16    `json:"destination_port,omitempty"`
-	CommunityID string    `json:"community_id,omitempty"`
-	TCPState    string    `json:"tcp_state,omitempty"`
-	TCPOldState string    `json:"tcp_old_state,omitempty"`
-	DurationMs  float64   `json:"duration_ms,omitempty"`
-	DropReason  string    `json:"drop_reason,omitempty"`
-}
-
-// Event names.
-const (
-	EventConnect       = "tcp.connect"
-	EventState         = "tcp.state"
-	EventRetransmit    = "tcp.retransmit"
-	EventResetSent     = "tcp.reset_sent"
-	EventResetReceived = "tcp.reset_received"
-	EventDrop          = "skb.drop"
-)
-
-// Source returns the source address and port, or the zero AddrPort if there is no address.
-func (e *Event) Source() netip.AddrPort { return addrPort(e.SrcAddress, e.SrcPort) }
-
-// Destination returns the destination address and port, or the zero AddrPort if there is no address.
-func (e *Event) Destination() netip.AddrPort { return addrPort(e.DstAddress, e.DstPort) }
-
-func addrPort(addr string, port uint16) netip.AddrPort {
-	a, err := netip.ParseAddr(addr)
-	if err != nil {
-		return netip.AddrPort{}
-	}
-	return netip.AddrPortFrom(a, port)
-}
 
 // Counters are the event totals of one pod since start.
 type Counters struct {
@@ -94,7 +53,7 @@ type Tracer struct {
 
 	mu       sync.Mutex
 	pods     map[uint32]string
-	subs     map[chan *Event]struct{}
+	events   *event.Hub
 	counters map[string]*Counters
 	bootTime time.Time
 }
@@ -106,14 +65,15 @@ var (
 	}
 )
 
-// New loads and attaches the BPF programs. It fails if the kernel does not support the required tracing. Owner tracing is optional.
-func New() (*Tracer, error) {
+// New loads and attaches the BPF programs, to publish events to events. It fails if the kernel does not
+// support the required tracing. Owner tracing is optional.
+func New(events *event.Hub) (*Tracer, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, err
 	}
 	t := &Tracer{
 		pods:     map[uint32]string{},
-		subs:     map[chan *Event]struct{}{},
+		events:   events,
 		counters: map[string]*Counters{},
 	}
 	spec, err := loadTrace()
@@ -342,10 +302,10 @@ func (t *Tracer) Run() {
 	}
 }
 
-var eventNames = map[uint8]string{2: EventRetransmit, 3: EventResetSent, 4: EventResetReceived, 5: EventDrop}
+var eventNames = map[uint8]string{2: event.TCPRetransmit, 3: event.TCPResetSent, 4: event.TCPResetReceived, 5: event.SkbDrop}
 
-func (t *Tracer) decode(r *traceEvent) *Event {
-	e := &Event{Time: t.bootTime.Add(time.Duration(r.Ts)), SrcPort: r.Sport, DstPort: r.Dport}
+func (t *Tracer) decode(r *traceEvent) *event.Event {
+	e := &event.Event{Time: t.bootTime.Add(time.Duration(r.Ts)), SrcPort: r.Sport, DstPort: r.Dport}
 	var src, dst netip.Addr
 	switch r.Family {
 	case 2:
@@ -365,13 +325,13 @@ func (t *Tracer) decode(r *traceEvent) *Event {
 	}
 	switch r.Type {
 	case 1:
-		e.EventName, e.TCPOldState = EventState, netinfo.TCPStates[uint8(r.OldState)]
+		e.EventName, e.TCPOldState = event.TCPState, netinfo.TCPStates[uint8(r.OldState)]
 		if r.OldState == 2 && r.NewState == 1 {
-			e.EventName, e.TCPOldState = EventConnect, ""
+			e.EventName, e.TCPOldState = event.TCPConnect, ""
 			e.DurationMs = float64(r.DurationNs) / 1e6
 		}
 	case 5:
-		e.EventName, e.DropReason = EventDrop, t.reasons[r.Reason]
+		e.EventName, e.DropReason = event.SkbDrop, t.reasons[r.Reason]
 		if e.DropReason == "" {
 			e.DropReason = strconv.Itoa(int(r.Reason))
 		}
@@ -384,7 +344,7 @@ func (t *Tracer) decode(r *traceEvent) *Event {
 	return e
 }
 
-func (t *Tracer) dispatch(e *Event) {
+func (t *Tracer) dispatch(e *event.Event) {
 	if e.Pod == "" {
 		return
 	}
@@ -396,43 +356,18 @@ func (t *Tracer) dispatch(e *Event) {
 		t.counters[e.Pod] = c
 	}
 	switch e.EventName {
-	case EventConnect:
+	case event.TCPConnect:
 		c.Connects++
-	case EventRetransmit:
+	case event.TCPRetransmit:
 		c.Retransmits++
-	case EventResetSent:
+	case event.TCPResetSent:
 		c.ResetsSent++
-	case EventResetReceived:
+	case event.TCPResetReceived:
 		c.ResetsReceived++
-	case EventDrop:
+	case event.SkbDrop:
 		c.Drops[e.DropReason]++
 	}
-	for ch := range t.subs {
-		select {
-		case ch <- e:
-		default:
-		}
-	}
-}
-
-// Subscribe returns a channel of events for all watched pods. Events are dropped when the channel is full.
-func (t *Tracer) Subscribe() chan *Event {
-	ch := make(chan *Event, 1024)
-	t.mu.Lock()
-	t.subs[ch] = struct{}{}
-	t.mu.Unlock()
-	return ch
-}
-
-func (t *Tracer) Unsubscribe(ch chan *Event) {
-	t.mu.Lock()
-	delete(t.subs, ch)
-	t.mu.Unlock()
-}
-
-func (e *Event) Matches(mt pods.Match) bool {
-	src, dst := e.Source().Addr().AsSlice(), e.Destination().Addr().AsSlice()
-	return mt.Matches(dst, e.SrcPort, e.DstPort) || mt.Matches(src, e.SrcPort, e.DstPort)
+	t.events.Publish(e)
 }
 
 // Counters returns the counters of the watched pods, or only of those in pods if it is not nil.

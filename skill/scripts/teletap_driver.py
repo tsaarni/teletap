@@ -241,6 +241,16 @@ def _event_detail(e: dict) -> str:
         return f"{e.get('tcp_old_state', '')} -> {e.get('tcp_state', '')}"
     if e["event_name"] == "skb.drop":
         return e.get("drop_reason", "")
+    if e["event_name"] == "container.start":
+        return f"{e.get('container', '')} pid {e.get('pid', '')}"
+    if e["event_name"] == "container.exit":
+        return f"{e.get('container', '')} code {e.get('exit_code', '')} {e.get('reason', '')}".rstrip()
+    if e["event_name"] == "container.oom_kill":
+        return " ".join(str(e[k]) for k in ("container", "command", "pid") if k in e)
+    if e["event_name"].startswith("threshold."):
+        value, limit = e.get("metric_value", "-"), e.get("threshold_value", "")
+        return (f"{e.get('container', '')} {e.get('threshold_name', '')}: {e.get('metric', '')} "
+                f"{value} (threshold {limit}, recording {e.get('recording_name', '')})")  # fmt: skip
     return e.get("tcp_state", "")
 
 
@@ -776,10 +786,10 @@ class Teletap:
         return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), STATS_COLUMNS)
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
-               event_names: Any = None, duration: float = 0,
+               event_names: Any = None, duration: float = 0, containers: Any = None,
                resolve: bool = True) -> Events:  # fmt: skip
-        params = _params(pods=pods, peers=peers, ports=ports, event_names=event_names,
-                         duration=duration)  # fmt: skip
+        params = _params(pods=pods, containers=containers, peers=peers, ports=ports,
+                         event_names=event_names, duration=duration)  # fmt: skip
         names = self.ip_names() if resolve else {}
         return Events(self.nodes, params, names)
 

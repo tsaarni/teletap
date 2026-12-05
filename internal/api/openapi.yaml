@@ -757,9 +757,10 @@ paths:
       summary: Stream TCP, packet drop, container and threshold events
       description: |
         One JSON object per line, as they happen, until `duration` or the client
-        disconnects. `peers` and `ports` filter the network events, `containers`
-        the container events. Without tracing on the node, only `container.*` and
-        `threshold.*` events.
+        disconnects. `pods` includes `host_network` pods and pods that start
+        during the stream. `peers` and `ports` filter the network events,
+        `containers` the container and threshold events. Without tracing on the
+        node, only `container.*` and `threshold.*` events.
       operationId: streamEvents
       parameters:
         - $ref: "#/components/parameters/pods"

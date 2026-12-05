@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/pods"
 	"github.com/tsaarni/teletap/internal/resource"
 )
@@ -125,6 +126,7 @@ type Status struct {
 type Manager struct {
 	pods    *pods.Resolver
 	network func() map[string]resource.NetworkStats
+	events  *event.Hub
 
 	mu   sync.Mutex
 	recs map[string]*entry
@@ -139,13 +141,14 @@ type entry struct {
 	mu      sync.Mutex
 	rounds  []Round
 	late    int
-	crossed map[string]bool // "<threshold>:<pod>/<container>"
+	crossed map[string]check // by "<threshold>:<pod>/<container>"
 	err     string
 }
 
-// New returns a Manager. network returns the tracing totals by pod; it may be nil.
-func New(r *pods.Resolver, network func() map[string]resource.NetworkStats) *Manager {
-	return &Manager{pods: r, network: network, recs: map[string]*entry{}}
+// New returns a Manager that publishes threshold events to events. network returns the tracing totals by
+// pod. Both may be nil.
+func New(r *pods.Resolver, network func() map[string]resource.NetworkStats, events *event.Hub) *Manager {
+	return &Manager{pods: r, network: network, events: events, recs: map[string]*entry{}}
 }
 
 // Put starts or replaces a recording. A recording replaced with the same spec keeps its samples.
@@ -165,7 +168,7 @@ func (m *Manager) Put(spec Spec) (*Recording, error) {
 		old.stop()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &entry{spec: spec, created: time.Now().UTC(), expires: expiry(spec), stop: cancel, crossed: map[string]bool{}}
+	e := &entry{spec: spec, created: time.Now().UTC(), expires: expiry(spec), stop: cancel, crossed: map[string]check{}}
 	m.recs[spec.Name] = e
 	go m.run(ctx, e)
 	return e.view(m.pods.Node), nil
@@ -290,28 +293,84 @@ func (m *Manager) sample(ctx context.Context, e *entry, sampler *resource.Sample
 		}
 		rows = sampler.Round(targets, network)
 	}
-	crossed := e.thresholds(rows)
+	checks := e.thresholds(rows)
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if err != nil {
 		e.err = err.Error()
+		e.mu.Unlock()
 		return
 	}
 	e.err = ""
 	if time.Since(start) > e.spec.interval() {
 		e.late++
 	}
-	e.crossed = crossed
+	var events []*event.Event
+	sampled := map[string]bool{}
+	for _, t := range targets {
+		sampled[t.Pod.Ref()] = true
+	}
+	e.crossed, events = crossings(e.crossed, checks, sampled)
 	if len(e.rounds) == maxRounds {
 		e.rounds = slices.Delete(e.rounds, 0, 1)
 	}
 	e.rounds = append(e.rounds, Round{At: start.UTC(), Rows: rows})
+	e.mu.Unlock()
+
+	if m.events != nil {
+		for _, ev := range events {
+			ev.Time, ev.RecordingName = start.UTC(), e.spec.Name
+			m.events.Publish(ev)
+		}
+	}
 }
 
-// thresholds returns the thresholds crossed in rows.
-func (e *entry) thresholds(rows []resource.PodStats) map[string]bool {
-	out := map[string]bool{}
+// check is a threshold compared with the metric of one container in one sample.
+type check struct {
+	threshold, metric, pod, container string
+	value, limit                      float64
+	hasValue, over                    bool
+}
+
+func (c check) event(name string) *event.Event {
+	return &event.Event{
+		EventName: name, Pod: c.pod, Container: c.container, ThresholdName: c.threshold,
+		Metric: c.metric, MetricValue: new(c.value), ThresholdValue: new(c.limit),
+	}
+}
+
+// crossings returns the thresholds crossed now and the events since crossed. A container without a value
+// keeps its state while its pod is sampled (it may restart), then goes silently.
+func crossings(crossed, checks map[string]check, sampled map[string]bool) (map[string]check, []*event.Event) {
+	now := map[string]check{}
+	for k, c := range crossed {
+		if !checks[k].hasValue && sampled[c.pod] {
+			now[k] = c
+		}
+	}
+	var events []*event.Event
+	for _, k := range slices.Sorted(maps.Keys(checks)) {
+		c := checks[k]
+		if !c.hasValue {
+			continue
+		}
+		_, was := crossed[k]
+		switch {
+		case c.over:
+			now[k] = c
+			if !was {
+				events = append(events, c.event(event.ThresholdCrossed))
+			}
+		case was:
+			events = append(events, c.event(event.ThresholdCleared))
+		}
+	}
+	return now, events
+}
+
+// thresholds checks every threshold on every container in rows, by "<threshold>:<pod>/<container>".
+func (e *entry) thresholds(rows []resource.PodStats) map[string]check {
+	out := map[string]check{}
 	if len(e.spec.Thresholds) == 0 {
 		return out
 	}
@@ -321,11 +380,16 @@ func (e *entry) thresholds(rows []resource.PodStats) map[string]bool {
 			if err != nil {
 				continue
 			}
+			name, _ := m["name"].(string)
 			for _, t := range e.spec.Thresholds {
-				v, ok := lookup(m, strings.Split(t.Metric, "."))
-				if ok && ((t.Above != nil && v > *t.Above) || (t.Below != nil && v < *t.Below)) {
-					out[fmt.Sprintf("%s:%s/%v", t.Name, row.Pod, m["name"])] = true
+				ck := check{threshold: t.Name, metric: t.Metric, pod: row.Pod, container: name}
+				ck.value, ck.hasValue = lookup(m, strings.Split(t.Metric, "."))
+				if t.Above != nil {
+					ck.limit, ck.over = *t.Above, ck.hasValue && ck.value > *t.Above
+				} else {
+					ck.limit, ck.over = *t.Below, ck.hasValue && ck.value < *t.Below
 				}
+				out[fmt.Sprintf("%s:%s/%s", t.Name, row.Pod, name)] = ck
 			}
 		}
 	}
@@ -349,7 +413,8 @@ func (e *entry) view(node string) *Recording {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := Status{Node: node, Samples: len(e.rounds), Late: e.late, Error: e.err, Pods: []string{}, Latest: []resource.PodStats{}}
-	st.Crossed = slices.Sorted(maps.Keys(e.crossed))
+	st.Crossed = slices.AppendSeq([]string{}, maps.Keys(e.crossed))
+	slices.Sort(st.Crossed)
 	if n := len(e.rounds); n > 0 {
 		st.Latest = e.rounds[n-1].Rows
 		for _, r := range st.Latest {

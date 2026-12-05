@@ -37,8 +37,8 @@ type Target struct {
 	Containers []pods.Container
 }
 
-// Targets resolves the local pods selected by podSels (all if empty) and their running containers whose
-// name matches one of containers (all if empty). Host-network pods are included.
+// Targets resolves the local pods selected by podSels (all if empty), host-network ones included, and
+// their running containers whose name matches one of containers (all if empty), if any.
 func Targets(ctx context.Context, r *pods.Resolver, podSels, containers []string) ([]Target, error) {
 	if err := ValidatePatterns(containers); err != nil {
 		return nil, err
@@ -65,9 +65,7 @@ func Targets(ctx context.Context, r *pods.Resolver, podSels, containers []string
 				t.Containers = append(t.Containers, c)
 			}
 		}
-		if len(t.Containers) > 0 {
-			out = append(out, t)
-		}
+		out = append(out, t)
 	}
 	return out, nil
 }
@@ -90,13 +88,16 @@ type Sampler struct {
 	prev    map[string]*Sample
 }
 
-// Round reads the targets and returns a row per pod. network holds the network totals by pod reference;
-// it may be nil.
+// Round reads the targets and returns a row per pod with containers. network holds the network totals by
+// pod reference; it may be nil.
 func (s *Sampler) Round(targets []Target, network map[string]NetworkStats) []PodStats {
 	cur := map[string]*Sample{}
 	rows := make([]PodStats, 0, len(targets))
 	now := time.Now().UTC()
 	for _, t := range targets {
+		if len(t.Containers) == 0 {
+			continue
+		}
 		row := PodStats{Timestamp: now, Pod: t.Pod.Ref(), Node: s.Node, Containers: []any{}}
 		if n, ok := network[row.Pod]; ok && !t.Pod.HostNetwork {
 			row.Network = n

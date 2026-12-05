@@ -14,11 +14,22 @@ const (
 	FieldTCPState    = "TELETAP_TCP_STATE"
 	FieldTCPOldState = "TELETAP_TCP_OLD_STATE"
 	// FieldDurationMs is for any timed event, not only connects.
-	FieldDurationMs    = "TELETAP_DURATION_MS"
-	FieldDropReason    = "TELETAP_DROP_REASON"
-	FieldFaultName     = "TELETAP_FAULT_NAME"
-	FieldFaultSpec     = "TELETAP_FAULT_SPEC"
-	FieldFaultCounters = "TELETAP_FAULT_COUNTERS"
+	FieldDurationMs = "TELETAP_DURATION_MS"
+	FieldDropReason = "TELETAP_DROP_REASON"
+	FieldContainer  = "TELETAP_CONTAINER"
+	FieldPID        = "TELETAP_PID"
+	FieldCommand    = "TELETAP_COMMAND"
+	FieldExitCode   = "TELETAP_EXIT_CODE"
+	// FieldReason is the reason of a container status in Kubernetes, such as OOMKilled.
+	FieldReason         = "TELETAP_REASON"
+	FieldRecordingName  = "TELETAP_RECORDING_NAME"
+	FieldThresholdName  = "TELETAP_THRESHOLD_NAME"
+	FieldMetric         = "TELETAP_METRIC"
+	FieldMetricValue    = "TELETAP_METRIC_VALUE"
+	FieldThresholdValue = "TELETAP_THRESHOLD_VALUE"
+	FieldFaultName      = "TELETAP_FAULT_NAME"
+	FieldFaultSpec      = "TELETAP_FAULT_SPEC"
+	FieldFaultCounters  = "TELETAP_FAULT_COUNTERS"
 
 	fieldStopReason      = "TELETAP_STOP_REASON"
 	fieldPacketsReceived = "TELETAP_PACKETS_RECEIVED"
@@ -35,6 +46,8 @@ const (
 var journalFields = []string{
 	FieldEventName, FieldTransport, FieldSrcAddress, FieldSrcPort, FieldDstAddress, FieldDstPort,
 	FieldCommunityID, FieldTCPState, FieldTCPOldState, FieldDurationMs, FieldDropReason,
+	FieldContainer, FieldPID, FieldCommand, FieldExitCode, FieldReason,
+	FieldRecordingName, FieldThresholdName, FieldMetric, FieldMetricValue, FieldThresholdValue,
 	FieldFaultName, FieldFaultSpec, FieldFaultCounters,
 	fieldStopReason, fieldPacketsReceived, fieldPacketsMatched, fieldPacketsWritten, fieldKernelDrops, fieldUserDrops,
 	fieldStopSummary,

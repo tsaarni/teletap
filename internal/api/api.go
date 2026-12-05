@@ -18,11 +18,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/pcapng"
 	"github.com/tsaarni/teletap/internal/pods"
 	"github.com/tsaarni/teletap/internal/recording"
+	"github.com/tsaarni/teletap/internal/resource"
 	"github.com/tsaarni/teletap/internal/trace"
 )
 
@@ -35,6 +37,7 @@ type Server struct {
 	Faults       *fault.Manager
 	Recordings   *recording.Manager
 	Tracer       *trace.Tracer
+	Events       *event.Hub
 	TracingError string
 	Version      string
 }
@@ -284,7 +287,7 @@ func (s *Server) annotators(ctx context.Context, pod *pods.Pod, tlsKeys bool) []
 	ref := pod.Ref()
 	as := []inspect.Annotator{
 		s.faultAnnotator(ref),
-		s.tracerAnnotator(ref),
+		s.eventAnnotator(ref),
 		{Name: s.Pods.NameOf},
 		inspect.NAT(s.Pods.IsClusterIP, s.Pods.NameOf),
 	}
@@ -380,25 +383,33 @@ func faultCounterNotes(start []inspect.CounterGroup, atEnd []*fault.Fault, ref s
 	return notes
 }
 
-const eventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
-	"matching the filter are systemd journal entries between the packets (Wireshark display " +
-	"filter: systemd_journal). Event times are the kernel's monotonic clock, converted to wall " +
-	"clock when teletap started, and packet times the realtime clock: expect small skew. Events " +
-	"are written as they arrive, so they can be slightly out of order with the packets."
+const eventsNote = "Container events (start, exit, OOM kill) and threshold events of recordings " +
+	"are systemd journal entries between the packets (Wireshark display filter: systemd_journal). " +
+	"Events are written as they arrive, so they can be slightly out of order with the packets."
 
-func (s *Server) tracerAnnotator(ref string) inspect.Annotator {
-	if s.Tracer == nil {
-		return inspect.Annotator{Start: func() []string {
-			return []string{"TCP events and process comments: not recorded, tracing is unavailable: " + s.TracingError}
-		}}
-	}
-	events := s.Tracer.Subscribe()
-	counters := func() []inspect.CounterGroup { return tracerCounters(s.Tracer.Counters(map[string]bool{ref: true})) }
+const tcpEventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
+	"are journal entries too. Their times are the kernel's monotonic clock, converted to wall " +
+	"clock when teletap started, and packet times the realtime clock: expect small skew."
+
+func (s *Server) eventAnnotator(ref string) inspect.Annotator {
+	events := s.Events.Subscribe()
 	var start []inspect.CounterGroup
+	counters := func() []inspect.CounterGroup {
+		if s.Tracer == nil {
+			return nil
+		}
+		return tracerCounters(s.Tracer.Counters(map[string]bool{ref: true}))
+	}
 	return inspect.Annotator{
-		Start: func() []string { start = counters(); return []string{eventsNote} },
+		Start: func() []string {
+			start = counters()
+			if s.Tracer == nil {
+				return []string{eventsNote, "TCP events and process comments: not recorded, tracing is unavailable: " + s.TracingError}
+			}
+			return []string{eventsNote, tcpEventsNote}
+		},
 		Events: func(ctx context.Context, out chan<- inspect.Note) {
-			forward(ctx, events, out, func(e *trace.Event) (inspect.Note, bool) {
+			forward(ctx, events, out, func(e *event.Event) (inspect.Note, bool) {
 				if e.Pod != ref {
 					return inspect.Note{}, false
 				}
@@ -406,7 +417,7 @@ func (s *Server) tracerAnnotator(ref string) inspect.Annotator {
 			})
 		},
 		End:   func() []string { return inspect.CounterDeltas(start, counters()) },
-		Close: func() { s.Tracer.Unsubscribe(events) },
+		Close: func() { s.Events.Unsubscribe(events) },
 	}
 }
 
@@ -476,7 +487,7 @@ func (s *Server) flowOwner(
 	}, ""
 }
 
-func eventNote(e *trace.Event) inspect.Note {
+func eventNote(e *event.Event) inspect.Note {
 	n := inspect.Note{Time: e.Time, Proto: e.Transport, Src: e.Source(), Dst: e.Destination()}
 	n.Message = eventMessage(e)
 	add := func(name, v string) {
@@ -499,11 +510,33 @@ func eventNote(e *trace.Event) inspect.Note {
 	add(inspect.FieldCommunityID, e.CommunityID)
 	add(inspect.FieldTCPState, e.TCPState)
 	add(inspect.FieldTCPOldState, e.TCPOldState)
-	if e.EventName == trace.EventConnect {
+	if e.EventName == event.TCPConnect {
 		add(inspect.FieldDurationMs, strconv.FormatFloat(e.DurationMs, 'f', 3, 64))
 	}
 	add(inspect.FieldDropReason, e.DropReason)
+	add(inspect.FieldContainer, e.Container)
+	if e.PID != 0 {
+		add(inspect.FieldPID, strconv.Itoa(e.PID))
+	}
+	add(inspect.FieldCommand, e.Command)
+	if e.ExitCode != nil {
+		add(inspect.FieldExitCode, strconv.Itoa(*e.ExitCode))
+	}
+	add(inspect.FieldReason, e.Reason)
+	add(inspect.FieldRecordingName, e.RecordingName)
+	add(inspect.FieldThresholdName, e.ThresholdName)
+	add(inspect.FieldMetric, e.Metric)
+	add(inspect.FieldMetricValue, number(e.MetricValue))
+	add(inspect.FieldThresholdValue, number(e.ThresholdValue))
 	return n
+}
+
+// number formats v in the shortest form, or "" if v is nil.
+func number(v *float64) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*v, 'f', -1, 64)
 }
 
 var dropHints = map[string]string{
@@ -512,20 +545,23 @@ var dropHints = map[string]string{
 	"NO_SOCKET":      "no socket for the port",
 }
 
-func eventMessage(e *trace.Event) string {
+func eventMessage(e *event.Event) string {
+	if !e.Network() {
+		return otherEventMessage(e)
+	}
 	conn := endpointText(e.SrcAddress, e.SrcPort) + " -> " + endpointText(e.DstAddress, e.DstPort)
 	switch e.EventName {
-	case trace.EventConnect:
+	case event.TCPConnect:
 		return "TCP connected " + conn + " in " + strconv.FormatFloat(e.DurationMs, 'f', 1, 64) + " ms"
-	case trace.EventState:
+	case event.TCPState:
 		return "TCP state " + conn + ": " + e.TCPOldState + " -> " + e.TCPState
-	case trace.EventRetransmit:
+	case event.TCPRetransmit:
 		return "TCP retransmit " + conn + inState(e.TCPState)
-	case trace.EventResetSent:
+	case event.TCPResetSent:
 		return "TCP RST sent " + conn + inState(e.TCPState)
-	case trace.EventResetReceived:
+	case event.TCPResetReceived:
 		return "TCP RST received " + conn + inState(e.TCPState)
-	case trace.EventDrop:
+	case event.SkbDrop:
 		msg := "kernel drop " + strings.ToUpper(e.Transport) + " " + conn + ": " + e.DropReason
 		if h, ok := dropHints[e.DropReason]; ok {
 			msg += " (" + h + ")"
@@ -533,6 +569,48 @@ func eventMessage(e *trace.Event) string {
 		return msg
 	}
 	return e.EventName + " " + e.Transport + " " + conn + inState(e.TCPState)
+}
+
+// otherEventMessage returns the message of a container or threshold event.
+func otherEventMessage(e *event.Event) string {
+	switch e.EventName {
+	case event.ContainerStart:
+		msg := "container " + e.Container + " started"
+		if e.PID != 0 {
+			msg += ", pid " + strconv.Itoa(e.PID)
+		}
+		return msg
+	case event.ContainerExit:
+		msg := "container " + e.Container + " exited"
+		if e.ExitCode != nil {
+			msg += " with code " + strconv.Itoa(*e.ExitCode)
+		}
+		if e.Reason != "" {
+			msg += ": " + e.Reason
+		}
+		return msg
+	case event.ContainerOOMKill:
+		msg := "OOM killer killed a process in container " + e.Container
+		if e.Command != "" {
+			msg += ": " + e.Command
+		}
+		if e.PID != 0 {
+			msg += " pid " + strconv.Itoa(e.PID)
+		}
+		return msg
+	case event.ThresholdCrossed, event.ThresholdCleared:
+		cmp := ", threshold"
+		if e.EventName == event.ThresholdCrossed && e.MetricValue != nil && e.ThresholdValue != nil {
+			cmp = " >"
+			if *e.MetricValue < *e.ThresholdValue {
+				cmp = " <"
+			}
+		}
+		verb := strings.TrimPrefix(e.EventName, "threshold.")
+		return "threshold " + e.ThresholdName + " " + verb + ": " + e.Metric + " " + number(e.MetricValue) + cmp + " " +
+			number(e.ThresholdValue) + " (recording " + e.RecordingName + ")"
+	}
+	return e.EventName
 }
 
 // endpointText formats an address and port as ip:port, the address alone without a port, or * without
@@ -766,20 +844,25 @@ func (s *Server) selection(ctx context.Context, q url.Values) ([]*pods.Pod, pods
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	if s.Tracer == nil {
-		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
-		return
-	}
 	q := r.URL.Query()
-	ps, mt, err := s.selection(r.Context(), q)
+	_, mt, err := s.selection(r.Context(), q)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	podSet := refSet(ps, len(q["pods"]) > 0)
-	names := map[string]bool{}
+	// selection drops host-network pods, but their container and threshold events are wanted.
+	podSet, err := s.localPodSet(r.Context(), q["pods"])
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	f := eventFilter{pods: podSet, names: map[string]bool{}, containers: q["containers"], match: mt}
+	if err := resource.ValidatePatterns(f.containers); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	for _, n := range q["event_names"] {
-		names[n] = true
+		f.names[n] = true
 	}
 	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
 	if err != nil {
@@ -788,8 +871,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cancel()
 
-	ch := s.Tracer.Subscribe()
-	defer s.Tracer.Unsubscribe(ch)
+	ch := s.Events.Subscribe()
+	defer s.Events.Unsubscribe(ch)
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(200)
 	flush := flusher(w)
@@ -800,7 +883,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case e := <-ch:
-			if podSet != nil && !podSet[e.Pod] || len(names) > 0 && !names[e.EventName] || !e.Matches(mt) {
+			if f.pods != nil && !f.pods[e.Pod] && e.EventName == event.ContainerStart {
+				// A new pod may match: the selectors were resolved when the stream started.
+				if set, err := s.localPodSet(ctx, q["pods"]); err == nil {
+					f.pods = set
+				}
+			}
+			if !f.keep(e) {
 				continue
 			}
 			if enc.Encode(e) != nil {
@@ -811,15 +900,51 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func refSet(ps []*pods.Pod, selective bool) map[string]bool {
-	if !selective {
-		return nil
+// localPodSet returns the refs of the local pods matching sels, host-network pods included, or nil
+// without sels.
+func (s *Server) localPodSet(ctx context.Context, sels []string) (map[string]bool, error) {
+	if len(sels) == 0 {
+		return nil, nil
+	}
+	parsed, err := pods.ParseSelectors(sels)
+	if err != nil {
+		return nil, err
+	}
+	local, err := s.Pods.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ps, err := s.Pods.Local(ctx, parsed, local)
+	if err != nil {
+		return nil, err
 	}
 	set := map[string]bool{}
 	for _, p := range ps {
 		set[p.Ref()] = true
 	}
-	return set
+	return set, nil
+}
+
+// eventFilter selects the events of /events. Nil pods and empty names or containers keep all.
+type eventFilter struct {
+	pods       map[string]bool
+	names      map[string]bool
+	containers []string
+	match      pods.Match
+}
+
+func (f *eventFilter) keep(e *event.Event) bool {
+	switch {
+	case f.pods != nil && !f.pods[e.Pod], len(f.names) > 0 && !f.names[e.EventName]:
+		return false
+	case len(f.containers) > 0 && e.Container != "" && !resource.MatchAny(f.containers, e.Container):
+		return false
+	case e.Network():
+		// Either end of a network event can be the peer.
+		src, dst := e.Source().Addr().AsSlice(), e.Destination().Addr().AsSlice()
+		return f.match.Matches(dst, e.SrcPort, e.DstPort) || f.match.Matches(src, e.SrcPort, e.DstPort)
+	}
+	return true
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

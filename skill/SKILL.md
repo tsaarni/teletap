@@ -169,7 +169,7 @@ tt.recording("m"); tt.recordings(); tt.delete_recording("m"); tt.clear_recording
 - A recording samples every node's matching containers every `interval_s` (default 1, minimum 0.1) and keeps the last 3600 rounds. It follows pods as they come and go, and ends at `ttl_s`, on `delete`, at the end of a `with` block, or when teletap stops. `record` with the same spec (only `ttl_s` changed) keeps the samples; another spec starts over.
 - Windows: `last_s`, or `from_`/`to` as datetimes, epoch seconds or RFC 3339. Node clocks decide what is in the window.
 - `summary` rows are per pod and container, so nodes merge. Cumulative fields become `{delta}` over the window, counting a restart of the counter (a container restart) as from zero. `compare` turns deltas into `_per_s` rates, so windows of different lengths compare.
-- `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.
+- `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. Crossing and coming back send `threshold.crossed` and `threshold.cleared` to `tt.events()` and captures. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.
 
 Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected); tables print them as `ip:port`.
 
@@ -184,6 +184,7 @@ ev.wait(event_name="tcp.connect", timeout=10)  # until a matching event arrives
 ev                                   # <Events running: 7 {'skb.drop:QDISC_DROP': 3, 'tcp.retransmit': 2, ...}>
 ev.where(event_name="skb.drop")      # rows: the fields below, as in captures, and node, destination_name
 ev.stop()
+tt.events("demo/app=client", containers="app", event_names=["container.exit", "container.oom_kill"])
 
 cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, whichever node; 0 = until cap.stop()
 tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
@@ -198,22 +199,24 @@ The pcapng file holds:
 
 - Packets of the pod's eth0. Egress is captured after netem, so packets an egress fault drops never show; ingress faults act on the host veth, before eth0. Names of pod and Service IPs (`tshark -N n`).
 - Comments on the first packet of each TCP/UDP flow: `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` (often on the SYN-ACK: kube-proxy's NAT entry comes after the SYN), `SNAT: peer sees source ip:port`, `socket owner: curl pid 123 (container app)`.
-- Events as systemd journal entries between the packets: the pod's TCP events that match the capture filter, the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
+- Events as systemd journal entries between the packets: the pod's TCP events, container events, threshold events of recordings, the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
 - TLS keys (`tls_keys=True`) for handshakes in the capture, from the `SSLKEYLOGFILE` (absolute path) of the process owning the socket.
 
 Plugin fields are `teletap.` and the journal field name in lower case without `TELETAP_`. A field without a value is left out.
 
 | Field | Value |
 |---|---|
-| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
+| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`, `container.exit`, `container.oom_kill`, `threshold.crossed`, `threshold.cleared`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
 | `teletap.message` | one-line summary, also the Info column |
 | `teletap.source_address`, `.source_port`, `.destination_address`, `.destination_port`, `.network_transport` | the source of socket events is the pod's end; ports are numbers |
 | `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
 | `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
+| `teletap.container`, `.pid`, `.command`, `.exit_code`, `.reason` | container events; `reason` as in the Kubernetes container status (`Completed`, `Error`, `OOMKilled`) |
+| `teletap.recording_name`, `.threshold_name`, `.metric`, `.metric_value`, `.threshold_value` | threshold events; values are numbers |
 | `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
 | `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop` |
 | `teletap.stop_summary` | on `capture.stop`, repeated, one per line: counter changes during the capture (injected faults, TCP events, kernel drops, nstat), TLS keys; print with `-E aggregator='\|'` |
-| `teletap.dnat`, `.snat`, `.command`, `.pid`, `.container` | from the packet comments, on the packet |
+| `teletap.dnat`, `.snat`, `.command`, `.pid`, `.container` | from the packet comments, on the packet (`.command`, `.pid`, `.container` also on events) |
 
 ```bash
 tshark -r x.pcapng -Y teletap.event_name -T fields -e frame.number -e teletap.event_name -e teletap.message
@@ -225,7 +228,7 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 
 - `fault.counters` and `capture.stop` are written only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`.
 - Event times come from the kernel's monotonic clock and events are written as they arrive: expect small skew and reordering against the packets.
-- Without tracing on the node there are only fault events, and a section header comment says why.
+- Without tracing on the node there are no TCP events or socket owners, and a section header comment says why.
 - Packets lost in the kernel or in teletap's 16 MB queue (client too slow) are counted in `frame.drop_count` of the packet after the gap.
 
 `tt.events()` rows and capture events have the same names and fields (`event_name`, `network_transport`, `source_address`, ...).
@@ -237,8 +240,12 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 | `tcp.retransmit` | Retransmitted segment, with socket state (`SYN_SENT` = connect retries) |
 | `tcp.reset_sent`, `tcp.reset_received` | RST, with socket state |
 | `skb.drop` | Packet freed by the kernel with a reason: `QDISC_DROP` (netem loss), `NETFILTER_DROP` (reject, firewalls), `NO_SOCKET` (nothing listening, or socket gone), ... |
+| `container.start` | Container started, `container` and `pid` |
+| `container.exit` | Container ended, `exit_code` and `reason` (`Completed`, `Error`, `OOMKilled`) |
+| `container.oom_kill` | The OOM killer killed a process of `container`. The container may keep running; if it ends, `container.exit` with `OOMKilled` follows |
+| `threshold.crossed`, `threshold.cleared` | A sample of recording `recording_name` went over (or under) `threshold_name`, or came back: `metric`, `metric_value`, `threshold_value` |
 
-For socket events the source is the pod's end. A socket that has not bound a port yet has no source port.
+For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only.
 
 ## REST API
 

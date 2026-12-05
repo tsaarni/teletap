@@ -2,18 +2,33 @@ local p = Proto("teletap", "teletap")
 
 local names = {
 	"MESSAGE", "EVENT_NAME", "NETWORK_TRANSPORT", "SOURCE_ADDRESS", "DESTINATION_ADDRESS", "COMMUNITY_ID",
-	"TCP_STATE", "TCP_OLD_STATE", "DROP_REASON", "FAULT_NAME", "FAULT_SPEC", "FAULT_COUNTERS", "STOP_REASON",
-	"STOP_SUMMARY",
+	"TCP_STATE", "TCP_OLD_STATE", "DROP_REASON", "REASON", "RECORDING_NAME", "THRESHOLD_NAME", "METRIC",
+	"FAULT_NAME", "FAULT_SPEC", "FAULT_COUNTERS", "STOP_REASON", "STOP_SUMMARY",
 }
 local counts = {
 	"PACKETS_RECEIVED", "PACKETS_MATCHED", "PACKETS_WRITTEN", "PACKETS_KERNEL_DROPPED", "PACKETS_USER_DROPPED",
 }
+
+-- Shared by the packet comments and the journal fields: a field name can be registered once.
+local command = ProtoField.string("teletap.command", "Command")
+local pid = ProtoField.uint32("teletap.pid", "PID")
+local container = ProtoField.string("teletap.container", "Container")
+
 local journal = {
 	SOURCE_PORT = ProtoField.uint16("teletap.source_port", "SOURCE_PORT"),
 	DESTINATION_PORT = ProtoField.uint16("teletap.destination_port", "DESTINATION_PORT"),
 	DURATION_MS = ProtoField.double("teletap.duration_ms", "DURATION_MS"),
+	EXIT_CODE = ProtoField.int32("teletap.exit_code", "EXIT_CODE"),
+	METRIC_VALUE = ProtoField.double("teletap.metric_value", "METRIC_VALUE"),
+	THRESHOLD_VALUE = ProtoField.double("teletap.threshold_value", "THRESHOLD_VALUE"),
+	["CONTAINER"] = container,
+	["PID"] = pid,
+	["COMMAND"] = command,
 }
-local numeric = { SOURCE_PORT = tonumber, DESTINATION_PORT = tonumber, DURATION_MS = tonumber }
+local numeric = {
+	SOURCE_PORT = tonumber, DESTINATION_PORT = tonumber, DURATION_MS = tonumber, EXIT_CODE = tonumber,
+	METRIC_VALUE = tonumber, THRESHOLD_VALUE = tonumber, PID = tonumber,
+}
 for _, n in ipairs(counts) do
 	journal[n] = ProtoField.uint64("teletap." .. n:lower(), n)
 	numeric[n] = function(v) return UInt64.new(tonumber(v)) end
@@ -24,11 +39,8 @@ end
 
 local dnat = ProtoField.string("teletap.dnat", "DNAT to")
 local snat = ProtoField.string("teletap.snat", "SNAT to")
-local command = ProtoField.string("teletap.command", "Socket owner")
-local pid = ProtoField.uint32("teletap.pid", "PID")
-local container = ProtoField.string("teletap.container", "Container")
 
-p.fields = { dnat, snat, command, pid, container }
+p.fields = { dnat, snat }
 for _, f in pairs(journal) do
 	table.insert(p.fields, f)
 end

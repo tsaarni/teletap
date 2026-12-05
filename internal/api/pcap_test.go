@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/trace"
@@ -67,32 +68,54 @@ func TestTracerCounters(t *testing.T) {
 func TestEventNote(t *testing.T) {
 	ts := time.Unix(100, 0)
 	for _, tc := range []struct {
-		e    trace.Event
+		e    event.Event
 		msg  string
 		flds string
 	}{
-		{trace.Event{EventName: trace.EventConnect, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 40000,
+		{event.Event{EventName: event.TCPConnect, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 40000,
 			DstAddress: "10.0.0.2", DstPort: 80, CommunityID: "1:3k1SoWXs/FltHw2aBCgUTgbDQF4=",
 			TCPState: "ESTABLISHED", DurationMs: 1.234},
 			"TCP connected 10.0.0.1:40000 -> 10.0.0.2:80 in 1.2 ms",
 			"EVENT_NAME=tcp.connect NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=40000 " +
 				"DESTINATION_ADDRESS=10.0.0.2 DESTINATION_PORT=80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
 				"TCP_STATE=ESTABLISHED DURATION_MS=1.234"},
-		{trace.Event{EventName: trace.EventState, Transport: "tcp", SrcAddress: "fd00::1", SrcPort: 80,
+		{event.Event{EventName: event.TCPState, Transport: "tcp", SrcAddress: "fd00::1", SrcPort: 80,
 			DstAddress: "fd00::2", DstPort: 5000, CommunityID: "1:P8rC/OhoM9wI549ouPldUnZ5UzM=",
 			TCPState: "CLOSE_WAIT", TCPOldState: "ESTABLISHED"},
 			"TCP state [fd00::1]:80 -> [fd00::2]:5000: ESTABLISHED -> CLOSE_WAIT",
 			"EVENT_NAME=tcp.state NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=fd00::1 SOURCE_PORT=80 " +
 				"DESTINATION_ADDRESS=fd00::2 DESTINATION_PORT=5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
 				"TCP_STATE=CLOSE_WAIT TCP_OLD_STATE=ESTABLISHED"},
-		{trace.Event{EventName: trace.EventDrop, Transport: "tcp", SrcAddress: "10.0.0.2", SrcPort: 80,
+		{event.Event{EventName: event.SkbDrop, Transport: "tcp", SrcAddress: "10.0.0.2", SrcPort: 80,
 			DstAddress: "10.0.0.1", DropReason: "NO_SOCKET"},
 			"kernel drop TCP 10.0.0.2:80 -> 10.0.0.1: NO_SOCKET (no socket for the port)",
 			"EVENT_NAME=skb.drop NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.2 SOURCE_PORT=80 " +
 				"DESTINATION_ADDRESS=10.0.0.1 DROP_REASON=NO_SOCKET"},
-		{trace.Event{EventName: trace.EventRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1},
+		{event.Event{EventName: event.TCPRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1},
 			"TCP retransmit 10.0.0.1:1 -> *",
 			"EVENT_NAME=tcp.retransmit NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=1"},
+		{event.Event{EventName: event.ContainerStart, Container: "app", PID: 123},
+			"container app started, pid 123",
+			"EVENT_NAME=container.start CONTAINER=app PID=123"},
+		{event.Event{EventName: event.ContainerExit, Container: "app", ExitCode: new(137), Reason: "OOMKilled"},
+			"container app exited with code 137: OOMKilled",
+			"EVENT_NAME=container.exit CONTAINER=app EXIT_CODE=137 REASON=OOMKilled"},
+		{event.Event{EventName: event.ContainerExit, Container: "app", ExitCode: new(0), Reason: "Completed"},
+			"container app exited with code 0: Completed",
+			"EVENT_NAME=container.exit CONTAINER=app EXIT_CODE=0 REASON=Completed"},
+		{event.Event{EventName: event.ContainerOOMKill, Container: "app"},
+			"OOM killer killed a process in container app",
+			"EVENT_NAME=container.oom_kill CONTAINER=app"},
+		{event.Event{EventName: event.ThresholdCrossed, Container: "app", RecordingName: "r", ThresholdName: "mem",
+			Metric: "memory.limit_utilization_pct", MetricValue: new(93.1), ThresholdValue: new(90.0)},
+			"threshold mem crossed: memory.limit_utilization_pct 93.1 > 90 (recording r)",
+			"EVENT_NAME=threshold.crossed CONTAINER=app RECORDING_NAME=r THRESHOLD_NAME=mem " +
+				"METRIC=memory.limit_utilization_pct METRIC_VALUE=93.1 THRESHOLD_VALUE=90"},
+		{event.Event{EventName: event.ThresholdCleared, Container: "app", RecordingName: "r", ThresholdName: "idle",
+			Metric: "cpu.usage_cores", MetricValue: new(0.5), ThresholdValue: new(0.1)},
+			"threshold idle cleared: cpu.usage_cores 0.5, threshold 0.1 (recording r)",
+			"EVENT_NAME=threshold.cleared CONTAINER=app RECORDING_NAME=r THRESHOLD_NAME=idle " +
+				"METRIC=cpu.usage_cores METRIC_VALUE=0.5 THRESHOLD_VALUE=0.1"},
 	} {
 		tc.e.Time = ts
 		n := eventNote(&tc.e)
@@ -163,10 +186,10 @@ func TestFaultNotes(t *testing.T) {
 }
 
 func TestForward(t *testing.T) {
-	events := make(chan *trace.Event, 4)
+	events := make(chan *event.Event, 4)
 	out := make(chan inspect.Note)
-	ev := func(pod string) *trace.Event {
-		return &trace.Event{Pod: pod, EventName: trace.EventRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1}
+	ev := func(pod string) *event.Event {
+		return &event.Event{Pod: pod, EventName: event.TCPRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1}
 	}
 	for _, pod := range []string{"demo/b", "demo/a", "demo/a"} {
 		events <- ev(pod)
@@ -174,7 +197,7 @@ func TestForward(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		forward(ctx, events, out, func(e *trace.Event) (inspect.Note, bool) { return eventNote(e), e.Pod == "demo/a" })
+		forward(ctx, events, out, func(e *event.Event) (inspect.Note, bool) { return eventNote(e), e.Pod == "demo/a" })
 		close(done)
 	}()
 	select {
@@ -193,15 +216,19 @@ func TestForward(t *testing.T) {
 }
 
 func TestAnnotatorStart(t *testing.T) {
-	s := &Server{Faults: fault.New(nil, nil), TracingError: "no BTF"}
+	s := &Server{Faults: fault.New(nil, nil), Events: event.NewHub(), TracingError: "no BTF"}
 	a := s.faultAnnotator("demo/a")
 	defer a.Close()
 	if got := a.Start(); strings.Join(got, "|") != "injected faults at start: none|"+faultChangesNote {
 		t.Errorf("faults: %q", got)
 	}
-	if got := s.tracerAnnotator("demo/a"); got.Events != nil || got.Close != nil ||
-		strings.Join(got.Start(), "|") != "TCP events and process comments: not recorded, tracing is unavailable: no BTF" {
-		t.Errorf("tracer: %q", got.Start())
+	ev := s.eventAnnotator("demo/a")
+	defer ev.Close()
+	if got := ev.Start(); strings.Join(got, "|") != eventsNote+"|TCP events and process comments: not recorded, tracing is unavailable: no BTF" {
+		t.Errorf("events: %q", got)
+	}
+	if got := ev.End(); len(got) != 0 {
+		t.Errorf("events end: %q", got)
 	}
 }
 
