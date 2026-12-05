@@ -9,7 +9,7 @@ import (
 
 // luaPatterns returns the patterns of the :match calls in the Wireshark plugin, as Go regular expressions.
 func luaPatterns(t *testing.T) []*regexp.Regexp {
-	src, err := os.ReadFile("../../wireshark/teletap.lua")
+	src, err := os.ReadFile("../../skill/wireshark/teletap.lua")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,13 +101,13 @@ func TestLuaCommentPatterns(t *testing.T) {
 }
 
 func TestLuaJournalFields(t *testing.T) {
-	src, err := os.ReadFile("../../wireshark/teletap.lua")
+	src, err := os.ReadFile("../../skill/wireshark/teletap.lua")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range append([]string{"MESSAGE"}, journalFields...) {
 		if !strings.Contains(string(src), `"`+strings.TrimPrefix(f, "TELETAP_")+`"`) {
-			t.Errorf("wireshark/teletap.lua has no field %s", f)
+			t.Errorf("skill/wireshark/teletap.lua has no field %s", f)
 		}
 	}
 }

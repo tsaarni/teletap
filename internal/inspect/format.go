@@ -163,7 +163,7 @@ func (e *pcapngEncoder) end(st *streamStats, reason string) error {
 		}
 	}
 	now := time.Now()
-	stop := Note{Time: now, Message: strings.Join(lines, "; "), Fields: []pcapng.Field{
+	stop := Note{Time: now, Message: lines[0], Fields: []pcapng.Field{
 		{Name: FieldEventName, Value: "capture.stop"},
 		{Name: fieldStopReason, Value: reason},
 		{Name: fieldPacketsReceived, Value: strconv.FormatUint(st.received.Load(), 10)},
@@ -172,6 +172,9 @@ func (e *pcapngEncoder) end(st *streamStats, reason string) error {
 		{Name: fieldKernelDrops, Value: strconv.FormatUint(st.kernelDrops.Load(), 10)},
 		{Name: fieldUserDrops, Value: strconv.FormatUint(st.userDrops.Load(), 10)},
 	}}
+	for _, l := range lines[1:] {
+		stop.Fields = append(stop.Fields, pcapng.Field{Name: fieldStopSummary, Value: l})
+	}
 	if err := e.note(&stop); err != nil {
 		return err
 	}

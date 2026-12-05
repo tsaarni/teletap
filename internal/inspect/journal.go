@@ -24,6 +24,8 @@ const (
 	fieldPacketsWritten  = "TELETAP_PACKETS_WRITTEN"
 	fieldKernelDrops     = "TELETAP_PACKETS_KERNEL_DROPPED"
 	fieldUserDrops       = "TELETAP_PACKETS_USER_DROPPED"
+	// fieldStopSummary is repeated, once per summary line.
+	fieldStopSummary = "TELETAP_STOP_SUMMARY"
 )
 
 // journalFields lists every field teletap writes besides MESSAGE. The Wireshark plugin must know them all.
@@ -32,4 +34,5 @@ var journalFields = []string{
 	FieldCommunityID, FieldTCPState, FieldTCPOldState, FieldDurationMs, FieldDropReason,
 	FieldFaultName, FieldFaultSpec, FieldFaultCounters,
 	fieldStopReason, fieldPacketsReceived, fieldPacketsMatched, fieldPacketsWritten, fieldKernelDrops, fieldUserDrops,
+	fieldStopSummary,
 }

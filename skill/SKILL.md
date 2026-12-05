@@ -155,7 +155,7 @@ tt.pcap("demo/app=tls-client", "/tmp/t.pcapng", tls_keys=True)          # with T
 cap.wait(); cap.stop()
 ```
 
-Read captures with tshark and the Wireshark plugin `wireshark/teletap.lua` from the teletap repository. If `tshark -G plugins` does not list it, add `-X lua_script:<repo>/wireshark/teletap.lua` (both at once fail with a duplicate registration). The driver writes whole blocks only, so a running capture can be read.
+Read captures with tshark and the Wireshark plugin `wireshark/teletap.lua` in this skill's directory. If `tshark -G plugins` does not list it, add `-X lua_script:<skill-dir>/wireshark/teletap.lua` (both at once fail with a duplicate registration). The driver writes whole blocks only, so a running capture can be read.
 
 The pcapng file holds:
 
@@ -174,12 +174,13 @@ Plugin fields are `teletap.` and the journal field name in lower case without `T
 | `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
 | `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
 | `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
-| `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop`; its message also lists the counter changes during the capture: injected faults, TCP events, kernel drops, nstat, TLS keys |
+| `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop` |
+| `teletap.stop_summary` | on `capture.stop`, repeated, one per line: counter changes during the capture (injected faults, TCP events, kernel drops, nstat), TLS keys; print with `-E aggregator='\|'` |
 | `teletap.dnat`, `.snat`, `.process`, `.pid`, `.container` | from the packet comments, on the packet |
 
 ```bash
 tshark -r x.pcapng -Y teletap.event_name -T fields -e frame.number -e teletap.event_name -e teletap.message
-tshark -r x.pcapng -Y 'teletap.event_name == "capture.stop"' -T fields -e teletap.message
+tshark -r x.pcapng -Y 'teletap.event_name == "capture.stop"' -T fields -E aggregator='|' -e teletap.stop_summary
 tshark -r x.pcapng -Y 'teletap.event_name contains "fault."' -T fields -e teletap.event_name -e teletap.fault_counters
 tshark -r x.pcapng --enable-protocol communityid -Y 'communityid.hash == "1:…" or teletap.community_id == "1:…"'  # event and its connection
 tshark -r x.pcapng -Y 'teletap.process == "curl"'                                                                # packets of curl's flows

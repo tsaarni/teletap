@@ -177,7 +177,8 @@ func TestEncoders(t *testing.T) {
 		t.Errorf("pcapng: IDB % x", idb[:16])
 	}
 	if !bytes.Contains(out, []byte("TELETAP_EVENT_NAME=capture.stop\nTELETAP_STOP_REASON=count\n")) ||
-		!bytes.Contains(out, []byte("MESSAGE=capture stopped: count; fault slow: no change\n")) {
+		!bytes.Contains(out, []byte("MESSAGE=capture stopped: count\n")) ||
+		!bytes.Contains(out, []byte("TELETAP_STOP_SUMMARY=fault slow: no change\n")) {
 		t.Error("pcapng: no capture.stop entry")
 	}
 	for _, s := range []string{"node worker", "Linux " + KernelRelease(), "teletap v1", "request: pod=demo/server",

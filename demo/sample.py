@@ -52,12 +52,12 @@ def summary(path: str) -> None:
     """Print the events in the capture with tshark and the teletap Wireshark plugin."""
     tshark = shutil.which("tshark")
     if not tshark:
-        print("no tshark: open the file in Wireshark with wireshark/teletap.lua")
+        print("no tshark: open the file in Wireshark with skill/wireshark/teletap.lua")
         return
     cmd = [tshark, "-r", path]
     plugins = subprocess.run([tshark, "-G", "plugins"], capture_output=True, text=True).stdout
     if "teletap.lua" not in plugins:
-        cmd += ["-X", "lua_script:" + os.path.join(ROOT, "wireshark", "teletap.lua")]
+        cmd += ["-X", "lua_script:" + os.path.join(ROOT, "skill", "wireshark", "teletap.lua")]
     cmd += ["-Y", "teletap.event_name", "-T", "fields"]
     cmd += ["-e", "teletap.event_name", "-e", "teletap.message"]
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
