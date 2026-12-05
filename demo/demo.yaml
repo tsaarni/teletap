@@ -1,5 +1,10 @@
-# Demo for teletap: a client sending steady HTTP load to echoserver.
-#   client -> Service echo:80 -> echoserver:8080
+# Demo for teletap: clients sending steady load to echoserver.
+#   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive)
+#   tls-client -> Service echo:443 -> echoserver:8443 (HTTPS, a new connection
+#                 per request)
+# Both TLS ends write their session keys to $SSLKEYLOGFILE, for decrypting
+# captures. The files grow without limit: demo only. The server certificate is
+# the Secret echo-cert, created by make demo.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -8,27 +13,47 @@ metadata:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: echo
+  name: echoserver
   namespace: demo
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: echo
+      app: echoserver
   template:
     metadata:
       labels:
-        app: echo
+        app: echoserver
     spec:
       containers:
-      - name: echo
+      - name: echoserver
         image: ghcr.io/tsaarni/echoserver:latest
         ports:
         - name: http
           containerPort: 8080
+        - name: https
+          containerPort: 8443
         env:
         - name: LOG_LEVEL
           value: info
+        - name: TLS_CERT_FILE
+          value: /certs/tls.crt
+        - name: TLS_KEY_FILE
+          value: /certs/tls.key
+        - name: SSLKEYLOGFILE
+          value: /tmp/tls-keys.log
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+        - name: tmp # the image has no /tmp
+          mountPath: /tmp
+      volumes:
+      - name: certs
+        secret:
+          secretName: echo-cert
+      - name: tmp
+        emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -37,11 +62,14 @@ metadata:
   namespace: demo
 spec:
   selector:
-    app: echo
+    app: echoserver
   ports:
   - name: http
     port: 80
     targetPort: 8080
+  - name: https
+    port: 443
+    targetPort: 8443
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -63,6 +91,33 @@ spec:
         image: teletap-demo-client:latest
         imagePullPolicy: Never
         args: ["-url", "http://echo/", "-rps", "10"]
+        ports:
+        - name: metrics
+          containerPort: 9090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls-client
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tls-client
+  template:
+    metadata:
+      labels:
+        app: tls-client
+    spec:
+      containers:
+      - name: tls-client
+        image: teletap-demo-client:latest
+        imagePullPolicy: Never
+        args: ["-url", "https://echo/", "-rps", "2", "-keepalive=false"]
+        env:
+        - name: SSLKEYLOGFILE
+          value: /tmp/tls-keys.log
         ports:
         - name: metrics
           containerPort: 9090
