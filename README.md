@@ -93,11 +93,11 @@ Besides the packets, the file records:
 | | process that owns the socket (eBPF) | `socket owner: curl pid 123 (container app)` |
 | Between packets | TCP events (eBPF) | `TCP retransmit 10.244.1.5:40000 -> 10.96.0.20:80 (ESTABLISHED)` |
 | | kernel drops, with reason | `kernel drop TCP …: QDISC_DROP (netem loss or full queue)` |
-| | injected-fault changes | `injected fault slow installed: …` |
+| | injected faults: active at start, changes, counters at the end, with the fault and its counters as JSON | `injected fault slow installed: …` |
 | Before the packets needing them (`tls_keys=true`) | TLS session keys of the handshakes in the capture, from the app's `SSLKEYLOGFILE`: Wireshark decrypts without setup | `SERVER_HANDSHAKE_TRAFFIC_SECRET …` |
 | Final statistics | stop reason and counter changes | `injected fault slow: matched 188, …, netem egress eth0 dropped 22` |
 
-Events are pcapng systemd journal entries; Wireshark shows them as rows in the packet list. The Wireshark plugin [wireshark/teletap.lua](wireshark/teletap.lua) turns the events and comments into `teletap.*` fields you can filter on; copy it to your Lua plugins folder (Help → About Wireshark → Folders).
+Events are pcapng systemd journal entries; Wireshark shows them as rows in the packet list. The Wireshark plugin [wireshark/teletap.lua](wireshark/teletap.lua) turns the events and comments into `teletap.*` fields you can filter on; copy it to your Lua plugins folder (Help → About Wireshark → Folders). TCP events carry the connection's [Community ID](https://github.com/corelight/community-id-spec). Enable the `communityid` protocol in Wireshark (Analyze → Enabled Protocols) and filter with `communityid.hash == "1:…" or teletap.community_id == "1:…"` to see an event with its packets.
 
 ## Try it in kind
 

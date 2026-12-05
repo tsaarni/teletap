@@ -89,7 +89,23 @@ func (e *pcapngEncoder) begin() error {
 		}
 	}
 	e.track = newTracker(e.o.Annotators, own)
-	return e.ownNames(own)
+	if err := e.ownNames(own); err != nil {
+		return err
+	}
+	return e.notes(func(a Annotator) func() []Note { return a.StartNotes })
+}
+
+func (e *pcapngEncoder) notes(get func(Annotator) func() []Note) error {
+	for _, a := range e.o.Annotators {
+		if fn := get(a); fn != nil {
+			for _, n := range fn() {
+				if err := e.note(&n); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (e *pcapngEncoder) ownNames(own []netip.Addr) error {
@@ -136,6 +152,9 @@ func (e *pcapngEncoder) stats(st *streamStats) error {
 }
 
 func (e *pcapngEncoder) end(st *streamStats, reason string) error {
+	if err := e.notes(func(a Annotator) func() []Note { return a.EndNotes }); err != nil {
+		return err
+	}
 	now := time.Now()
 	opts := append(statsOptions(st, now), pcapng.Comment("capture stopped: "+reason))
 	for _, a := range e.o.Annotators {

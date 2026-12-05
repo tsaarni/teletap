@@ -75,11 +75,13 @@ func TestEventNote(t *testing.T) {
 		{trace.Event{Type: "connect", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 40000},
 			Dst: &netinfo.Addr{IP: "10.0.0.2", Port: 80}, State: "ESTABLISHED", ConnectMs: 1.234},
 			"TCP connected 10.0.0.1:40000 -> 10.0.0.2:80 in 1.2 ms",
-			"TYPE=connect PROTO=tcp SRC=10.0.0.1:40000 DST=10.0.0.2:80 STATE=ESTABLISHED CONNECT_MS=1.234"},
+			"TYPE=connect PROTO=tcp SRC=10.0.0.1:40000 DST=10.0.0.2:80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
+				"STATE=ESTABLISHED CONNECT_MS=1.234"},
 		{trace.Event{Type: "state", Proto: "tcp", Src: &netinfo.Addr{IP: "fd00::1", Port: 80},
 			Dst: &netinfo.Addr{IP: "fd00::2", Port: 5000}, State: "CLOSE_WAIT", OldState: "ESTABLISHED"},
 			"TCP state [fd00::1]:80 -> [fd00::2]:5000: ESTABLISHED -> CLOSE_WAIT",
-			"TYPE=state PROTO=tcp SRC=[fd00::1]:80 DST=[fd00::2]:5000 STATE=CLOSE_WAIT OLD_STATE=ESTABLISHED"},
+			"TYPE=state PROTO=tcp SRC=[fd00::1]:80 DST=[fd00::2]:5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
+				"STATE=CLOSE_WAIT OLD_STATE=ESTABLISHED"},
 		{trace.Event{Type: "drop", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.2", Port: 80},
 			Dst: &netinfo.Addr{IP: "10.0.0.1"}, Reason: "NO_SOCKET"},
 			"kernel drop TCP 10.0.0.2:80 -> 10.0.0.1: NO_SOCKET (no socket for the port)",
@@ -99,6 +101,58 @@ func TestEventNote(t *testing.T) {
 		}
 		if n.Proto != tc.e.Proto || (tc.e.Src != nil) != n.Src.IsValid() || (tc.e.Dst != nil) != n.Dst.IsValid() {
 			t.Errorf("%+v: flow %s %s %s", tc.e, n.Proto, n.Src, n.Dst)
+		}
+	}
+}
+
+func TestFaultNotes(t *testing.T) {
+	fs := testFaults()
+	start := faultCounters(fs[:1], "demo/a")
+	fs[0].Status.Matched = 7
+	fs[0].Status.Installs[0].Packets = 15
+	ts := time.Unix(100, 0)
+	fields := func(n inspect.Note) string {
+		var out []string
+		for _, f := range n.Fields {
+			out = append(out, strings.TrimPrefix(f.Name, "TELETAP_")+"="+f.Value)
+		}
+		return strings.Join(out, "\n")
+	}
+
+	n := faultNote(ts, "active", fs[0], "demo/a")
+	want := "TYPE=fault\nFAULT=slow\nCHANGE=active\n" +
+		`FAULT_SPEC={"name":"slow","action":{"netem":{"delay_ms":100,"loss_pct":5}}}`
+	if n.Message != "injected fault slow active: netem delay 100ms loss 5%; egress; installed egress eth0" ||
+		fields(n) != want || !n.Time.Equal(ts) || n.Proto != "" {
+		t.Errorf("active: %q\n%s", n.Message, fields(n))
+	}
+
+	if got := faultCountersField(fs[0], "demo/a"); got.Value != `{"matched":7,"connections":0,"answered":0,`+
+		`"installs":[{"pod":"demo/a","interface":"eth0","direction":"egress","packets":15,"bytes":0,"drops":2}]}` {
+		t.Errorf("counters field: %s", got.Value)
+	}
+	if got := faultCountersField(fs[1], "demo/a"); got.Value != `{"matched":0,"connections":0,"answered":0,"installs":[]}` {
+		t.Errorf("counters field without installs: %s", got.Value)
+	}
+
+	for kind, counters := range map[string]bool{"installed": false, "updated": false, "removed": true, "expired": true} {
+		n := faultChangeNote(fault.Change{Time: ts, Kind: kind, Fault: fs[0]}, "demo/a")
+		if strings.Contains(fields(n), "FAULT_COUNTERS={\"matched\":7,") != counters || !strings.Contains(fields(n), "CHANGE="+kind) {
+			t.Errorf("%s: %s", kind, fields(n))
+		}
+	}
+
+	notes := faultCounterNotes(start, fs[:2], "demo/a")
+	if len(notes) != 2 {
+		t.Fatalf("%d counter notes", len(notes))
+	}
+	for i, want := range []string{
+		"injected fault slow: matched (all pods) 7, netem egress eth0 sent 5",
+		"injected fault finish (added during capture): no change",
+	} {
+		if notes[i].Message != want || !strings.Contains(fields(notes[i]), "CHANGE=counters") ||
+			!strings.Contains(fields(notes[i]), "FAULT_COUNTERS={") {
+			t.Errorf("counters %d: %q\n%s", i, notes[i].Message, fields(notes[i]))
 		}
 	}
 }

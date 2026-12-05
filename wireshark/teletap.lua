@@ -1,6 +1,9 @@
 local p = Proto("teletap", "teletap")
 
-local names = { "MESSAGE", "TYPE", "PROTO", "SRC", "DST", "STATE", "OLD_STATE", "REASON", "FAULT", "CHANGE" }
+local names = {
+	"MESSAGE", "TYPE", "PROTO", "SRC", "DST", "COMMUNITY_ID", "STATE", "OLD_STATE", "REASON",
+	"FAULT", "CHANGE", "FAULT_SPEC", "FAULT_COUNTERS",
+}
 local journal = { CONNECT_MS = ProtoField.double("teletap.connect_ms", "Connect time (ms)") }
 for _, n in ipairs(names) do
 	journal[n] = ProtoField.string("teletap." .. n:lower(), n)
@@ -28,11 +31,12 @@ function p.dissector(tvb, pinfo, tree)
 
 	local s = tvb:raw()
 	if s:sub(1, 21) == "__REALTIME_TIMESTAMP=" then
-		for pos, full, value in s:gmatch("()([%u_]+)=([^\n]*)") do
+		-- A field starts a line. pos is 1-based in "\n" .. s, so the value is at tvb offset pos - 1 + #full.
+		for pos, full, value in ("\n" .. s):gmatch("\n()([%u%d_]+)=([^\n]*)") do
 			local name = full:gsub("^TELETAP_", "")
 			local f = journal[name]
 			if f then
-				local at = tvb(pos + #full, #value)
+				local at = tvb(pos - 1 + #full, #value)
 				root():add(f, at, f == journal.CONNECT_MS and tonumber(value) or value)
 			end
 			if name == "MESSAGE" then

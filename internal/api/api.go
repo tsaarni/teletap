@@ -298,30 +298,76 @@ func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (ins
 	return inspect.TLSKeys(owner)
 }
 
-const faultChangesNote = "Changes of injected faults during the capture are systemd journal entries " +
-	"between the packets (Wireshark display filter: systemd_journal)."
+const faultChangesNote = "Injected faults are systemd journal entries (TELETAP_TYPE=fault): one per " +
+	"fault active at the start (TELETAP_CHANGE=active), changes during the capture between the " +
+	"packets, and the counters at the end (TELETAP_CHANGE=counters). TELETAP_FAULT_SPEC is the " +
+	"fault as JSON, as in the API. TELETAP_FAULT_COUNTERS is JSON with the totals since the fault " +
+	"was created: matched, connections and answered count all pods of the fault on this node, " +
+	"installs only this pod."
 
 func (s *Server) faultAnnotator(ref string) inspect.Annotator {
 	changes := s.Faults.Subscribe()
 	var start []inspect.CounterGroup
+	var atStart, atEnd []*fault.Fault
 	return inspect.Annotator{
 		Start: func() []string {
 			all := s.Faults.List()
 			start = faultCounters(all, ref)
+			atStart = podFaults(all, ref)
 			lines := faultLines(all, ref)
 			if len(lines) == 0 {
 				lines = []string{"injected faults at start: none"}
 			}
 			return append(lines, faultChangesNote)
 		},
+		StartNotes: func() []inspect.Note {
+			var notes []inspect.Note
+			for _, f := range atStart {
+				n := faultNote(time.Now(), "active", f, ref)
+				n.Fields = append(n.Fields, faultCountersField(f, ref))
+				notes = append(notes, n)
+			}
+			return notes
+		},
 		Events: func(ctx context.Context, out chan<- inspect.Note) {
 			forward(ctx, changes, out, func(c fault.Change) (inspect.Note, bool) {
-				return faultNote(c, ref), slices.Contains(c.Pods, ref)
+				return faultChangeNote(c, ref), slices.Contains(c.Pods, ref)
 			})
 		},
-		End:   func() []string { return inspect.CounterDeltas(start, faultCounters(s.Faults.List(), ref)) },
+		EndNotes: func() []inspect.Note {
+			atEnd = podFaults(s.Faults.List(), ref)
+			return faultCounterNotes(start, atEnd, ref)
+		},
+		End: func() []string {
+			if atEnd == nil {
+				atEnd = podFaults(s.Faults.List(), ref)
+			}
+			return inspect.CounterDeltas(start, faultCounters(atEnd, ref))
+		},
 		Close: func() { s.Faults.Unsubscribe(changes) },
 	}
+}
+
+// faultCounterNotes returns a counters event for each fault at the end of a capture. The message has the
+// changes since the start, as in the final statistics comments.
+func faultCounterNotes(start []inspect.CounterGroup, atEnd []*fault.Fault, ref string) []inspect.Note {
+	before := map[string]inspect.CounterGroup{}
+	for _, g := range start {
+		before[g.Name] = g
+	}
+	var notes []inspect.Note
+	for _, f := range atEnd {
+		end := faultCounters([]*fault.Fault{f}, ref)
+		var was []inspect.CounterGroup
+		if g, ok := before[end[0].Name]; ok {
+			was = []inspect.CounterGroup{g}
+		}
+		n := faultNote(time.Now(), "counters", f, ref)
+		n.Message = strings.Join(inspect.CounterDeltas(was, end), "; ")
+		n.Fields = append(n.Fields, faultCountersField(f, ref))
+		notes = append(notes, n)
+	}
+	return notes
 }
 
 const eventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
@@ -432,6 +478,7 @@ func eventNote(e *trace.Event) inspect.Note {
 	add("PROTO", e.Proto)
 	add("SRC", addrText(e.Src))
 	add("DST", addrText(e.Dst))
+	add("COMMUNITY_ID", netinfo.CommunityID(e.Proto, n.Src, n.Dst))
 	add("STATE", e.State)
 	add("OLD_STATE", e.OldState)
 	if e.Type == "connect" {
@@ -477,16 +524,51 @@ func inState(s string) string {
 	return " (" + s + ")"
 }
 
-func faultNote(c fault.Change, ref string) inspect.Note {
+func faultNote(t time.Time, kind string, f *fault.Fault, ref string) inspect.Note {
+	spec, _ := json.Marshal(f.Spec)
 	return inspect.Note{
-		Time:    c.Time,
-		Message: "injected fault " + c.Fault.Name + " " + c.Kind + ": " + faultDetail(c.Fault, ref),
+		Time:    t,
+		Message: "injected fault " + f.Name + " " + kind + ": " + faultDetail(f, ref),
 		Fields: []pcapng.Field{
 			{Name: "TELETAP_TYPE", Value: "fault"},
-			{Name: "TELETAP_FAULT", Value: c.Fault.Name},
-			{Name: "TELETAP_CHANGE", Value: c.Kind},
+			{Name: "TELETAP_FAULT", Value: f.Name},
+			{Name: "TELETAP_CHANGE", Value: kind},
+			{Name: "TELETAP_FAULT_SPEC", Value: string(spec)},
 		},
 	}
+}
+
+// faultChangeNote returns the event of a fault change. A removed or expired fault gets its final counters,
+// as it will have no counters event at the end.
+func faultChangeNote(c fault.Change, ref string) inspect.Note {
+	n := faultNote(c.Time, c.Kind, c.Fault, ref)
+	if c.Kind == "removed" || c.Kind == "expired" {
+		n.Fields = append(n.Fields, faultCountersField(c.Fault, ref))
+	}
+	return n
+}
+
+// faultCountersJSON is the TELETAP_FAULT_COUNTERS field: the fault's totals on this node and the
+// installs on one pod.
+type faultCountersJSON struct {
+	Matched     uint64          `json:"matched"`
+	Connections uint64          `json:"connections"`
+	Answered    uint64          `json:"answered"`
+	Installs    []fault.Install `json:"installs"`
+}
+
+func faultCountersField(f *fault.Fault, ref string) pcapng.Field {
+	c := faultCountersJSON{
+		Matched: f.Status.Matched, Connections: f.Status.Connections, Answered: f.Status.Answered,
+		Installs: []fault.Install{},
+	}
+	for _, in := range f.Status.Installs {
+		if in.Pod == ref {
+			c.Installs = append(c.Installs, in)
+		}
+	}
+	b, _ := json.Marshal(c)
+	return pcapng.Field{Name: "TELETAP_FAULT_COUNTERS", Value: string(b)}
 }
 
 func addrText(a *netinfo.Addr) string {

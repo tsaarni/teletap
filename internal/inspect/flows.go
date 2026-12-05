@@ -25,7 +25,11 @@ type Annotator struct {
 	Secrets func(f Flow, payload []byte) []byte
 	Events  func(ctx context.Context, out chan<- Note)
 	End     func() []string
-	Close   func()
+	// StartNotes and EndNotes return events for the capture start, after Start, and for the capture end,
+	// before End.
+	StartNotes func() []Note
+	EndNotes   func() []Note
+	Close      func()
 }
 
 // Flow identifies a flow in a capture. Out is true for packets sent by the pod.

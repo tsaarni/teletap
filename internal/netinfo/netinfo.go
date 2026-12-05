@@ -2,6 +2,9 @@
 package netinfo
 
 import (
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"strconv"
@@ -66,4 +69,38 @@ func ProtoName(p uint8) string {
 		return "sctp"
 	}
 	return strconv.Itoa(int(p))
+}
+
+// CommunityID returns the Community ID flow hash (v1, seed 0) of a TCP or UDP flow, equal in both
+// directions, or "" for other protocols, unspecified addresses or port 0.
+func CommunityID(proto string, src, dst netip.AddrPort) string {
+	var num byte
+	switch proto {
+	case "tcp":
+		num = 6
+	case "udp":
+		num = 17
+	default:
+		return ""
+	}
+	src, dst = netip.AddrPortFrom(src.Addr().Unmap(), src.Port()), netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	for _, a := range []netip.AddrPort{src, dst} {
+		if !a.IsValid() || a.Addr().IsUnspecified() || a.Port() == 0 {
+			return ""
+		}
+	}
+	if src.Addr().Is4() != dst.Addr().Is4() {
+		return ""
+	}
+	if src.Compare(dst) > 0 {
+		src, dst = dst, src
+	}
+	b := []byte{0, 0}
+	b = append(b, src.Addr().AsSlice()...)
+	b = append(b, dst.Addr().AsSlice()...)
+	b = append(b, num, 0)
+	b = binary.BigEndian.AppendUint16(b, src.Port())
+	b = binary.BigEndian.AppendUint16(b, dst.Port())
+	sum := sha1.Sum(b)
+	return "1:" + base64.StdEncoding.EncodeToString(sum[:])
 }

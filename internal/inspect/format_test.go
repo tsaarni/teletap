@@ -146,6 +146,10 @@ func TestEncoders(t *testing.T) {
 		Annotators: []Annotator{{
 			Start: func() []string { return []string{"fault slow: netem delay 100ms; egress"} },
 			End:   func() []string { return []string{"fault slow: no change"} },
+			StartNotes: func() []Note {
+				return []Note{{Time: time.Unix(1, 0), Message: "fault slow active", Proto: "udp"}, {Message: "fault slow at start"}}
+			},
+			EndNotes: func() []Note { return []Note{{Time: time.Unix(2, 0), Message: "fault slow counters"}} },
 		}}}
 
 	var b bytes.Buffer
@@ -187,7 +191,17 @@ func TestEncoders(t *testing.T) {
 	if binary.LittleEndian.Uint32(nrb) != 4 || !bytes.Contains(nrb, []byte("\x0a\xf4\x01\x05server.demo.pod\x00")) {
 		t.Errorf("pcapng: NRB after the IDB % x", nrb[:40])
 	}
-	epb := nrb[binary.LittleEndian.Uint32(nrb[4:]):]
+	sje := nrb[binary.LittleEndian.Uint32(nrb[4:]):]
+	if binary.LittleEndian.Uint32(sje) != 9 || !bytes.Contains(sje, []byte("MESSAGE=fault slow at start\n")) {
+		t.Errorf("pcapng: start note after the NRB % x", sje[:40])
+	}
+	if bytes.Contains(out, []byte("fault slow active")) {
+		t.Error("pcapng: start note not matching the filter written")
+	}
+	epb := sje[binary.LittleEndian.Uint32(sje[4:]):]
+	if end, stop := bytes.Index(epb, []byte("MESSAGE=fault slow counters\n")), bytes.Index(epb, []byte("capture stopped")); end < 0 || end > stop {
+		t.Errorf("pcapng: end note at %d, final statistics at %d", end, stop)
+	}
 	flags := pcapng.Uint32(pcapng.EpbFlags, pcapng.FlagOutbound)
 	opt := append(binary.LittleEndian.AppendUint16(binary.LittleEndian.AppendUint16(nil, flags.Code), 4), flags.Value...)
 	if binary.LittleEndian.Uint32(epb) != 6 || !bytes.Contains(epb, opt) {
