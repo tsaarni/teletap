@@ -172,21 +172,29 @@ KILL_COLUMNS: tuple[Column, ...] = (
     ("NODE", "node"),
 )  # fmt: skip
 EVENT_COLUMNS: tuple[Column, ...] = (
-    ("TIME", lambda e: e["time"][11:26]), ("POD", "pod"), ("TYPE", "type"), ("PROTO", "proto"),
-    ("SRC", lambda e: _addr(e["src"])), ("DST", lambda e: _addr(e["dst"])),
-    ("PEER", "dst_name"),
+    ("TIME", lambda e: e["time"][11:26]), ("POD", "pod"), ("EVENT", "event_name"),
+    ("PROTO", "network_transport"),
+    ("SRC", lambda e: _endpoint(e, "source")), ("DST", lambda e: _endpoint(e, "destination")),
+    ("PEER", "destination_name"),
     ("DETAIL", lambda e: _event_detail(e)), ("NODE", "node"),
 )  # fmt: skip
 
 
+def _endpoint(e: dict, end: str) -> str:
+    addr, port = e.get(f"{end}_address", ""), e.get(f"{end}_port")
+    if not addr or not port:
+        return addr
+    return f"[{addr}]:{port}" if ":" in addr else f"{addr}:{port}"
+
+
 def _event_detail(e: dict) -> str:
-    if e["type"] == "connect":
-        return f"{e.get('connect_ms', 0):.1f} ms"
-    if e["type"] == "state":
-        return f"{e.get('old_state', '')} -> {e.get('state', '')}"
-    if e["type"] == "drop":
-        return e.get("reason", "")
-    return e.get("state", "")
+    if e["event_name"] == "tcp.connect":
+        return f"{e.get('duration_ms', 0):.1f} ms"
+    if e["event_name"] == "tcp.state":
+        return f"{e.get('tcp_old_state', '')} -> {e.get('tcp_state', '')}"
+    if e["event_name"] == "skb.drop":
+        return e.get("drop_reason", "")
+    return e.get("tcp_state", "")
 
 
 class Fault(dict):
@@ -527,8 +535,10 @@ class Teletap:
         return Table(sorted(rows, key=lambda r: r["pod"]), COUNTER_COLUMNS)
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
-               types: Any = None, duration: float = 0, resolve: bool = True) -> Events:  # fmt: skip
-        params = _params(pods=pods, peers=peers, ports=ports, types=types, duration=duration)
+               event_names: Any = None, duration: float = 0,
+               resolve: bool = True) -> Events:  # fmt: skip
+        params = _params(pods=pods, peers=peers, ports=ports, event_names=event_names,
+                         duration=duration)  # fmt: skip
         names = self.ip_names() if resolve else {}
         return Events(self.nodes, params, names)
 
@@ -624,9 +634,9 @@ class Events(_Stream):
         with self._keep(node.open("GET", "/events", params=params, timeout=None)) as resp:
             for line in resp:
                 e = dict(_json.loads(line), node=node.name)
-                dip = (e.get("dst") or {}).get("ip")
+                dip = e.get("destination_address")
                 if dip and dip in self._names:
-                    e["dst_name"] = self._names[dip]
+                    e["destination_name"] = self._names[dip]
                 with self._cond:
                     self.items.append(e)
                     self._cond.notify_all()
@@ -652,7 +662,8 @@ class Events(_Stream):
     def summary(self) -> dict[str, int]:
         c: _Counter[str] = _Counter()
         for e in list(self.items):
-            c[e["type"] if e["type"] != "drop" else f"drop:{e.get('reason')}"] += 1
+            name = e["event_name"]
+            c[name if name != "skb.drop" else f"skb.drop:{e.get('drop_reason')}"] += 1
         return dict(c.most_common())
 
     def __repr__(self) -> str:

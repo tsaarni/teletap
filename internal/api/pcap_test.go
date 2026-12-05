@@ -11,7 +11,6 @@ import (
 
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/inspect"
-	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/trace"
 )
 
@@ -72,24 +71,26 @@ func TestEventNote(t *testing.T) {
 		msg  string
 		flds string
 	}{
-		{trace.Event{Type: "connect", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 40000},
-			Dst: &netinfo.Addr{IP: "10.0.0.2", Port: 80}, State: "ESTABLISHED", ConnectMs: 1.234},
+		{trace.Event{EventName: trace.EventConnect, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 40000,
+			DstAddress: "10.0.0.2", DstPort: 80, CommunityID: "1:3k1SoWXs/FltHw2aBCgUTgbDQF4=",
+			TCPState: "ESTABLISHED", DurationMs: 1.234},
 			"TCP connected 10.0.0.1:40000 -> 10.0.0.2:80 in 1.2 ms",
 			"EVENT_NAME=tcp.connect NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=40000 " +
 				"DESTINATION_ADDRESS=10.0.0.2 DESTINATION_PORT=80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
 				"TCP_STATE=ESTABLISHED DURATION_MS=1.234"},
-		{trace.Event{Type: "state", Proto: "tcp", Src: &netinfo.Addr{IP: "fd00::1", Port: 80},
-			Dst: &netinfo.Addr{IP: "fd00::2", Port: 5000}, State: "CLOSE_WAIT", OldState: "ESTABLISHED"},
+		{trace.Event{EventName: trace.EventState, Transport: "tcp", SrcAddress: "fd00::1", SrcPort: 80,
+			DstAddress: "fd00::2", DstPort: 5000, CommunityID: "1:P8rC/OhoM9wI549ouPldUnZ5UzM=",
+			TCPState: "CLOSE_WAIT", TCPOldState: "ESTABLISHED"},
 			"TCP state [fd00::1]:80 -> [fd00::2]:5000: ESTABLISHED -> CLOSE_WAIT",
 			"EVENT_NAME=tcp.state NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=fd00::1 SOURCE_PORT=80 " +
 				"DESTINATION_ADDRESS=fd00::2 DESTINATION_PORT=5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
 				"TCP_STATE=CLOSE_WAIT TCP_OLD_STATE=ESTABLISHED"},
-		{trace.Event{Type: "drop", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.2", Port: 80},
-			Dst: &netinfo.Addr{IP: "10.0.0.1"}, Reason: "NO_SOCKET"},
+		{trace.Event{EventName: trace.EventDrop, Transport: "tcp", SrcAddress: "10.0.0.2", SrcPort: 80,
+			DstAddress: "10.0.0.1", DropReason: "NO_SOCKET"},
 			"kernel drop TCP 10.0.0.2:80 -> 10.0.0.1: NO_SOCKET (no socket for the port)",
 			"EVENT_NAME=skb.drop NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.2 SOURCE_PORT=80 " +
 				"DESTINATION_ADDRESS=10.0.0.1 DROP_REASON=NO_SOCKET"},
-		{trace.Event{Type: "retransmit", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 1}},
+		{trace.Event{EventName: trace.EventRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1},
 			"TCP retransmit 10.0.0.1:1 -> *",
 			"EVENT_NAME=tcp.retransmit NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=1"},
 	} {
@@ -102,7 +103,8 @@ func TestEventNote(t *testing.T) {
 		if n.Message != tc.msg || strings.Join(fs, " ") != tc.flds || !n.Time.Equal(ts) {
 			t.Errorf("%+v:\n%q\n%q", tc.e, n.Message, strings.Join(fs, " "))
 		}
-		if n.Proto != tc.e.Proto || (tc.e.Src != nil) != n.Src.IsValid() || (tc.e.Dst != nil) != n.Dst.IsValid() {
+		if n.Proto != tc.e.Transport || (tc.e.SrcAddress != "") != n.Src.IsValid() ||
+			(tc.e.DstAddress != "") != n.Dst.IsValid() {
 			t.Errorf("%+v: flow %s %s %s", tc.e, n.Proto, n.Src, n.Dst)
 		}
 	}
@@ -164,7 +166,7 @@ func TestForward(t *testing.T) {
 	events := make(chan *trace.Event, 4)
 	out := make(chan inspect.Note)
 	ev := func(pod string) *trace.Event {
-		return &trace.Event{Pod: pod, Type: "retransmit", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 1}}
+		return &trace.Event{Pod: pod, EventName: trace.EventRetransmit, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1}
 	}
 	for _, pod := range []string{"demo/b", "demo/a", "demo/a"} {
 		events <- ev(pod)

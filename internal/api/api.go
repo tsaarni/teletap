@@ -20,7 +20,6 @@ import (
 
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/inspect"
-	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/pcapng"
 	"github.com/tsaarni/teletap/internal/pods"
 	"github.com/tsaarni/teletap/internal/trace"
@@ -468,37 +467,32 @@ func (s *Server) flowOwner(
 }
 
 func eventNote(e *trace.Event) inspect.Note {
-	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: e.Src.AddrPort(), Dst: e.Dst.AddrPort()}
+	n := inspect.Note{Time: e.Time, Proto: e.Transport, Src: e.Source(), Dst: e.Destination()}
 	n.Message = eventMessage(e)
 	add := func(name, v string) {
 		if v != "" {
 			n.Fields = append(n.Fields, pcapng.Field{Name: name, Value: v})
 		}
 	}
-	name := "tcp." + e.Type
-	if e.Type == "drop" {
-		name = "skb.drop"
-	}
-	add(inspect.FieldEventName, name)
-	add(inspect.FieldTransport, e.Proto)
-	addAddr := func(addrField, portField string, a *netinfo.Addr) {
-		if a == nil {
-			return
+	port := func(p uint16) string {
+		if p == 0 {
+			return ""
 		}
-		add(addrField, a.IP)
-		if a.Port != 0 {
-			add(portField, strconv.Itoa(int(a.Port)))
-		}
+		return strconv.Itoa(int(p))
 	}
-	addAddr(inspect.FieldSrcAddress, inspect.FieldSrcPort, e.Src)
-	addAddr(inspect.FieldDstAddress, inspect.FieldDstPort, e.Dst)
-	add(inspect.FieldCommunityID, netinfo.CommunityID(e.Proto, n.Src, n.Dst))
-	add(inspect.FieldTCPState, e.State)
-	add(inspect.FieldTCPOldState, e.OldState)
-	if e.Type == "connect" {
-		add(inspect.FieldDurationMs, strconv.FormatFloat(e.ConnectMs, 'f', 3, 64))
+	add(inspect.FieldEventName, e.EventName)
+	add(inspect.FieldTransport, e.Transport)
+	add(inspect.FieldSrcAddress, e.SrcAddress)
+	add(inspect.FieldSrcPort, port(e.SrcPort))
+	add(inspect.FieldDstAddress, e.DstAddress)
+	add(inspect.FieldDstPort, port(e.DstPort))
+	add(inspect.FieldCommunityID, e.CommunityID)
+	add(inspect.FieldTCPState, e.TCPState)
+	add(inspect.FieldTCPOldState, e.TCPOldState)
+	if e.EventName == trace.EventConnect {
+		add(inspect.FieldDurationMs, strconv.FormatFloat(e.DurationMs, 'f', 3, 64))
 	}
-	add(inspect.FieldDropReason, e.Reason)
+	add(inspect.FieldDropReason, e.DropReason)
 	return n
 }
 
@@ -509,26 +503,38 @@ var dropHints = map[string]string{
 }
 
 func eventMessage(e *trace.Event) string {
-	conn := addrText(e.Src) + " -> " + addrText(e.Dst)
-	switch e.Type {
-	case "connect":
-		return "TCP connected " + conn + " in " + strconv.FormatFloat(e.ConnectMs, 'f', 1, 64) + " ms"
-	case "state":
-		return "TCP state " + conn + ": " + e.OldState + " -> " + e.State
-	case "retransmit":
-		return "TCP retransmit " + conn + inState(e.State)
-	case "reset_sent":
-		return "TCP RST sent " + conn + inState(e.State)
-	case "reset_received":
-		return "TCP RST received " + conn + inState(e.State)
-	case "drop":
-		msg := "kernel drop " + strings.ToUpper(e.Proto) + " " + conn + ": " + e.Reason
-		if h, ok := dropHints[e.Reason]; ok {
+	conn := endpointText(e.SrcAddress, e.SrcPort) + " -> " + endpointText(e.DstAddress, e.DstPort)
+	switch e.EventName {
+	case trace.EventConnect:
+		return "TCP connected " + conn + " in " + strconv.FormatFloat(e.DurationMs, 'f', 1, 64) + " ms"
+	case trace.EventState:
+		return "TCP state " + conn + ": " + e.TCPOldState + " -> " + e.TCPState
+	case trace.EventRetransmit:
+		return "TCP retransmit " + conn + inState(e.TCPState)
+	case trace.EventResetSent:
+		return "TCP RST sent " + conn + inState(e.TCPState)
+	case trace.EventResetReceived:
+		return "TCP RST received " + conn + inState(e.TCPState)
+	case trace.EventDrop:
+		msg := "kernel drop " + strings.ToUpper(e.Transport) + " " + conn + ": " + e.DropReason
+		if h, ok := dropHints[e.DropReason]; ok {
 			msg += " (" + h + ")"
 		}
 		return msg
 	}
-	return e.Type + " " + e.Proto + " " + conn + inState(e.State)
+	return e.EventName + " " + e.Transport + " " + conn + inState(e.TCPState)
+}
+
+// endpointText formats an address and port as ip:port, the address alone without a port, or * without
+// an address.
+func endpointText(addr string, port uint16) string {
+	switch {
+	case addr == "":
+		return "*"
+	case port == 0:
+		return addr
+	}
+	return net.JoinHostPort(addr, strconv.Itoa(int(port)))
 }
 
 func inState(s string) string {
@@ -582,16 +588,6 @@ func faultCountersField(f *fault.Fault, ref string) pcapng.Field {
 	}
 	b, _ := json.Marshal(c)
 	return pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)}
-}
-
-func addrText(a *netinfo.Addr) string {
-	if a == nil {
-		return "*"
-	}
-	if a.Port == 0 {
-		return a.IP
-	}
-	return net.JoinHostPort(a.IP, strconv.Itoa(int(a.Port)))
 }
 
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
@@ -771,9 +767,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	podSet := refSet(ps, len(q["pods"]) > 0)
-	types := map[string]bool{}
-	for _, t := range q["types"] {
-		types[t] = true
+	names := map[string]bool{}
+	for _, n := range q["event_names"] {
+		names[n] = true
 	}
 	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
 	if err != nil {
@@ -794,7 +790,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case e := <-ch:
-			if podSet != nil && !podSet[e.Pod] || len(types) > 0 && !types[e.Type] || !e.Matches(mt) {
+			if podSet != nil && !podSet[e.Pod] || len(names) > 0 && !names[e.EventName] || !e.Matches(mt) {
 				continue
 			}
 			if enc.Encode(e) != nil {

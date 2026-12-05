@@ -141,11 +141,11 @@ Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected)
 Both run in the background and keep the session free; look at them in later steps.
 
 ```python
-ev = tt.events("demo/app=client", types=["connect", "retransmit", "reset_received", "drop"])
+ev = tt.events("demo/app=client", event_names=["tcp.connect", "tcp.retransmit", "skb.drop"])
 ...                                  # cause something
-ev.wait(type="connect", timeout=10)  # until a matching event arrives
-ev                                   # <Events running: 7 {'drop:QDISC_DROP': 3, 'retransmit': 2, ...}>
-ev.where(type="drop")                # Table: time, pod, type, src, dst, detail, node
+ev.wait(event_name="tcp.connect", timeout=10)  # until a matching event arrives
+ev                                   # <Events running: 7 {'skb.drop:QDISC_DROP': 3, 'tcp.retransmit': 2, ...}>
+ev.where(event_name="skb.drop")      # rows: the fields below, as in captures, and node, destination_name
 ev.stop()
 
 cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, whichever node; 0 = until cap.stop()
@@ -191,21 +191,21 @@ tshark -r x.pcapng -Y 'teletap.process == "curl"'                               
 - Without tracing on the node there are only fault events, and a section header comment says why.
 - Packets lost in the kernel or in teletap's 16 MB queue (client too slow) are counted in `frame.drop_count` of the packet after the gap.
 
-Event types of `tt.events()`, and their names in captures:
+`tt.events()` rows and capture events have the same names and fields (`event_name`, `network_transport`, `source_address`, ...).
 
-| Event type | In captures | Detail |
-|---|---|---|
-| `connect` | `tcp.connect` | Handshake done, `connect_ms` (captures: `duration_ms`) from SYN to established |
-| `state` | `tcp.state` | Other TCP state changes, `old_state` -> `state`; `CLOSE -> SYN_SENT` has no local port yet |
-| `retransmit` | `tcp.retransmit` | Retransmitted segment, with socket state (`SYN_SENT` = connect retries) |
-| `reset_sent`, `reset_received` | `tcp.reset_sent`, `tcp.reset_received` | RST, with socket state |
-| `drop` | `skb.drop` | Packet freed by the kernel with a reason: `QDISC_DROP` (netem loss), `NETFILTER_DROP` (reject, firewalls), `NO_SOCKET` (nothing listening, or socket gone), ... |
+| Event name | Detail |
+|---|---|
+| `tcp.connect` | Handshake done, `duration_ms` from SYN to established |
+| `tcp.state` | Other TCP state changes, `tcp_old_state` -> `tcp_state`; `CLOSE -> SYN_SENT` has no local port yet |
+| `tcp.retransmit` | Retransmitted segment, with socket state (`SYN_SENT` = connect retries) |
+| `tcp.reset_sent`, `tcp.reset_received` | RST, with socket state |
+| `skb.drop` | Packet freed by the kernel with a reason: `QDISC_DROP` (netem loss), `NETFILTER_DROP` (reject, firewalls), `NO_SOCKET` (nothing listening, or socket gone), ... |
 
-For socket events `src` (in captures `source_address`/`source_port`) is the pod's end. A socket that has not bound a port yet shows its address without port.
+For socket events the source is the pod's end. A socket that has not bound a port yet has no source port.
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/sockets`, `/conntrack`, `/events`, `/counters`, `/pcap`); query parameters `pods`, `peers`, `ports`, `proto`, `states`, `types`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/sockets`, `/conntrack`, `/events`, `/counters`, `/pcap`); query parameters `pods`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
 
 ## Application metrics (demo)
 

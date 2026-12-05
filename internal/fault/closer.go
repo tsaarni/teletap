@@ -194,7 +194,7 @@ func (m *Manager) SetTracer(t *trace.Tracer) {
 	ch := t.Subscribe()
 	go func() {
 		for ev := range ch {
-			if ev.State != "ESTABLISHED" || ev.Src == nil || ev.Dst == nil {
+			if ev.TCPState != "ESTABLISHED" {
 				continue
 			}
 			m.finEvent(ev)
@@ -203,7 +203,7 @@ func (m *Manager) SetTracer(t *trace.Tracer) {
 }
 
 func (m *Manager) finEvent(ev *trace.Event) {
-	k := connKey{ev.Pod, ev.Src.AddrPort(), ev.Dst.AddrPort()}
+	k := connKey{ev.Pod, ev.Source(), ev.Destination()}
 	if !k.local.IsValid() || !k.remote.IsValid() {
 		return
 	}

@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net"
 	"net/netip"
 	"os"
 	"sort"
@@ -32,21 +31,46 @@ import (
 	"github.com/tsaarni/teletap/internal/pods"
 )
 
-// Event is a TCP event in a pod: state change, connect, retransmit, reset or packet drop.
+// Event is a TCP event or packet drop in a pod, named like the capture journal fields. In socket events
+// the source is the pod's end. Empty fields are omitted.
 type Event struct {
-	Time      time.Time     `json:"time"`
-	Pod       string        `json:"pod"`
-	Type      string        `json:"type"`
-	Proto     string        `json:"proto,omitempty"`
-	Src       *netinfo.Addr `json:"src"`
-	Dst       *netinfo.Addr `json:"dst"`
-	State     string        `json:"state,omitempty"`
-	OldState  string        `json:"old_state,omitempty"`
-	ConnectMs float64       `json:"connect_ms,omitempty"`
-	Reason    string        `json:"reason,omitempty"`
+	Time        time.Time `json:"time"`
+	Pod         string    `json:"pod"`
+	EventName   string    `json:"event_name"`
+	Transport   string    `json:"network_transport,omitempty"`
+	SrcAddress  string    `json:"source_address,omitempty"`
+	SrcPort     uint16    `json:"source_port,omitempty"`
+	DstAddress  string    `json:"destination_address,omitempty"`
+	DstPort     uint16    `json:"destination_port,omitempty"`
+	CommunityID string    `json:"community_id,omitempty"`
+	TCPState    string    `json:"tcp_state,omitempty"`
+	TCPOldState string    `json:"tcp_old_state,omitempty"`
+	DurationMs  float64   `json:"duration_ms,omitempty"`
+	DropReason  string    `json:"drop_reason,omitempty"`
+}
 
-	src, dst     net.IP
-	sport, dport uint16
+// Event names.
+const (
+	EventConnect       = "tcp.connect"
+	EventState         = "tcp.state"
+	EventRetransmit    = "tcp.retransmit"
+	EventResetSent     = "tcp.reset_sent"
+	EventResetReceived = "tcp.reset_received"
+	EventDrop          = "skb.drop"
+)
+
+// Source returns the source address and port, or the zero AddrPort if there is no address.
+func (e *Event) Source() netip.AddrPort { return addrPort(e.SrcAddress, e.SrcPort) }
+
+// Destination returns the destination address and port, or the zero AddrPort if there is no address.
+func (e *Event) Destination() netip.AddrPort { return addrPort(e.DstAddress, e.DstPort) }
+
+func addrPort(addr string, port uint16) netip.AddrPort {
+	a, err := netip.ParseAddr(addr)
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(a, port)
 }
 
 // Counters are the event totals of one pod since start.
@@ -318,35 +342,41 @@ func (t *Tracer) Run() {
 	}
 }
 
-var eventTypes = map[uint8]string{2: "retransmit", 3: "reset_sent", 4: "reset_received", 5: "drop"}
+var eventNames = map[uint8]string{2: EventRetransmit, 3: EventResetSent, 4: EventResetReceived, 5: EventDrop}
 
 func (t *Tracer) decode(r *traceEvent) *Event {
-	e := &Event{Time: t.bootTime.Add(time.Duration(r.Ts)), sport: r.Sport, dport: r.Dport}
+	e := &Event{Time: t.bootTime.Add(time.Duration(r.Ts)), SrcPort: r.Sport, DstPort: r.Dport}
+	var src, dst netip.Addr
 	switch r.Family {
 	case 2:
-		e.src, e.dst = net.IP(append([]byte{}, r.Saddr[:4]...)), net.IP(append([]byte{}, r.Daddr[:4]...))
+		src, dst = netip.AddrFrom4([4]byte(r.Saddr[:4])), netip.AddrFrom4([4]byte(r.Daddr[:4]))
 	case 10:
-		e.src, e.dst = net.IP(append([]byte{}, r.Saddr[:]...)), net.IP(append([]byte{}, r.Daddr[:]...))
+		src, dst = netip.AddrFrom16(r.Saddr).Unmap(), netip.AddrFrom16(r.Daddr).Unmap()
 	}
-	e.Src, e.Dst = netinfo.NewAddr(e.src, r.Sport), netinfo.NewAddr(e.dst, r.Dport)
-	e.Proto = netinfo.ProtoName(r.Proto)
+	if src.IsValid() {
+		e.SrcAddress, e.DstAddress = src.String(), dst.String()
+	}
+	if r.Proto != 0 {
+		e.Transport = netinfo.ProtoName(r.Proto)
+	}
+	e.CommunityID = netinfo.CommunityID(e.Transport, e.Source(), e.Destination())
 	if r.NewState >= 0 {
-		e.State = netinfo.TCPStates[uint8(r.NewState)]
+		e.TCPState = netinfo.TCPStates[uint8(r.NewState)]
 	}
 	switch r.Type {
 	case 1:
-		e.Type, e.OldState = "state", netinfo.TCPStates[uint8(r.OldState)]
+		e.EventName, e.TCPOldState = EventState, netinfo.TCPStates[uint8(r.OldState)]
 		if r.OldState == 2 && r.NewState == 1 {
-			e.Type, e.OldState = "connect", ""
-			e.ConnectMs = float64(r.DurationNs) / 1e6
+			e.EventName, e.TCPOldState = EventConnect, ""
+			e.DurationMs = float64(r.DurationNs) / 1e6
 		}
 	case 5:
-		e.Type, e.Reason = "drop", t.reasons[r.Reason]
-		if e.Reason == "" {
-			e.Reason = strconv.Itoa(int(r.Reason))
+		e.EventName, e.DropReason = EventDrop, t.reasons[r.Reason]
+		if e.DropReason == "" {
+			e.DropReason = strconv.Itoa(int(r.Reason))
 		}
 	default:
-		e.Type = eventTypes[r.Type]
+		e.EventName = eventNames[r.Type]
 	}
 	t.mu.Lock()
 	e.Pod = t.pods[r.Netns]
@@ -365,17 +395,17 @@ func (t *Tracer) dispatch(e *Event) {
 		c = &Counters{Pod: e.Pod, Drops: map[string]uint64{}}
 		t.counters[e.Pod] = c
 	}
-	switch e.Type {
-	case "connect":
+	switch e.EventName {
+	case EventConnect:
 		c.Connects++
-	case "retransmit":
+	case EventRetransmit:
 		c.Retransmits++
-	case "reset_sent":
+	case EventResetSent:
 		c.ResetsSent++
-	case "reset_received":
+	case EventResetReceived:
 		c.ResetsReceived++
-	case "drop":
-		c.Drops[e.Reason]++
+	case EventDrop:
+		c.Drops[e.DropReason]++
 	}
 	for ch := range t.subs {
 		select {
@@ -401,7 +431,8 @@ func (t *Tracer) Unsubscribe(ch chan *Event) {
 }
 
 func (e *Event) Matches(mt pods.Match) bool {
-	return mt.Matches(e.dst, e.sport, e.dport) || mt.Matches(e.src, e.sport, e.dport)
+	src, dst := e.Source().Addr().AsSlice(), e.Destination().Addr().AsSlice()
+	return mt.Matches(dst, e.SrcPort, e.DstPort) || mt.Matches(src, e.SrcPort, e.DstPort)
 }
 
 // Counters returns the counters of the watched pods, or only of those in pods if it is not nil.

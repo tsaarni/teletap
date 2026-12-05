@@ -520,11 +520,11 @@ paths:
         - $ref: "#/components/parameters/pods"
         - $ref: "#/components/parameters/peers"
         - $ref: "#/components/parameters/ports"
-        - name: types
+        - name: event_names
           in: query
           schema:
             type: array
-            items: { $ref: "#/components/schemas/EventType" }
+            items: { $ref: "#/components/schemas/EventName" }
           explode: true
         - $ref: "#/components/parameters/duration"
       responses:
@@ -534,8 +534,8 @@ paths:
             application/x-ndjson:
               schema: { $ref: "#/components/schemas/Event" }
               example: |
-                {"time":"2026-12-03T22:55:44.908Z","pod":"demo/client-5794-b4hxc","type":"connect","proto":"tcp","src":{"ip":"10.244.1.8","port":44812},"dst":{"ip":"10.96.150.176","port":80},"connect_ms":50.3}
-                {"time":"2026-12-03T22:55:45.101Z","pod":"demo/client-5794-b4hxc","type":"drop","proto":"tcp","src":{"ip":"10.244.1.8","port":44812},"dst":{"ip":"10.96.150.176","port":80},"reason":"QDISC_DROP"}
+                {"time":"2026-12-03T22:55:44.908Z","pod":"demo/client-5794-b4hxc","event_name":"tcp.connect","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","tcp_state":"ESTABLISHED","duration_ms":50.3}
+                {"time":"2026-12-03T22:55:45.101Z","pod":"demo/client-5794-b4hxc","event_name":"skb.drop","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","drop_reason":"QDISC_DROP"}
         "400": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
 
@@ -965,25 +965,29 @@ components:
         original: { type: integer }
         reply: { type: integer }
 
-    EventType:
+    EventName:
       type: string
-      enum: [connect, state, retransmit, reset_sent, reset_received, drop]
+      enum: [tcp.connect, tcp.state, tcp.retransmit, tcp.reset_sent, tcp.reset_received, skb.drop]
 
     Event:
       type: object
+      description: |
+        Field names are those of the capture journal entries without `TELETAP_`, in
+        lower case. Fields without a value are left out.
       properties:
         time: { type: string, format: date-time }
         pod: { type: string }
-        type: { $ref: "#/components/schemas/EventType" }
-        proto: { type: string }
-        src:
-          $ref: "#/components/schemas/Addr"
-          description: For socket events the pod's end. No port if not bound yet.
-        dst: { $ref: "#/components/schemas/Addr" }
-        state: { type: string, description: TCP state, for state, retransmit and reset events. }
-        old_state: { type: string }
-        connect_ms: { type: number, description: SYN to established, for connect. }
-        reason:
+        event_name: { $ref: "#/components/schemas/EventName" }
+        network_transport: { type: string, description: tcp, udp, ... }
+        source_address: { type: string, description: For socket events the pod's end. }
+        source_port: { type: integer, description: Left out if not bound yet. }
+        destination_address: { type: string }
+        destination_port: { type: integer }
+        community_id: { type: string, description: Community ID flow hash of TCP and UDP connections. }
+        tcp_state: { type: string, description: TCP state, for state, retransmit and reset events. }
+        tcp_old_state: { type: string }
+        duration_ms: { type: number, description: SYN to established, for tcp.connect. }
+        drop_reason:
           type: string
           description: Kernel drop reason, such as QDISC_DROP, NETFILTER_DROP or NO_SOCKET.
 
