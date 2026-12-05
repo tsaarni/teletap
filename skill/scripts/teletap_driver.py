@@ -123,10 +123,22 @@ INFO_COLUMNS: tuple[Column, ...] = (
     ("TRACING", lambda r: "yes" if r["features"]["tracing"]
      else f"no: {r['features'].get('tracing_error', '')}"),
 )  # fmt: skip
-COUNTER_COLUMNS: tuple[Column, ...] = (
-    ("POD", "pod"), ("CONNECTS", "connects"), ("RETRANS", "retransmits"),
-    ("RST_OUT", "resets_sent"), ("RST_IN", "resets_received"),
-    ("DROPS", lambda r: _drops(r["drops"])), ("NODE", "node"),
+STATS_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "name"),
+    ("CPU", lambda r: _get(r, "cpu", "usage_cores")),
+    ("LIMIT", lambda r: _get(r, "cpu", "limit_cores")),
+    ("THROTTLED%", lambda r: _get(r, "cpu", "throttled_pct")),
+    ("MEM_MIB", lambda r: _mib(_get(r, "memory", "working_set_bytes"))),
+    ("LIMIT_MIB", lambda r: _mib(_get(r, "memory", "limit_bytes"))),
+    ("MEM%", lambda r: _get(r, "memory", "limit_utilization_pct")),
+    ("OOM", lambda r: _get(r, "memory", "oom_kills")),
+    ("CPU_PSI%", lambda r: _get(r, "pressure", "cpu_some_pct")),
+    ("MEM_PSI%", lambda r: _get(r, "pressure", "memory_some_pct")),
+    ("IO_PSI%", lambda r: _get(r, "pressure", "io_some_pct")),
+    ("PIDS", lambda r: _get(r, "pids", "count")),
+    ("RETRANS", lambda r: _get(r, "network", "retransmits")),
+    ("DROPS", lambda r: _drops(_get(r, "network", "drops") or {})),
+    ("NODE", "node"),
 )  # fmt: skip
 
 
@@ -151,6 +163,18 @@ def _ct_peer(r: dict) -> str:
     if dst and dnat and dst != dnat:
         return f"{dst} -> {dnat}"
     return dst or dnat or "-"
+
+
+def _get(row: dict, *path: str) -> Any:
+    for k in path:
+        if not isinstance(row, dict):
+            return None
+        row = row.get(k)
+    return row
+
+
+def _mib(v: Any) -> Any:
+    return None if v is None else round(v / 2**20, 1)
 
 
 def _drops(drops: dict[str, int]) -> str:
@@ -529,10 +553,22 @@ class Teletap:
                     r["dnat_name"] = names[nip]
         return Table(rows, CONNTRACK_COLUMNS)
 
-    def counters(self, pods: Any = None) -> Table:
-        """Per-pod totals since teletap started: connects, retransmits, resets, drops by reason."""
-        rows = self._rows("GET", "/counters", params=_params(pods=pods))
-        return Table(sorted(rows, key=lambda r: r["pod"]), COUNTER_COLUMNS)
+    def stats(self, pods: Any = None, containers: Any = None, *, window_s: float = 1,
+              processes: Any = None, smaps: str | None = None, threads: Any = None,
+              mountpoints: Any = None, files: Any = None, fields: Any = None) -> Table:  # fmt: skip
+        """Resource stats per container over window_s (0 = one read, no rates): cpu, memory, pressure, pids, disk, network."""
+        params = _params(pods=pods, containers=containers, window_s=window_s, processes=processes,
+                         smaps=smaps, threads=threads, mountpoints=mountpoints, files=files,
+                         fields=fields)  # fmt: skip
+        rows = []
+        for p in self._rows("GET", "/stats", params=params):
+            for c in p["containers"]:
+                row = {"pod": p["pod"], "node": p["node"], "timestamp": p["timestamp"],
+                       "window_s": p["window_s"], **c}  # fmt: skip
+                if "network" in p:
+                    row["network"] = p["network"]
+                rows.append(row)
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), STATS_COLUMNS)
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
                event_names: Any = None, duration: float = 0,

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +23,7 @@ type NRI struct {
 	mu         sync.RWMutex
 	synced     bool
 	pods       map[string]*Pod
-	containers map[string]map[string]string
+	containers map[string]map[string]*Container
 }
 
 // NewNRI returns an NRI for the runtime socket sock. onPodAdded runs when a pod starts and onChange when the pod set changes.
@@ -34,7 +34,7 @@ func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
 		onPodAdded: onPodAdded,
 		onChange:   onChange,
 		pods:       map[string]*Pod{},
-		containers: map[string]map[string]string{},
+		containers: map[string]map[string]*Container{},
 	}
 }
 
@@ -88,6 +88,11 @@ func (n *NRI) List() ([]*Pod, error) {
 	out := make([]*Pod, 0, len(n.pods))
 	for _, p := range n.pods {
 		cp := *p
+		cp.Containers = make([]Container, 0, len(n.containers[p.Sandbox]))
+		for _, c := range n.containers[p.Sandbox] {
+			cp.Containers = append(cp.Containers, *c)
+		}
+		slices.SortFunc(cp.Containers, func(a, b Container) int { return strings.Compare(a.Name, b.Name) })
 		out = append(out, &cp)
 	}
 	return out, nil
@@ -98,7 +103,9 @@ func (n *NRI) Containers(sandbox string) ContainerSet {
 	set := ContainerSet{sandbox: "(pause)"}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	maps.Copy(set, n.containers[sandbox])
+	for id, c := range n.containers[sandbox] {
+		set[id] = c.Name
+	}
 	return set
 }
 
@@ -110,13 +117,13 @@ func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs [
 			nextPods[p.Sandbox] = p
 		}
 	}
-	nextCtrs := make(map[string]map[string]string, len(nextPods))
+	nextCtrs := make(map[string]map[string]*Container, len(nextPods))
 	for _, c := range ctrs {
 		sbID := c.GetPodSandboxId()
 		if nextCtrs[sbID] == nil {
-			nextCtrs[sbID] = map[string]string{}
+			nextCtrs[sbID] = map[string]*Container{}
 		}
-		nextCtrs[sbID][c.GetId()] = c.GetName()
+		nextCtrs[sbID][c.GetId()] = nriContainer(c)
 	}
 	n.mu.Lock()
 	n.pods = nextPods
@@ -175,14 +182,46 @@ func (n *NRI) RemovePodSandbox(_ context.Context, sb *api.PodSandbox) error {
 
 // CreateContainer records a new container.
 func (n *NRI) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	sbID := pod.GetId()
-	n.mu.Lock()
-	if n.containers[sbID] == nil {
-		n.containers[sbID] = map[string]string{}
-	}
-	n.containers[sbID][ctr.GetId()] = ctr.GetName()
-	n.mu.Unlock()
+	n.setContainer(pod.GetId(), nriContainer(ctr))
 	return nil, nil, nil
+}
+
+// PostStartContainer records the process of a started container.
+func (n *NRI) PostStartContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
+	n.setContainer(pod.GetId(), nriContainer(ctr))
+	return nil
+}
+
+// StopContainer records that a container has no process.
+func (n *NRI) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
+	c := nriContainer(ctr)
+	c.PID, c.Cgroup, c.Started = 0, "", time.Time{}
+	n.setContainer(pod.GetId(), c)
+	return nil, nil
+}
+
+func (n *NRI) setContainer(sandbox string, c *Container) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.containers[sandbox] == nil {
+		n.containers[sandbox] = map[string]*Container{}
+	}
+	n.containers[sandbox][c.ID] = c
+}
+
+// nriContainer converts an NRI container. Its cgroup is read from its process, as NRI gives the runtime's
+// cgroup path, which is in systemd unit notation with the systemd cgroup driver.
+func nriContainer(ctr *api.Container) *Container {
+	c := &Container{Name: ctr.GetName(), ID: ctr.GetId()}
+	if ctr.GetState() == api.ContainerState_CONTAINER_STOPPED || ctr.GetPid() == 0 {
+		return c
+	}
+	c.PID = int(ctr.GetPid())
+	c.Cgroup, _ = ProcessCgroup(c.PID)
+	if ns := ctr.GetStartedAt(); ns > 0 {
+		c.Started = time.Unix(0, ns).UTC()
+	}
+	return c
 }
 
 // RemoveContainer drops a container.

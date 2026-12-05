@@ -24,11 +24,11 @@ end
 
 local dnat = ProtoField.string("teletap.dnat", "DNAT to")
 local snat = ProtoField.string("teletap.snat", "SNAT to")
-local process = ProtoField.string("teletap.process", "Socket owner")
+local command = ProtoField.string("teletap.command", "Socket owner")
 local pid = ProtoField.uint32("teletap.pid", "PID")
 local container = ProtoField.string("teletap.container", "Container")
 
-p.fields = { dnat, snat, process, pid, container }
+p.fields = { dnat, snat, command, pid, container }
 for _, f in pairs(journal) do
 	table.insert(p.fields, f)
 end
@@ -70,7 +70,7 @@ function p.dissector(tvb, pinfo, tree)
 		elseif sn then
 			root():add(snat, sn)
 		elseif comm then
-			root():add(process, comm)
+			root():add(command, comm)
 			root():add(pid, tonumber(n))
 			local ctr = rest:match("%(container (.+)%)")
 			if ctr then

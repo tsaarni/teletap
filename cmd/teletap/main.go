@@ -42,7 +42,7 @@ func main() {
 
 	var onPods func([]*pods.Pod)
 	if t, err := trace.New(); err != nil {
-		slog.Warn("BPF tracing unavailable, /events and /counters disabled", "err", err)
+		slog.Warn("BPF tracing unavailable, no network events or network stats", "err", err)
 		s.TracingError = err.Error()
 	} else {
 		s.Tracer, onPods = t, t.Watch

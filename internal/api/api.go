@@ -1,4 +1,4 @@
-// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack and trace events.
+// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack, stats and trace events.
 package api
 
 import (
@@ -64,7 +64,15 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 		"GET /conntrack":        s.conntrack,
 		"DELETE /conntrack":     s.conntrack,
 		"GET /events":           s.events,
-		"GET /counters":         s.counters,
+		"GET /stats":            s.stats,
+
+		"GET /recordings":                notImplemented,
+		"DELETE /recordings":             notImplemented,
+		"GET /recordings/{name}":         notImplemented,
+		"PUT /recordings/{name}":         notImplemented,
+		"DELETE /recordings/{name}":      notImplemented,
+		"GET /recordings/{name}/samples": notImplemented,
+		"GET /recordings/{name}/summary": notImplemented,
 	}
 }
 
@@ -643,7 +651,7 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 			}
 			at := in.Direction + " " + in.Interface
 			switch {
-			case in.Interface == "cgroup":
+			case in.Interface == "connect":
 				add("connections redirected", in.Packets)
 			case f.Action.Netem != nil:
 				add("netem "+at+" sent", in.Packets)
@@ -799,20 +807,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			flush()
 		}
 	}
-}
-
-func (s *Server) counters(w http.ResponseWriter, r *http.Request) {
-	if s.Tracer == nil {
-		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
-		return
-	}
-	q := r.URL.Query()
-	ps, _, err := s.selection(r.Context(), q)
-	if err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	writeJSON(w, 200, s.Tracer.Counters(refSet(ps, len(q["pods"]) > 0)))
 }
 
 func refSet(ps []*pods.Pod, selective bool) map[string]bool {

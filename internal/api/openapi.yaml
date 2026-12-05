@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: teletap
   version: "1"
-  summary: Network fault injection, inspection and tracing of Kubernetes pods.
+  summary: Fault injection, inspection, resource stats and tracing of Kubernetes pods, for agents.
   description: |
     teletap runs as one privileged pod per node (DaemonSet) and acts only on the
     pods of its own node. Every node has its own API: to work on a whole cluster,
@@ -12,12 +12,15 @@ info:
     `kubectl -n teletap port-forward pod/<teletap pod> 9050`. There is no
     authentication: for test clusters only.
 
-    ## Selecting traffic
+    ## Selecting pods, containers and traffic
 
-    Faults, kill and the inspection endpoints select traffic the same way, from
-    the point of view of the pods on this node:
+    Faults, kill, stats, recordings and the inspection endpoints select the same
+    way, from the point of view of the pods on this node:
 
     - `pods`: the local pods acted on.
+    - `containers`: container names in those pods, `*` as a wildcard. All
+      containers if not given; the pod sandbox (pause) container never.
+      For stats, recordings, events and `cgroup` faults.
     - `peers`: the other end. Any peer if not given.
     - `ports`: a port on either end (TCP/UDP). Any port if not given. For a
       Service, its port and targetPort are both matched.
@@ -33,7 +36,17 @@ info:
     | `10.0.0.5`, `10.0.0.0/16` | Addresses (peers only) |
 
     A selector matching no pods on this node is not an error: they may run on
-    another node.
+    another node. Pods with `host_network` are skipped by network faults, kill
+    and network inspection, and included in stats, recordings and `cgroup` faults.
+
+    ## Names and units
+
+    Stats fields follow the OpenTelemetry semantic conventions for container,
+    process and k8s metrics: the JSON path is the metric name with the unit as a
+    suffix (`container.memory.working_set` is `memory.working_set_bytes`). Fields
+    without an OpenTelemetry name use the kernel's (cgroup v2, PSI, smaps).
+    Fields described as cumulative are totals that only grow; the others are
+    gauges. A field the kernel does not provide is left out.
 
     ## Errors
 
@@ -42,7 +55,7 @@ info:
     - 400: invalid request.
     - 404: not found. For `/pcap`, the pod may be on another node.
     - 500: internal error.
-    - 501: tracing is not available on this node.
+    - 501: not available on this node (no Kubernetes API for `/services`).
   license:
     name: Apache-2.0
 externalDocs:
@@ -58,8 +71,15 @@ tags:
       Injected faults are kept in memory, in order, and reconciled via NRI pod events and
       Kubernetes selector watches (with a 2-second safety-net resync), so faults
       are installed before new pod containers launch and follow restarts,
-      rollouts, label edits, and IP changes. They are removed when teletap stops.
+      rollouts, label edits, and IP changes. They are removed when teletap stops,
+      and `cgroup` faults then restore the values they changed.
   - name: inspection
+  - name: recordings
+    description: |
+      Recordings sample the stats of selected containers at an interval into
+      memory, for time series and summaries over a window. Like faults they are
+      kept by name, follow pods as they come and go, and end with `ttl_s` or
+      when teletap stops.
   - name: tracing
     description: Needs a kernel with BTF and BPF support (5.17 or newer). See `GET /`.
 
@@ -298,6 +318,223 @@ paths:
                 items: { $ref: "#/components/schemas/KilledConn" }
         "400": { $ref: "#/components/responses/Error" }
 
+  /stats:
+    get:
+      tags: [inspection]
+      summary: Resource usage of pods and containers
+      description: |
+        Reads the stats of the selected pods twice, `window_s` apart, and returns
+        the state at the end with rates over the window, like `kubectl top`
+        (`metrics.k8s.io`) over [timestamp - window, timestamp]. With
+        `window_s=0` it reads once and returns at once: the fields that need a
+        window are left out, and pressure is the kernel's 10-second average.
+
+        Per container: cgroup v2 CPU, memory, pressure (PSI), pids and disk I/O.
+        Per pod: the network counters of tracing (left out without tracing on the
+        node, and for `host_network` pods). Per process, thread, mountpoint and
+        file only when asked: they cost more to read.
+      operationId: getStats
+      parameters:
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/containers"
+        - name: window_s
+          in: query
+          description: Seconds between the two reads. 0 = one read.
+          schema: { type: number, minimum: 0, maximum: 60, default: 1 }
+        - name: processes
+          in: query
+          description: Add the processes whose command (`comm`, 15 characters) matches. `*` for all.
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - name: smaps
+          in: query
+          description: Add memory maps of the processes. Needs `processes`.
+          schema: { $ref: "#/components/schemas/SmapsDetail" }
+        - name: threads
+          in: query
+          description: Add the threads of the processes whose name matches. Needs `processes`.
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - name: mountpoints
+          in: query
+          description: Add these mountpoints, paths in the container.
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - name: files
+          in: query
+          description: Add the sizes of files matching these patterns in the container (`*`, `**`).
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - $ref: "#/components/parameters/fields"
+      responses:
+        "200":
+          description: Stats, one row per pod.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PodStats" }
+              example:
+                - timestamp: "2026-12-06T10:00:01Z"
+                  window_s: 1
+                  pod: demo/echo-5c9d-x2k4p
+                  node: worker
+                  network: { connects: 1203, retransmits: 4, resets_sent: 0, resets_received: 2, drops: { NO_SOCKET: 3 } }
+                  containers:
+                    - name: echo
+                      cpu: { usage_cores: 0.42, time_s: 812.3, throttled_pct: 12, limit_cores: 1 }
+                      memory: { usage_bytes: 73400320, working_set_bytes: 52428800, limit_bytes: 134217728, limit_utilization_pct: 39, oom_kills: 0 }
+                      pressure: { cpu_some_pct: 4.1, memory_some_pct: 0, io_some_pct: 0.2 }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /recordings:
+    get:
+      tags: [recordings]
+      summary: List recordings
+      operationId: listRecordings
+      responses:
+        "200":
+          description: All recordings with their status on this node.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Recording" }
+    delete:
+      tags: [recordings]
+      summary: Remove all recordings
+      operationId: clearRecordings
+      responses:
+        "200":
+          description: The removed recordings, as they were.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Recording" }
+
+  /recordings/{name}:
+    parameters:
+      - $ref: "#/components/parameters/recordingName"
+    get:
+      tags: [recordings]
+      summary: Get a recording
+      operationId: getRecording
+      responses:
+        "200":
+          description: The recording, with its status and the latest sample.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [recordings]
+      summary: Create or replace a recording
+      description: Replacing a recording with a changed spec drops its samples.
+      operationId: putRecording
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecordingSpec" }
+            example:
+              pods: demo/echo
+              interval_s: 1
+              ttl_s: 600
+              processes: ["*"]
+              thresholds:
+                - { name: mem, metric: memory.limit_utilization_pct, above: 90 }
+                - { name: throttled, metric: cpu.throttled_pct, above: 20 }
+      responses:
+        "200":
+          description: The recording, started.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "400": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [recordings]
+      summary: Remove a recording
+      operationId: deleteRecording
+      responses:
+        "200":
+          description: The removed recording, as it was.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Recording" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /recordings/{name}/samples:
+    parameters:
+      - $ref: "#/components/parameters/recordingName"
+    get:
+      tags: [recordings]
+      summary: Samples of a recording
+      description: |
+        The samples in time order, each in the form of `GET /stats` with
+        `window_s` the time since the previous sample.
+      operationId: listSamples
+      parameters:
+        - $ref: "#/components/parameters/from"
+        - $ref: "#/components/parameters/to"
+        - $ref: "#/components/parameters/last_s"
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/containers"
+        - $ref: "#/components/parameters/fields"
+      responses:
+        "200":
+          description: Samples.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PodStats" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /recordings/{name}/summary:
+    parameters:
+      - $ref: "#/components/parameters/recordingName"
+    get:
+      tags: [recordings]
+      summary: Summary of a recording over a window
+      description: |
+        One row per pod, in the form of `GET /stats`, where each gauge becomes
+        `{min, avg, max, p95, last}` and each cumulative field its change over the
+        window, `{delta}`. Rows are per pod and container so that results from
+        several nodes can be merged; processes are matched by pid, threads by
+        tid. Without `from`, `to` or `last_s`, the whole recording.
+      operationId: getSummary
+      parameters:
+        - $ref: "#/components/parameters/from"
+        - $ref: "#/components/parameters/to"
+        - $ref: "#/components/parameters/last_s"
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/containers"
+        - $ref: "#/components/parameters/fields"
+      responses:
+        "200":
+          description: Summary rows.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PodSummary" }
+              example:
+                - pod: demo/echo-5c9d-x2k4p
+                  node: worker
+                  from: "2026-12-06T10:00:00Z"
+                  to: "2026-12-06T10:00:30Z"
+                  samples: 30
+                  network: { retransmits: { delta: 41 } }
+                  containers:
+                    - name: echo
+                      cpu:
+                        usage_cores: { min: 0.31, avg: 0.44, max: 0.97, p95: 0.88, last: 0.4 }
+                        time_s: { delta: 13.2 }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
   /sockets:
     get:
       tags: [inspection]
@@ -397,7 +634,8 @@ paths:
           events, and TCP and eth0 drop counters.
         - Events between the packets, as systemd journal entries (pcapng block
           type 9): the pod's TCP events (as `/events`) that pass the `peers`,
-          `ports` and `proto` filter, the injected faults affecting the pod: active
+          `ports` and `proto` filter, its container events, the threshold events of
+          recordings on it, the injected faults affecting the pod: active
           at the start, changes during the capture, and counters at the end, and
           `capture.stop` with the stop reason, packet counts and counter changes. Wireshark shows them as frames
           in the packet list with the event as info (display filter
@@ -409,12 +647,17 @@ paths:
           10.244.2.7:8080 -> 10.244.1.5: NO_SOCKET (no socket for the port)` or
           `injected fault slow installed: netem delay 50ms; egress`, and fields
           `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.state`, `tcp.retransmit`,
-          `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `fault.active`,
+          `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`,
+          `container.exit`, `container.oom_kill`, `threshold.crossed`,
+          `threshold.cleared`, `fault.active`,
           `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`,
           `fault.counters`, `capture.stop`), `TELETAP_NETWORK_TRANSPORT`, `TELETAP_SOURCE_ADDRESS`,
           `TELETAP_SOURCE_PORT`, `TELETAP_DESTINATION_ADDRESS`, `TELETAP_DESTINATION_PORT`,
           `TELETAP_COMMUNITY_ID` (Community ID flow hash), `TELETAP_TCP_STATE`,
           `TELETAP_TCP_OLD_STATE`, `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
+          `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_COMMAND`, `TELETAP_EXIT_CODE`,
+          `TELETAP_REASON`, `TELETAP_RECORDING_NAME`, `TELETAP_THRESHOLD_NAME`,
+          `TELETAP_METRIC`, `TELETAP_METRIC_VALUE`, `TELETAP_THRESHOLD_VALUE`,
           `TELETAP_FAULT_NAME`, `TELETAP_FAULT_SPEC` (the fault as JSON) and
           `TELETAP_FAULT_COUNTERS` (JSON totals), `TELETAP_STOP_REASON`,
           `TELETAP_PACKETS_RECEIVED`, `TELETAP_PACKETS_MATCHED`, `TELETAP_PACKETS_WRITTEN`,
@@ -425,7 +668,7 @@ paths:
           and packet times from the realtime clock, and events are written when
           they arrive: expect small skew and reordering against the packets.
           Without tracing on the node, a section header comment says why and only
-          injected-fault changes are recorded.
+          container, threshold and injected-fault events are recorded.
         - Comments on the first packet of each TCP or UDP flow (5-tuple, either
           direction, first seen in the capture): when one end is a Service ClusterIP,
           the NAT kube-proxy applied, from a conntrack lookup for the flow on the
@@ -511,13 +754,16 @@ paths:
   /events:
     get:
       tags: [tracing]
-      summary: Stream TCP events and packet drops
+      summary: Stream TCP, packet drop, container and threshold events
       description: |
         One JSON object per line, as they happen, until `duration` or the client
-        disconnects.
+        disconnects. `peers` and `ports` filter the network events, `containers`
+        the container events. Without tracing on the node, only `container.*` and
+        `threshold.*` events.
       operationId: streamEvents
       parameters:
         - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/containers"
         - $ref: "#/components/parameters/peers"
         - $ref: "#/components/parameters/ports"
         - name: event_names
@@ -537,32 +783,13 @@ paths:
                 {"time":"2026-12-03T22:55:44.908Z","pod":"demo/client-5794-b4hxc","event_name":"tcp.connect","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","tcp_state":"ESTABLISHED","duration_ms":50.3}
                 {"time":"2026-12-03T22:55:45.101Z","pod":"demo/client-5794-b4hxc","event_name":"skb.drop","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","drop_reason":"QDISC_DROP"}
         "400": { $ref: "#/components/responses/Error" }
-        "501": { $ref: "#/components/responses/Error" }
-
-  /counters:
-    get:
-      tags: [tracing]
-      summary: Event totals per pod
-      description: Since teletap started.
-      operationId: getCounters
-      parameters:
-        - $ref: "#/components/parameters/pods"
-      responses:
-        "200":
-          description: Totals.
-          content:
-            application/json:
-              schema:
-                type: array
-                items: { $ref: "#/components/schemas/Counters" }
-        "501": { $ref: "#/components/responses/Error" }
 
 components:
   parameters:
     pods:
       name: pods
       in: query
-      description: Local pods (selectors). Default all pods with their own network.
+      description: Local pods (selectors). Default all; for network faults and inspection, all without `host_network`.
       schema: { type: array, items: { type: string } }
       explode: true
     peers:
@@ -582,6 +809,40 @@ components:
       in: query
       description: Stop the stream after this many seconds. 0 = until the client disconnects.
       schema: { type: number, minimum: 0, default: 0 }
+    containers:
+      name: containers
+      in: query
+      description: Container names in the pods, `*` as a wildcard. Default all.
+      schema: { type: array, items: { type: string } }
+      explode: true
+    fields:
+      name: fields
+      in: query
+      description: |
+        Keep only these fields of the containers and processes, as JSON paths
+        such as `cpu.usage_cores` or `memory` (all of it). Default all.
+      schema: { type: array, items: { type: string } }
+      explode: true
+    from:
+      name: from
+      in: query
+      description: Start of the window. Default the first sample.
+      schema: { type: string, format: date-time }
+    to:
+      name: to
+      in: query
+      description: End of the window. Default the last sample.
+      schema: { type: string, format: date-time }
+    last_s:
+      name: last_s
+      in: query
+      description: The window is the last this many seconds. Not with `from` or `to`.
+      schema: { type: number, exclusiveMinimum: 0 }
+    recordingName:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
 
   responses:
     Error:
@@ -598,7 +859,7 @@ components:
       required: [error]
 
     Selectors:
-      description: One selector or a list of them.
+      description: One string or a list of them.
       oneOf:
         - type: string
         - type: array
@@ -638,7 +899,7 @@ components:
           properties:
             tracing:
               type: boolean
-              description: /events and /counters are available.
+              description: Network events in /events and captures, and the `network` stats.
             tracing_error:
               type: string
               description: Why tracing is unavailable.
@@ -653,11 +914,23 @@ components:
         ips: { type: array, items: { type: string } }
         host_network:
           type: boolean
-          description: Uses the node's network. Faults and inspection skip it.
+          description: Uses the node's network. Network faults and network inspection skip it.
         host_veth:
           type: string
           description: Node-side interface of the pod's eth0. Ingress faults go here.
-        pid: { type: integer }
+        pid: { type: integer, description: The pod sandbox's process, in the node's PID namespace. }
+        containers:
+          type: array
+          items: { $ref: "#/components/schemas/Container" }
+
+    Container:
+      type: object
+      properties:
+        name: { type: string }
+        id: { type: string }
+        pid: { type: integer, description: Main process, in the node's PID namespace. Left out when not running. }
+        cgroup: { type: string, examples: ["/kubepods.slice/kubepods-burstable.slice/.../cri-containerd-<id>.scope"] }
+        started: { type: string, format: date-time, description: Last start. Left out when not running. }
 
     Service:
       type: object
@@ -685,6 +958,10 @@ components:
         `direction`), which packets of it (`match`), and what happens to them
         (`action`). Each packet gets at most one `netem` or `dns_answer` fault, the
         first matching one in order. `reject` applies before them.
+
+        A `cgroup` fault acts on containers instead of traffic: it takes `pods`
+        and `containers`, and no `peers`, `ports`, `direction` or `match`. Each
+        setting of a container is set by the first fault in order that sets it.
       allOf:
         - $ref: "#/components/schemas/Selection"
         - type: object
@@ -693,6 +970,9 @@ components:
             name:
               type: string
               description: Unique, without `/` or spaces. In PUT /faults/{name}, defaults to the path.
+            containers:
+              $ref: "#/components/schemas/Selectors"
+              description: Container names, `*` as a wildcard, for `cgroup` faults. Default all.
             direction:
               type: string
               enum: [egress, ingress, both]
@@ -796,8 +1076,49 @@ components:
             and to connections opened after the fault is set. Only
             `connections_pct` can narrow it, picked at random per connect. Faults
             on the original peer do not follow redirected connections.
+        cgroup: { $ref: "#/components/schemas/Cgroup" }
       minProperties: 1
       maxProperties: 1
+
+    Cgroup:
+      type: object
+      description: |
+        Change the cgroup v2 settings of the containers. teletap restores the
+        values it found when the fault is removed or teletap stops. Applies to
+        containers that start later too.
+      minProperties: 1
+      properties:
+        freeze:
+          type: boolean
+          description: |
+            Stop all processes of the container (`cgroup.freeze`), like a long
+            GC pause or a hung process: sockets stay open, nothing is read or
+            answered, timers do not run. Use with `ttl_s` for a pause of a set length.
+        cpu_max_cores:
+          type: number
+          exclusiveMinimum: 0
+          description: CPU limit in cores (`cpu.max`), as a Kubernetes limit. The container is throttled above it.
+        memory_high_bytes:
+          type: integer
+          minimum: 1
+          description: |
+            Memory throttling limit (`memory.high`). Above it the kernel reclaims
+            the container's memory and slows its allocations; it does not kill.
+        memory_max_bytes:
+          type: integer
+          minimum: 1
+          description: |
+            Hard memory limit (`memory.max`). Above it the OOM killer runs: set
+            below the current usage, it kills a process of the container at once.
+        io_max:
+          type: object
+          description: Disk I/O limits (`io.max`), on every disk of the node.
+          minProperties: 1
+          properties:
+            read_bytes_per_s: { type: integer, minimum: 1 }
+            write_bytes_per_s: { type: integer, minimum: 1 }
+            read_operations_per_s: { type: integer, minimum: 1 }
+            write_operations_per_s: { type: integer, minimum: 1 }
 
     Netem:
       type: object
@@ -867,6 +1188,10 @@ components:
         answered:
           type: integer
           description: DNS queries answered by `dns_answer`.
+        cgroups:
+          type: array
+          description: The settings of a `cgroup` fault, per container.
+          items: { $ref: "#/components/schemas/CgroupInstall" }
         error:
           type: string
           description: Why the fault could not be resolved or installed. The last good state is kept.
@@ -876,7 +1201,7 @@ components:
       description: |
         One place the fault is installed, with its counters. For netem these are
         the packets passed and dropped by netem, for reject the packets rejected,
-        for redirect (interface `cgroup`) the connections redirected.
+        for redirect (interface `connect`) the connections redirected.
       properties:
         pod: { type: string }
         interface:
@@ -887,6 +1212,22 @@ components:
         bytes: { type: integer }
         drops: { type: integer }
         queued: { type: integer }
+
+    CgroupInstall:
+      type: object
+      description: One setting of a `cgroup` fault in one container.
+      properties:
+        pod: { type: string }
+        container: { type: string }
+        file: { type: string, description: The cgroup file written., examples: [cpu.max, memory.high, cgroup.freeze] }
+        value: { type: string, description: Written by the fault., examples: ["20000 100000"] }
+        original: { type: string, description: Found before, restored when the fault goes., examples: ["max 100000"] }
+        held_by:
+          type: string
+          description: An earlier fault sets this file, so this one does not.
+        overwritten:
+          type: boolean
+          description: Something else (kubelet, the runtime) changed the file after the fault wrote it. teletap writes it again.
 
     KilledConn:
       type: object
@@ -967,13 +1308,32 @@ components:
 
     EventName:
       type: string
-      enum: [tcp.connect, tcp.state, tcp.retransmit, tcp.reset_sent, tcp.reset_received, skb.drop]
+      enum:
+        - tcp.connect
+        - tcp.state
+        - tcp.retransmit
+        - tcp.reset_sent
+        - tcp.reset_received
+        - skb.drop
+        - container.start
+        - container.exit
+        - container.oom_kill
+        - threshold.crossed
+        - threshold.cleared
 
     Event:
       type: object
       description: |
         Field names are those of the capture journal entries without `TELETAP_`, in
         lower case. Fields without a value are left out.
+
+        - `container.start`, `container.exit`: a container of the pod started or
+          ended, with `exit_code` and `reason` (`Completed`, `Error`, `OOMKilled`).
+        - `container.oom_kill`: the OOM killer killed a process of the container
+          (`memory.events`), with `pid` and `command` when known. The container
+          may keep running: a `container.exit` with `OOMKilled` follows if it ends.
+        - `threshold.crossed`, `threshold.cleared`: a sample of a recording went
+          over (or under) a threshold, or came back.
       properties:
         time: { type: string, format: date-time }
         pod: { type: string }
@@ -990,11 +1350,36 @@ components:
         drop_reason:
           type: string
           description: Kernel drop reason, such as QDISC_DROP, NETFILTER_DROP or NO_SOCKET.
+        container: { type: string }
+        pid: { type: integer, description: In the node's PID namespace. }
+        command: { type: string }
+        exit_code: { type: integer }
+        reason: { type: string, description: As in the Kubernetes container status. }
+        recording_name: { type: string }
+        threshold_name: { type: string }
+        metric: { type: string, description: The field compared, such as `memory.limit_utilization_pct`. }
+        metric_value: { type: number }
+        threshold_value: { type: number }
 
-    Counters:
+    PodStats:
       type: object
+      description: The stats of one pod over [timestamp - window_s, timestamp].
       properties:
+        timestamp: { type: string, format: date-time }
+        window_s: { type: number }
         pod: { type: string }
+        node: { type: string }
+        network: { $ref: "#/components/schemas/NetworkStats" }
+        containers:
+          type: array
+          items: { $ref: "#/components/schemas/ContainerStats" }
+
+    NetworkStats:
+      type: object
+      description: |
+        Event totals of the pod's network namespace since teletap started, from
+        tracing. Cumulative.
+      properties:
         connects: { type: integer }
         retransmits: { type: integer }
         resets_sent: { type: integer }
@@ -1003,3 +1388,287 @@ components:
           type: object
           description: Dropped packets by kernel reason.
           additionalProperties: { type: integer }
+
+    ContainerStats:
+      type: object
+      properties:
+        name: { type: string }
+        pid: { type: integer, description: Main process, in the node's PID namespace. }
+        error: { type: string, description: Why the stats could not be read. The other fields are then left out. }
+        cpu:
+          type: object
+          properties:
+            usage_cores: { type: number, description: CPU used over the window, in cores (`container.cpu.usage`). }
+            time_s: { type: number, description: Cumulative CPU time (`container.cpu.time`). }
+            user_s: { type: number, description: Cumulative. }
+            system_s: { type: number, description: Cumulative. }
+            throttled_pct: { type: number, description: Share of the CFS periods in the window in which the container was throttled. }
+            throttled_s: { type: number, description: Cumulative time throttled. }
+            limit_cores: { type: number, description: From `cpu.max`. Left out without a limit. }
+            cpus: { type: string, description: CPUs it may run on (`cpuset.cpus.effective`)., examples: ["2-5"] }
+        memory:
+          type: object
+          properties:
+            usage_bytes: { type: integer, description: All memory, cache included (`memory.current`). }
+            working_set_bytes: { type: integer, description: Usage less inactive file cache, what kubelet evicts and OOM limits compare to. }
+            rss_bytes: { type: integer, description: Anonymous memory. }
+            file_bytes: { type: integer, description: Page cache, tmpfs included. }
+            shmem_bytes: { type: integer }
+            kernel_bytes: { type: integer }
+            peak_bytes: { type: integer, description: Highest usage since the container started (`memory.peak`). }
+            limit_bytes: { type: integer, description: From `memory.max`. Left out without a limit. }
+            high_bytes: { type: integer, description: From `memory.high`. Left out without one. }
+            limit_utilization_pct: { type: number, description: Working set as a share of the limit. }
+            oom_kills: { type: integer, description: Cumulative processes killed by the OOM killer. }
+            high_events: { type: integer, description: Cumulative times over `memory.high`. }
+        paging:
+          type: object
+          properties:
+            faults_minor: { type: integer, description: Cumulative. }
+            faults_major: { type: integer, description: Cumulative. }
+        pressure:
+          type: object
+          description: |
+            Share of the window in which some (or all) of the container's tasks
+            waited for the resource (PSI). With `window_s=0` the kernel's
+            10-second average. Left out when the kernel has no PSI.
+          properties:
+            cpu_some_pct: { type: number }
+            cpu_full_pct: { type: number }
+            memory_some_pct: { type: number }
+            memory_full_pct: { type: number }
+            io_some_pct: { type: number }
+            io_full_pct: { type: number }
+        pids:
+          type: object
+          properties:
+            count: { type: integer }
+            limit: { type: integer, description: Left out without a limit. }
+        disk:
+          type: object
+          description: Block device I/O (`io.stat`), all devices. Cumulative.
+          properties:
+            read_bytes: { type: integer }
+            write_bytes: { type: integer }
+            read_operations: { type: integer }
+            write_operations: { type: integer }
+        filesystems:
+          type: array
+          description: The `mountpoints` asked for.
+          items:
+            type: object
+            properties:
+              mountpoint: { type: string }
+              usage_bytes: { type: integer }
+              available_bytes: { type: integer }
+              capacity_bytes: { type: integer }
+        files:
+          type: array
+          description: The `files` patterns asked for.
+          items:
+            type: object
+            properties:
+              pattern: { type: string }
+              count: { type: integer }
+              size_bytes: { type: integer, description: Apparent size. }
+              disk_usage_bytes: { type: integer, description: Blocks allocated. }
+              truncated: { type: boolean, description: The walk stopped after 100000 entries. }
+              error: { type: string }
+        processes:
+          type: array
+          items: { $ref: "#/components/schemas/ProcessStats" }
+
+    ProcessStats:
+      type: object
+      properties:
+        pid: { type: integer, description: In the node's PID namespace. }
+        command: { type: string }
+        cpu:
+          type: object
+          properties:
+            usage_cores: { type: number }
+            time_s: { type: number, description: Cumulative. }
+        memory:
+          type: object
+          properties:
+            usage_bytes: { type: integer, description: Resident (`process.memory.usage`). }
+            virtual_bytes: { type: integer }
+        disk:
+          type: object
+          description: From `/proc/<pid>/io`. Cumulative.
+          properties:
+            read_bytes: { type: integer, description: From the block device. }
+            write_bytes: { type: integer, description: To the block device. }
+            read_chars: { type: integer, description: Through read syscalls, page cache included. }
+            write_chars: { type: integer }
+            read_syscalls: { type: integer }
+            write_syscalls: { type: integer }
+        paging:
+          type: object
+          properties:
+            faults_minor: { type: integer, description: Cumulative. }
+            faults_major: { type: integer, description: Cumulative. }
+        context_switches:
+          type: object
+          properties:
+            voluntary: { type: integer, description: Cumulative. }
+            involuntary: { type: integer, description: Cumulative. }
+        thread_count: { type: integer }
+        file_descriptor_count: { type: integer }
+        smaps:
+          description: With `smaps=rollup` one total, with `smaps=mappings` one per mapping.
+          oneOf:
+            - $ref: "#/components/schemas/Smaps"
+            - type: array
+              items: { $ref: "#/components/schemas/Smaps" }
+        threads:
+          type: array
+          items:
+            type: object
+            properties:
+              tid: { type: integer }
+              name: { type: string }
+              cpu:
+                type: object
+                properties:
+                  usage_cores: { type: number }
+                  time_s: { type: number, description: Cumulative time on a CPU. }
+                  wait_s: { type: number, description: Cumulative time ready but waiting for a CPU, CPU limit included. }
+                  migrations: { type: integer, description: Cumulative moves to another CPU. }
+
+    SmapsDetail:
+      type: string
+      enum: [rollup, mappings]
+      description: "`rollup`: totals per process (`smaps_rollup`). `mappings`: per mapped path, costly."
+
+    Smaps:
+      type: object
+      description: |
+        Fields of `/proc/<pid>/smaps` in bytes. With `smaps=mappings`, summed over
+        the mappings of each path (`[anon]` for anonymous ones, `[heap]`, `[stack]`).
+      properties:
+        path: { type: string }
+        size_bytes: { type: integer }
+        rss_bytes: { type: integer }
+        pss_bytes: { type: integer }
+        pss_dirty_bytes: { type: integer }
+        shared_clean_bytes: { type: integer }
+        shared_dirty_bytes: { type: integer }
+        private_clean_bytes: { type: integer }
+        private_dirty_bytes: { type: integer }
+        referenced_bytes: { type: integer }
+        anonymous_bytes: { type: integer }
+        lazyfree_bytes: { type: integer }
+        anon_hugepages_bytes: { type: integer }
+        swap_bytes: { type: integer }
+        swap_pss_bytes: { type: integer }
+        locked_bytes: { type: integer }
+
+    PodSummary:
+      type: object
+      description: |
+        `PodStats` over a window: each gauge is a `SummaryValue`, each cumulative
+        field a `Delta`.
+      properties:
+        pod: { type: string }
+        node: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        samples: { type: integer }
+        network: { type: object }
+        containers: { type: array, items: { type: object } }
+
+    SummaryValue:
+      type: object
+      properties:
+        min: { type: number }
+        avg: { type: number }
+        max: { type: number }
+        p95: { type: number }
+        last: { type: number }
+
+    Delta:
+      type: object
+      properties:
+        delta: { type: number }
+
+    RecordingSpec:
+      type: object
+      required: [pods]
+      properties:
+        name:
+          type: string
+          description: Unique, without `/` or spaces. In PUT /recordings/{name}, defaults to the path.
+        pods: { $ref: "#/components/schemas/Selectors" }
+        containers: { $ref: "#/components/schemas/Selectors" }
+        interval_s:
+          type: number
+          minimum: 0.1
+          default: 1
+          description: |
+            Time between samples. The last 3600 samples per pod are kept, so the
+            recording covers 3600 × `interval_s`.
+        ttl_s:
+          type: number
+          minimum: 0
+          description: Remove the recording after this many seconds. 0 or absent = never.
+        processes:
+          $ref: "#/components/schemas/Selectors"
+          description: As in `GET /stats`.
+        smaps: { $ref: "#/components/schemas/SmapsDetail" }
+        threads: { $ref: "#/components/schemas/Selectors" }
+        mountpoints: { $ref: "#/components/schemas/Selectors" }
+        files: { $ref: "#/components/schemas/Selectors" }
+        thresholds:
+          type: array
+          items: { $ref: "#/components/schemas/Threshold" }
+
+    Threshold:
+      type: object
+      description: |
+        Checked on every sample of every container. Crossing it sends
+        `threshold.crossed`, coming back `threshold.cleared`, to `/events` and
+        captures. Exactly one of `above` and `below`.
+      required: [name, metric]
+      properties:
+        name: { type: string }
+        metric:
+          type: string
+          description: A gauge field of `ContainerStats`, as a JSON path.
+          examples: [memory.limit_utilization_pct, cpu.throttled_pct, pressure.memory_some_pct]
+        above: { type: number }
+        below: { type: number }
+      minProperties: 3
+      maxProperties: 3
+
+    Recording:
+      description: A recording spec with its state on this node.
+      allOf:
+        - $ref: "#/components/schemas/RecordingSpec"
+        - type: object
+          properties:
+            created: { type: string, format: date-time }
+            expires: { type: string, format: date-time }
+            status:
+              type: object
+              properties:
+                node: { type: string }
+                pods:
+                  type: array
+                  description: Recorded pods on this node.
+                  items: { type: string }
+                samples: { type: integer, description: Sampling rounds kept. A pod that appeared later is in fewer of them. }
+                first: { type: string, format: date-time }
+                last: { type: string, format: date-time }
+                late:
+                  type: integer
+                  description: Samples that took longer than `interval_s` to read. Raise it, or collect less.
+                crossed:
+                  type: array
+                  description: Thresholds over (or under) their value now, as `<threshold>:<pod>/<container>`.
+                  items: { type: string }
+                latest:
+                  type: array
+                  description: The latest sample.
+                  items: { $ref: "#/components/schemas/PodStats" }
+                error: { type: string }

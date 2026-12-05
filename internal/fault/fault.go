@@ -424,7 +424,7 @@ func (m *Manager) view(e *faultEntry) *Fault {
 			f.Status.Matched += c[0]
 			f.Status.Connections += c[1]
 			f.Status.Installs = append(f.Status.Installs,
-				Install{Pod: rp.pod, Interface: "cgroup", Direction: Egress, Packets: c[1]})
+				Install{Pod: rp.pod, Interface: "connect", Direction: Egress, Packets: c[1]})
 		}
 	}
 	return f

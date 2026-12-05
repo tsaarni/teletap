@@ -1,11 +1,11 @@
 ---
 name: teletap
-description: "Network fault injection, inspection and tracing of Kubernetes pods with teletap: netem delay/loss/rate, reject, TCP-state and DNS faults, connection resets, lsof-style sockets, conntrack, live TCP events and drop reasons, pcap. Python driver for pysess."
+description: "Fault injection, inspection, resource stats and tracing of Kubernetes pods with teletap: netem delay/loss/rate, reject, TCP-state and DNS faults, connection resets, container CPU/memory/pressure/disk stats per container and process, lsof-style sockets, conntrack, live TCP events and drop reasons, pcap. Python driver for pysess."
 ---
 
 # teletap
 
-teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
+teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods and containers through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection, cgroup v2 and /proc for resource stats. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
 
 Source: the teletap repository (`cmd/`, `internal/`, `deploy/teletap.yaml`, `demo/`). In kind: `make cluster deploy demo` (cluster `teletap`, context `kind-teletap`).
 
@@ -28,7 +28,7 @@ EOF
 - `Teletap(context, nodes=[...])` limits to some nodes; `urls=[...]` talks to daemons directly.
 - Nodes are found as the running pods with label `app=teletap` in namespace `teletap`, port 9050. For a customized deployment: `Teletap(context, namespace="tools", selector="app.kubernetes.io/name=teletap", port=9051)`.
 - The port-forwards reconnect by themselves after a redeploy, and stop when the session ends. `tt.close()` stops them now.
-- Tables (`pods`, `sockets`, `conntrack`, `counters`, `kill`, events, packets) print aligned as the last expression of a step, and are lists of dicts for code: `t.where(state="ESTABLISHED")`, `t[0]["tcp"]`.
+- Tables (`pods`, `stats`, `sockets`, `conntrack`, `kill`, events, packets) print aligned as the last expression of a step, and are lists of dicts for code: `t.where(state="ESTABLISHED")`, `t[0]["tcp"]`.
 
 ## Selecting traffic
 
@@ -131,8 +131,24 @@ tt.sockets("demo/app=client", states="ESTABLISHED")  # process, pid, fd, contain
 tt.sockets(peers="demo/echo", ports=8080, proto="tcp")  # row["tcp"]: rtt, min_rtt, lost, bytes, delivery rate
 tt.conntrack("demo/app=client")                       # Service NAT: original, reply, dnat
 tt.conntrack("demo/app=client", flush=True)           # delete: next packets load-balanced again
-tt.counters("demo/app=client")                        # connects, retransmits, resets, drops by reason
 ```
+
+## Resource stats
+
+```python
+tt.stats("demo/echo")                                   # per container, over 1 s: cpu cores, throttling, memory, pressure, pids, network
+tt.stats("demo/echo", window_s=0)                       # one read, at once: no rates, pressure is the kernel's avg10
+tt.stats("demo/echo", "echo", processes="*", smaps="rollup", threads="*")  # per process and thread
+tt.stats("demo/db", mountpoints="/data", files="/data/**/*.db")             # filesystem use, file sizes
+tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only these fields
+```
+
+- Rows are containers (the pause container never), with `pod`, `node`, `timestamp`, `window_s`, and the stats nested: `r["cpu"]["usage_cores"]`, `r["memory"]["limit_utilization_pct"]`, `r["pressure"]["memory_some_pct"]`, `r["network"]["retransmits"]`.
+- Field names are OpenTelemetry's metric names with the unit as a suffix (`container.memory.working_set` is `memory.working_set_bytes`); the rest are the kernel's (PSI, smaps, cgroup files). Cumulative fields (`time_s`, `oom_kills`, `disk`, `paging`, `network`) only grow; the others are gauges.
+- `cpu.usage_cores` and `throttled_pct` are over the window; `pressure.*_pct` is the share of the window in which some (`_some_`) or all (`_full_`) tasks waited for CPU, memory or I/O.
+- `memory.working_set_bytes` (usage less inactive page cache) is what the limit and eviction compare to; `limit_utilization_pct` is it against `memory.max`. `oom_kills` counts processes killed in the container, which may keep running.
+- `network` is the pod's TCP event totals since teletap started (connects, retransmits, resets, drops by reason), from tracing; left out without it and for `host_network` pods. Stats include `host_network` pods.
+- `processes` and `threads` match `comm` (15 characters) with `*` patterns. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
 
 Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected); tables print them as `ip:port`.
 
@@ -176,14 +192,14 @@ Plugin fields are `teletap.` and the journal field name in lower case without `T
 | `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
 | `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop` |
 | `teletap.stop_summary` | on `capture.stop`, repeated, one per line: counter changes during the capture (injected faults, TCP events, kernel drops, nstat), TLS keys; print with `-E aggregator='\|'` |
-| `teletap.dnat`, `.snat`, `.process`, `.pid`, `.container` | from the packet comments, on the packet |
+| `teletap.dnat`, `.snat`, `.command`, `.pid`, `.container` | from the packet comments, on the packet |
 
 ```bash
 tshark -r x.pcapng -Y teletap.event_name -T fields -e frame.number -e teletap.event_name -e teletap.message
 tshark -r x.pcapng -Y 'teletap.event_name == "capture.stop"' -T fields -E aggregator='|' -e teletap.stop_summary
 tshark -r x.pcapng -Y 'teletap.event_name contains "fault."' -T fields -e teletap.event_name -e teletap.fault_counters
 tshark -r x.pcapng --enable-protocol communityid -Y 'communityid.hash == "1:…" or teletap.community_id == "1:…"'  # event and its connection
-tshark -r x.pcapng -Y 'teletap.process == "curl"'                                                                # packets of curl's flows
+tshark -r x.pcapng -Y 'teletap.command == "curl"'                                                                # packets of curl's flows
 ```
 
 - `fault.counters` and `capture.stop` are written only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`.
@@ -205,7 +221,7 @@ For socket events the source is the pod's end. A socket that has not bound a por
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/sockets`, `/conntrack`, `/events`, `/counters`, `/pcap`); query parameters `pods`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
 
 ## Application metrics (demo)
 

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tsaarni/teletap/internal/netns"
 )
@@ -27,7 +28,17 @@ type Pod struct {
 	HostNetwork bool              `json:"host_network"`
 	HostVeth    string            `json:"host_veth,omitempty"`
 	PID         int               `json:"pid"`
+	Containers  []Container       `json:"containers"`
 	Sandbox     string            `json:"-"`
+}
+
+// Container is a container of a pod, without the pod sandbox. PID, Cgroup and Started are zero when it is not running.
+type Container struct {
+	Name    string    `json:"name"`
+	ID      string    `json:"id"`
+	PID     int       `json:"pid,omitempty"`
+	Cgroup  string    `json:"cgroup,omitempty"`
+	Started time.Time `json:"started,omitzero"`
 }
 
 func (p *Pod) Ref() string { return p.Namespace + "/" + p.Name }

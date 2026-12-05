@@ -77,7 +77,16 @@ func (c *CgroupNames) read() error {
 	})
 }
 
-func podCgroup(cgroupFile string) (string, error) {
+// ProcessCgroup returns the cgroup v2 path of a process, relative to /sys/fs/cgroup.
+func ProcessCgroup(pid int) (string, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return "", err
+	}
+	return cgroupPath(string(b))
+}
+
+func cgroupPath(cgroupFile string) (string, error) {
 	rel := ""
 	for line := range strings.Lines(cgroupFile) {
 		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
@@ -90,6 +99,14 @@ func podCgroup(cgroupFile string) (string, error) {
 	}
 	if strings.Contains(rel, "..") {
 		return "", fmt.Errorf("cgroup %s is outside our cgroup namespace", rel)
+	}
+	return rel, nil
+}
+
+func podCgroup(cgroupFile string) (string, error) {
+	rel, err := cgroupPath(cgroupFile)
+	if err != nil {
+		return "", err
 	}
 	parent := filepath.Dir(rel)
 	if !strings.Contains(filepath.Base(parent), "pod") {
