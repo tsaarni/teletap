@@ -1,6 +1,3 @@
-// Package trace reports TCP events and packet drops of the pods on this node,
-// from BPF programs on kernel tracepoints, and the processes owning their
-// sockets. Only pods' network namespaces are traced, filtered in the kernel.
 package trace
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner trace trace.c -- -I/tmp/bpf -O2 -g -Wall
@@ -34,17 +31,12 @@ import (
 	"teletap/internal/pods"
 )
 
-// Event is a TCP event or packet drop in a pod, from the BPF tracing programs.
-//
-// Types: connect (SYN_SENT -> ESTABLISHED, with connect_ms), state (other
-// TCP state changes), retransmit, reset_sent, reset_received, drop (with the
-// kernel's drop reason). For socket events src is the local end.
 type Event struct {
 	Time      time.Time     `json:"time"`
 	Pod       string        `json:"pod"`
 	Type      string        `json:"type"`
 	Proto     string        `json:"proto,omitempty"`
-	Src       *netinfo.Addr `json:"src"` // for sockets the pod's end, no port if not bound yet
+	Src       *netinfo.Addr `json:"src"`
 	Dst       *netinfo.Addr `json:"dst"`
 	State     string        `json:"state,omitempty"`
 	OldState  string        `json:"old_state,omitempty"`
@@ -55,7 +47,6 @@ type Event struct {
 	sport, dport uint16
 }
 
-// Counters are per-pod totals since teletap started.
 type Counters struct {
 	Pod            string            `json:"pod"`
 	Connects       uint64            `json:"connects"`
@@ -65,25 +56,21 @@ type Counters struct {
 	Drops          map[string]uint64 `json:"drops"`
 }
 
-// Tracer loads and attaches the BPF programs and fans events out to
-// subscribers.
 type Tracer struct {
 	maps    traceMaps
 	colls   []*ebpf.Collection
 	links   []link.Link
-	iter    *ebpf.Program     // nil if the kernel refused it
-	owners  bool              // the socket owner hooks are attached
-	reasons map[uint32]string // skb_drop_reason value -> name
+	iter    *ebpf.Program
+	owners  bool
+	reasons map[uint32]string
 
 	mu       sync.Mutex
-	pods     map[uint32]string // netns inode -> pod
+	pods     map[uint32]string
 	subs     map[chan *Event]struct{}
 	counters map[string]*Counters
 	bootTime time.Time
 }
 
-// The programs, in groups loaded separately so that a kernel refusing the
-// socket owner hooks or the iterator leaves the rest working.
 var (
 	eventPrograms = []string{"on_state", "on_retransmit", "on_send_reset", "on_receive_reset", "on_drop"}
 	ownerPrograms = []string{
@@ -91,7 +78,6 @@ var (
 	}
 )
 
-// New loads and attaches the tracing programs.
 func New() (*Tracer, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, err
@@ -105,7 +91,6 @@ func New() (*Tracer, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Set before the program groups copy spec, so that all see it.
 	pidns, err := pidNamespace()
 	if err != nil {
 		return nil, fmt.Errorf("PID namespace: %w", err)
@@ -136,10 +121,6 @@ func New() (*Tracer, error) {
 	return t, nil
 }
 
-// pidNamespace returns the inode of teletap's PID namespace. Socket owners
-// are recorded with their PIDs in it, as teletap's /proc shows them: with
-// hostPID that is the node's, which in kind (nodes are containers) is not the
-// root namespace.
 func pidNamespace() (uint32, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat("/proc/self/ns/pid", &st); err != nil {
@@ -148,8 +129,6 @@ func pidNamespace() (uint32, error) {
 	return uint32(st.Ino), nil
 }
 
-// load loads the named programs, sharing t's maps, and if attach is set
-// attaches them. On an error nothing of them stays loaded.
 func (t *Tracer) load(
 	spec *ebpf.CollectionSpec, cache *btf.Cache, names []string, attach bool,
 ) (*ebpf.Collection, error) {
@@ -188,7 +167,6 @@ func (t *Tracer) load(
 	return coll, nil
 }
 
-// Close detaches the programs.
 func (t *Tracer) Close() {
 	for _, l := range t.links {
 		l.Close()
@@ -199,11 +177,8 @@ func (t *Tracer) Close() {
 	t.maps.Close()
 }
 
-// Owners tells whether socket owners are traced.
 func (t *Tracer) Owners() bool { return t.owners }
 
-// scanSockets records the owners of the sockets open in the watched netns,
-// for those set up before they were watched. The hooks' newer records stay.
 func (t *Tracer) scanSockets() {
 	if t.iter == nil {
 		return
@@ -217,8 +192,6 @@ func (t *Tracer) scanSockets() {
 	slog.Debug("recorded owners of open sockets", "owners", n, "took", time.Since(start))
 }
 
-// runIter runs an iterator program to the end and returns how many bytes it
-// wrote.
 func runIter(p *ebpf.Program) (int64, error) {
 	it, err := link.AttachIter(link.IterOptions{Program: p})
 	if err != nil {
@@ -233,8 +206,6 @@ func runIter(p *ebpf.Program) (int64, error) {
 	return io.Copy(io.Discard, rd)
 }
 
-// dropReasons reads the names of enum skb_drop_reason from the kernel's BTF,
-// so they match whatever kernel we run on.
 func dropReasons() map[uint32]string {
 	out := map[uint32]string{}
 	spec, err := btf.LoadKernelSpec()
@@ -251,7 +222,6 @@ func dropReasons() map[uint32]string {
 	return out
 }
 
-// bootTime converts bpf_ktime_get_ns (monotonic since boot) to wall clock.
 func bootTime() time.Time {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
@@ -260,8 +230,6 @@ func bootTime() time.Time {
 	return time.Now().Add(-time.Duration(ts.Nano()))
 }
 
-// Netns is the network namespace of process pid as the BPF programs see
-// it: its inode.
 func Netns(pid int) (uint32, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &st); err != nil {
@@ -270,9 +238,6 @@ func Netns(pid int) (uint32, error) {
 	return uint32(st.Ino), nil
 }
 
-// Watch sets the network namespaces to trace: those of the local pods. When
-// it adds some, at startup or for pods not seen before, it records the owners
-// of the sockets already open in them.
 func (t *Tracer) Watch(local []*pods.Pod) {
 	want := map[uint32]string{}
 	for _, p := range local {
@@ -304,10 +269,6 @@ func (t *Tracer) Watch(local []*pods.Pod) {
 	}
 }
 
-// WatchPod adds a single pod's network namespace to the watched BPF map
-// immediately (called synchronously from NRI RunPodSandbox so /events and
-// /counters capture the pod's very first connections). The sandbox has just
-// started, so there are no sockets yet whose owners need to be scanned.
 func (t *Tracer) WatchPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork || p.PID == 0 {
 		return
@@ -325,7 +286,6 @@ func (t *Tracer) WatchPod(p *pods.Pod) {
 	t.pods[ns] = p.Ref()
 }
 
-// Run reads events from the ring buffer until the Tracer is closed.
 func (t *Tracer) Run() {
 	rd, err := ringbuf.NewReader(t.maps.Events)
 	if err != nil {
@@ -387,7 +347,7 @@ func (t *Tracer) decode(r *traceEvent) *Event {
 
 func (t *Tracer) dispatch(e *Event) {
 	if e.Pod == "" {
-		return // pod went away
+		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -411,13 +371,11 @@ func (t *Tracer) dispatch(e *Event) {
 	for ch := range t.subs {
 		select {
 		case ch <- e:
-		default: // slow reader: drop rather than block tracing
+		default:
 		}
 	}
 }
 
-// Subscribe returns a channel receiving all events. Events are dropped for
-// a subscriber that falls behind.
 func (t *Tracer) Subscribe() chan *Event {
 	ch := make(chan *Event, 1024)
 	t.mu.Lock()
@@ -432,14 +390,10 @@ func (t *Tracer) Unsubscribe(ch chan *Event) {
 	t.mu.Unlock()
 }
 
-// Matches reports whether the event involves an address and port selected
-// by mt, on either end.
 func (e *Event) Matches(mt pods.Match) bool {
 	return mt.Matches(e.dst, e.sport, e.dport) || mt.Matches(e.src, e.sport, e.dport)
 }
 
-// Counters returns per-pod totals of the traced pods. If pods is not nil,
-// only of the pods it names.
 func (t *Tracer) Counters(pods map[string]bool) []Counters {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -459,21 +413,12 @@ func (t *Tracer) Counters(pods map[string]bool) []Counters {
 	return out
 }
 
-// Owner is the process that owned a socket when its connection started
-// (TCP connect or accept, a UDP datagram sent) or when it was bound for
-// receiving (TCP listen, UDP bind), or, for sockets set up before their pod
-// was watched (before teletap started), a process holding it then. A socket
-// opened and closed while teletap wasn't running is not known, and of a
-// socket shared by processes only one is.
 type Owner struct {
-	PID      int // in teletap's PID namespace (the node's, with hostPID)
+	PID      int
 	Comm     string
-	CgroupID uint64 // cgroup v2 ID: the inode of the cgroup's directory
+	CgroupID uint64
 }
 
-// Owner returns the owner of the socket in network namespace netns (see
-// Netns) connected from local to remote, or else of the socket listening or
-// bound on local's port (on local's address or all addresses).
 func (t *Tracer) Owner(netns uint32, proto uint8, local, remote netip.AddrPort) (Owner, bool) {
 	tries := []traceOwnerKey{ownerKey(netns, proto, local, remote)}
 	for _, a := range []netip.Addr{local.Addr(), netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
@@ -488,8 +433,6 @@ func (t *Tracer) Owner(netns uint32, proto uint8, local, remote netip.AddrPort) 
 	return Owner{}, false
 }
 
-// ownerKey is the map key: IPv4 as IPv4-mapped IPv6, a zero remote as all
-// zeros.
 func ownerKey(netns uint32, proto uint8, local, remote netip.AddrPort) traceOwnerKey {
 	k := traceOwnerKey{Netns: netns, Proto: proto, Lport: local.Port(), Rport: remote.Port()}
 	k.Laddr = local.Addr().As16()

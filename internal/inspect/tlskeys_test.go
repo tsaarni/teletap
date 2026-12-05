@@ -14,21 +14,18 @@ import (
 	"time"
 )
 
-// tlsRecord is a TLS record of type typ with body.
 func tlsRecord(typ byte, body []byte) []byte {
 	return append([]byte{typ, 3, 3, byte(len(body) >> 8), byte(len(body))}, body...)
 }
 
-// clientHello is the start of a ClientHello record with client random r.
 func clientHello(r byte) []byte {
-	body := []byte{1, 0, 0, 100, 3, 3} // ClientHello, length, client_version
+	body := []byte{1, 0, 0, 100, 3, 3}
 	body = append(body, bytes.Repeat([]byte{r}, 32)...)
-	return tlsRecord(22, append(body, 0)) // session_id length ...
+	return tlsRecord(22, append(body, 0))
 }
 
 func randomHex(r byte) string { return strings.Repeat(fmt.Sprintf("%02x", r), 32) }
 
-// keyLines are TLS 1.3 key log lines for client random r with these labels.
 func keyLines(r byte, labels ...string) string {
 	var b strings.Builder
 	for _, l := range labels {
@@ -123,8 +120,6 @@ func TestKeyLogLine(t *testing.T) {
 	}
 }
 
-// TestKeyLogRead: lines are read as they are appended, a partial last line
-// once complete; too long lines are skipped.
 func TestKeyLogRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.log")
 	w, err := os.Create(path)
@@ -142,7 +137,7 @@ func TestKeyLogRead(t *testing.T) {
 	read := func(s string) string {
 		w.WriteString(s)
 		got = nil
-		k.read(make([]byte, 7), func(l []byte) { got = append(got, string(l)) }) // small buffer: lines span reads
+		k.read(make([]byte, 7), func(l []byte) { got = append(got, string(l)) })
 		return strings.Join(got, "|")
 	}
 	for _, tc := range []struct{ write, want string }{
@@ -159,8 +154,6 @@ func TestKeyLogRead(t *testing.T) {
 	}
 }
 
-// TestKeyLogTail: a big file is read from its last keyLogTail bytes, from the
-// first full line.
 func TestKeyLogTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.log")
 	line := strings.Repeat("x", 99) + "\n"
@@ -173,7 +166,7 @@ func TestKeyLogTail(t *testing.T) {
 	defer f.Close()
 	k := newKeyLog(f)
 	n, last := 0, ""
-	for i := 0; i < 10 && last != "last"; i++ { // keyLogRead bytes per read
+	for i := 0; i < 10 && last != "last"; i++ {
 		k.read(make([]byte, 64<<10), func(l []byte) { n++; last = string(l) })
 	}
 	if want := (keyLogTail-5)/100 + 1; n != want {
@@ -181,9 +174,6 @@ func TestKeyLogTail(t *testing.T) {
 	}
 }
 
-// fakeProc is a /proc with processes: pid 7 with key log /tmp/keys.log, pid 8
-// without SSLKEYLOGFILE, pid 9 with /keys.log, a symlink to /tmp/keys.log in
-// its root. It returns the dir and the key log path.
 func fakeProc(t *testing.T) (string, string) {
 	proc := t.TempDir()
 	mk := func(pid int, env string) string {
@@ -200,7 +190,7 @@ func fakeProc(t *testing.T) (string, string) {
 	keys := filepath.Join(root, "tmp", "keys.log")
 	os.WriteFile(keys, nil, 0o600)
 	os.Link(keys, filepath.Join(root9, "tmp", "keys.log"))
-	os.Symlink("/tmp/keys.log", filepath.Join(root9, "keys.log")) // absolute: in the process's root
+	os.Symlink("/tmp/keys.log", filepath.Join(root9, "keys.log"))
 	return proc, keys
 }
 
@@ -213,12 +203,8 @@ func appendFile(t *testing.T, path, s string) {
 	f.WriteString(s)
 }
 
-// TestTLSKeys: only lines of the handshakes in the capture are written, at
-// the ClientHello and then before later packets of the flow; lines read before
-// their ClientHello wait for it; owners without key log are counted.
 func TestTLSKeys(t *testing.T) {
 	proc, keys := fakeProc(t)
-	// Before the capture: keys of handshake 1 (in it) and 2 (not).
 	appendFile(t, keys, keyLines(1, tls13Handshakes...)+keyLines(2, "CLIENT_RANDOM")+"CLIENT_TRAFF")
 	pids := map[uint16]int{443: 7, 8443: 8, 9443: 9}
 	k := newTLSKeys(func(proto uint8, local, remote netip.AddrPort) (Process, bool) {
@@ -245,7 +231,6 @@ func TestTLSKeys(t *testing.T) {
 	if len(k.flows) != 0 {
 		t.Errorf("flow 1 complete, still followed")
 	}
-	// Handshake 3's lines before its ClientHello was written.
 	appendFile(t, keys, keyLines(3, "CLIENT_RANDOM"))
 	check("flow 1 again", a.Secrets(flow(443, 1), appData), "")
 	check("hello 3 (pid 9, same file)", a.Secrets(flow(9443, 3), clientHello(3)), keyLines(3, "CLIENT_RANDOM"))
@@ -254,8 +239,6 @@ func TestTLSKeys(t *testing.T) {
 	check("hello 6", a.Secrets(flow(443, 6), clientHello(6)), "")
 	check("hello 6 retransmitted", a.Secrets(flow(443, 6), clientHello(6)), "")
 
-	// An encrypted record before the keys: wait for all of them (Wireshark
-	// derives the application keys at the Finished in the same flight).
 	all := append(tls13Handshakes, "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0")
 	go func() {
 		time.Sleep(5 * time.Millisecond)
@@ -277,8 +260,6 @@ func TestTLSKeys(t *testing.T) {
 	}
 }
 
-// TestTLSKeysLate: an encrypted record whose keys don't come waits keyFlowWait
-// once, and is counted late when they come.
 func TestTLSKeysLate(t *testing.T) {
 	proc, keys := fakeProc(t)
 	k := newTLSKeys(func(uint8, netip.AddrPort, netip.AddrPort) (Process, bool) { return Process{PID: 7}, true }, proc)
@@ -299,8 +280,6 @@ func TestTLSKeysLate(t *testing.T) {
 	}
 }
 
-// TestStreamSecrets: the secrets for a packet are written in a DSB just
-// before it.
 func TestStreamSecrets(t *testing.T) {
 	seg := func(payload string) []byte {
 		h := make([]byte, 20)
@@ -308,8 +287,8 @@ func TestStreamSecrets(t *testing.T) {
 		binary.BigEndian.PutUint16(h[2:], 80)
 		h[12] = 5 << 4
 		b := v4(ipv4(tcp, "10.0.0.1", "10.0.0.2", 0, append(h, payload...)))
-		binary.BigEndian.PutUint16(b[14+2:], uint16(len(b)-14)) // IPv4 total length
-		return append(b, 0, 0, 0, 0)                            // Ethernet padding
+		binary.BigEndian.PutUint16(b[14+2:], uint16(len(b)-14))
+		return append(b, 0, 0, 0, 0)
 	}
 	var payloads []string
 	o := StreamOptions{Count: 3, Annotators: []Annotator{{Secrets: func(f Flow, p []byte) []byte {

@@ -26,7 +26,6 @@ func testFaults() []*fault.Fault {
 		f("slow", fault.Action{Netem: &fault.NetemSpec{DelayMs: 100, LossPct: 5}}, []string{"demo/a", "demo/b"},
 			fault.Install{Pod: "demo/a", Interface: "eth0", Direction: "egress", Packets: 10, Drops: 2},
 			fault.Install{Pod: "demo/b", Interface: "eth0", Direction: "egress", Packets: 99}),
-		// close=fin: no installs, selected by Status.Pods.
 		f("finish", fault.Action{Close: "fin"}, []string{"demo/a"}),
 		f("other", fault.Action{Reject: true}, []string{"demo/b"},
 			fault.Install{Pod: "demo/b", Interface: "eth0", Direction: "egress", Packets: 1}),
@@ -104,11 +103,9 @@ func TestEventNote(t *testing.T) {
 	}
 }
 
-// TestForward: only the notes kept are forwarded, until ctx is done, even
-// when blocked sending.
 func TestForward(t *testing.T) {
 	events := make(chan *trace.Event, 4)
-	out := make(chan inspect.Note) // unbuffered: the second note blocks
+	out := make(chan inspect.Note)
 	ev := func(pod string) *trace.Event {
 		return &trace.Event{Pod: pod, Type: "retransmit", Proto: "tcp", Src: &netinfo.Addr{IP: "10.0.0.1", Port: 1}}
 	}
@@ -129,14 +126,13 @@ func TestForward(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no note")
 	}
-	for len(events) > 0 { // the second demo/a event taken
+	for len(events) > 0 {
 		time.Sleep(time.Millisecond)
 	}
 	cancel()
 	<-done
 }
 
-// TestAnnotatorStart: the fault and tracer annotators say what they record.
 func TestAnnotatorStart(t *testing.T) {
 	s := &Server{Faults: fault.New(nil, nil), TracingError: "no BTF"}
 	a := s.faultAnnotator("demo/a")
@@ -150,8 +146,6 @@ func TestAnnotatorStart(t *testing.T) {
 	}
 }
 
-// TestProcessComments: the owner is looked up for the pod's end, by
-// direction, and never retried.
 func TestProcessComments(t *testing.T) {
 	var queries []string
 	a := processComments(func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool) {
@@ -180,7 +174,6 @@ func TestProcessComments(t *testing.T) {
 	}
 }
 
-// TestPcapTLSKeysParam: tls_keys needs pcapng, checked before the pod.
 func TestPcapTLSKeysParam(t *testing.T) {
 	for _, tc := range []struct {
 		query string
@@ -200,8 +193,6 @@ func TestPcapTLSKeysParam(t *testing.T) {
 	}
 }
 
-// TestTLSKeysUnavailable: without socket owners the capture says why it has
-// no keys.
 func TestTLSKeysUnavailable(t *testing.T) {
 	s := &Server{TracingError: "no BTF"}
 	owner, why := s.flowOwner(context.Background(), nil)

@@ -19,21 +19,8 @@ import (
 	"teletap/internal/pods"
 )
 
-// Netem faults are qdiscs on the pod's interfaces:
-//
-//	root prio qdisc 7474: with 16 bands. The priomap sends everything to
-//	class 7474:1 (normal traffic). Each shaping fault gets its own class
-//	7474:2..16 with a netem child qdisc, and the classifier steers matching
-//	traffic into it by setting skb->priority to the class.
-//
-// egress  = pod's eth0 inside the pod netns.
-// ingress = pod's host-side veth in the node netns. Its egress is the pod's
-// ingress, so the peer is the source of the packets.
-//
-// Both directions are installed around the same pod, so the peer can run on
-// any node.
 const (
-	rootMajor  = 0x7474 // "tt"
+	rootMajor  = 0x7474
 	netemMajor = 0x5000
 	minBand    = 2
 	maxBand    = 16
@@ -45,12 +32,12 @@ type NetemSpec struct {
 	DelayMs      float64 `json:"delay_ms,omitempty"`
 	JitterMs     float64 `json:"jitter_ms,omitempty"`
 	LossPct      float64 `json:"loss_pct,omitempty"`
-	LossBurst    float64 `json:"loss_burst,omitempty"` // mean packets per loss burst, 1 = independent
+	LossBurst    float64 `json:"loss_burst,omitempty"`
 	DuplicatePct float64 `json:"duplicate_pct,omitempty"`
 	CorruptPct   float64 `json:"corrupt_pct,omitempty"`
 	ReorderPct   float64 `json:"reorder_pct,omitempty"`
 	RateKbit     uint64  `json:"rate_kbit,omitempty"`
-	Limit        uint32  `json:"limit,omitempty"` // queue length in packets, default sized from delay
+	Limit        uint32  `json:"limit,omitempty"`
 }
 
 func (n NetemSpec) validate() error {
@@ -76,19 +63,16 @@ func (n NetemSpec) validate() error {
 	return nil
 }
 
-// tcEntry is one fault installed on an interface, in priority order.
 type tcEntry struct {
 	Fault     string
-	ID        uint32 // fault id: key of its counters and flow state in the classifier
+	ID        uint32
 	Match     pods.Match
-	Netem     NetemSpec // zero: no shaping (dns_answer, close)
+	Netem     NetemSpec
 	Cond      *PacketMatch
 	Close     string
 	DNSAnswer string
 }
 
-// classKey is what the classifier depends on: everything but netem
-// parameters, which change in place.
 func (e tcEntry) classKey() string {
 	cond, _ := json.Marshal(e.Cond)
 	return fmt.Sprintf("%s|%d|%s|%t|%s|%s|%s", e.Fault, e.ID, e.Match.String(),
@@ -103,25 +87,17 @@ func entryFaults(es []tcEntry) []string {
 	return out
 }
 
-// tcIface is what teletap manages on one interface: the root prio qdisc with
-// a netem per shaping fault, and the classifier (classify.c) attached with
-// TCX, which steers packets into the netem classes and makes DNS answers and
-// resets.
 type tcIface struct {
-	pid       int // netns of the interface, 0 = node
+	pid       int
 	dev       string
 	pod       string
-	direction string // ingress: the host-side veth, where peers are packet sources
+	direction string
 	installed []tcEntry
 	objs      *classifyObjects
 	link      link.Link
 	state     *classifyState
 }
 
-// apply makes the interface carry exactly the given entries. Netem
-// parameters change in place without dropping queued packets; the qdisc
-// tree is rebuilt only when faults gain or lose shaping, and a changed
-// classifier is swapped in atomically.
 func (t *tcIface) apply(want []tcEntry) error {
 	if len(want) > maxBand-minBand+1 {
 		return fmt.Errorf("at most %d tc faults per interface", maxBand-minBand+1)
@@ -153,8 +129,6 @@ func (t *tcIface) apply(want []tcEntry) error {
 	return nil
 }
 
-// applyQdiscs sets up the root prio qdisc with a netem child in class
-// 7474:(2+i) of each shaping entry i.
 func (t *tcIface) applyQdiscs(h *netlink.Handle, idx int, want []tcEntry) error {
 	shape := func(es []tcEntry) []bool {
 		out := make([]bool, len(es))
@@ -179,11 +153,11 @@ func (t *tcIface) applyQdiscs(h *netlink.Handle, idx int, want []tcEntry) error 
 	}
 	h.QdiscDel(&netlink.Prio{QdiscAttrs: root})
 	if !slices.Contains(shape(want), true) {
-		return nil // nothing to shape: no qdiscs needed
+		return nil
 	}
 	prio := &netlink.Prio{
 		QdiscAttrs: root,
-		Bands:      16, // zero PriorityMap: unclassified traffic to class :1
+		Bands:      16,
 	}
 	if err := h.QdiscReplace(prio); err != nil {
 		return fmt.Errorf("add root prio qdisc: %w", err)
@@ -203,8 +177,6 @@ func (t *tcIface) applyQdiscs(h *netlink.Handle, idx int, want []tcEntry) error 
 	return nil
 }
 
-// applyClassifier loads a classifier for the entries and attaches it, or
-// swaps it in for the current one.
 func (t *tcIface) applyClassifier(idx int, want []tcEntry) error {
 	objs, st, err := newClassifier(want, t.direction == Ingress, t.state)
 	if err != nil {
@@ -236,8 +208,6 @@ func (t *tcIface) applyClassifier(idx int, want []tcEntry) error {
 	return nil
 }
 
-// teardown removes the classifier and the qdiscs (errors expected if the
-// pod is gone).
 func (t *tcIface) teardown() {
 	if t.link != nil {
 		t.link.Close()
@@ -259,7 +229,6 @@ func (t *tcIface) teardown() {
 	t.link, t.objs, t.state, t.installed = nil, nil, nil, nil
 }
 
-// stats returns the installs per fault, with netem counters.
 func (t *tcIface) stats() map[string][]Install {
 	out := map[string][]Install{}
 	if len(t.installed) == 0 {
@@ -310,16 +279,12 @@ func cleanupTC(pid int) {
 	}
 }
 
-// Netem attributes missing from the netlink library.
 const (
 	tcaNetemLatency64 = 10
 	tcaNetemJitter64  = 11
 	netemLossGE       = 2
 )
 
-// netemQdisc creates or changes a netem qdisc with a hand-built netlink
-// message, since the netlink library supports neither loss models nor 64-bit
-// latencies.
 func netemQdisc(pid, ifindex int, parent, handle uint32, n NetemSpec, change bool) error {
 	flags := unix.NLM_F_CREATE | unix.NLM_F_EXCL | unix.NLM_F_ACK
 	if change {
@@ -343,13 +308,12 @@ func netemOptions(n NetemSpec) *nl.RtAttr {
 	}
 	if qopt.Limit == 0 {
 		qopt.Limit = 1000
-		// Every delayed packet occupies the queue: allow for ~100k packets/s.
 		if n.RateKbit == 0 {
 			qopt.Limit = max(qopt.Limit, uint32((n.DelayMs+n.JitterMs)*100))
 		}
 	}
 	if n.ReorderPct > 0 {
-		qopt.Gap = 1 // reordering does nothing with gap 0
+		qopt.Gap = 1
 	}
 	burst := n.LossBurst > 1
 	if !burst {
@@ -379,22 +343,18 @@ func netemOptions(n NetemSpec) *nl.RtAttr {
 		}
 	}
 	if burst {
-		// Simple Gilbert model: all packets lost in the bad state, none in
-		// the good one. Loss rate = p/(p+r), mean burst length = 1/r.
 		loss := n.LossPct / 100
 		r := 1 / n.LossBurst
 		p := loss * r / (1 - loss)
-		ge := make([]byte, 16) // struct tc_netem_gemodel {p, r, h, k1}
+		ge := make([]byte, 16)
 		binary.NativeEndian.PutUint32(ge[0:], prob(p*100))
 		binary.NativeEndian.PutUint32(ge[4:], prob(r*100))
-		// h = 0: lost when bad. k1 = 0: never lost when good.
 		lossAttr := opts.AddRtAttr(nl.TCA_NETEM_LOSS, nil)
 		lossAttr.AddRtAttr(netemLossGE, ge)
 	}
 	return opts
 }
 
-// prob scales a percentage to netem's 32-bit probability.
 func prob(pct float64) uint32 {
 	if pct <= 0 {
 		return 0

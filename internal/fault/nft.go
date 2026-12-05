@@ -14,20 +14,14 @@ import (
 	"teletap/internal/pods"
 )
 
-// Reject faults are nftables rules in table "inet teletap" inside the pod netns,
-// in chains "egress" (output hook) and "ingress" (input hook). TCP is rejected
-// with a reset, everything else with ICMP port unreachable. Only traffic on
-// eth0 is affected. Each rule carries its fault name as user data.
 const nftTable = "teletap"
 
-// nftEntry is one reject fault on one side of a pod.
 type nftEntry struct {
 	Fault  string
 	Egress bool
 	Match  pods.Match
 }
 
-// nftNS is the nftables table teletap manages in one pod netns.
 type nftNS struct {
 	pid       int
 	pod       string
@@ -55,7 +49,6 @@ func nftSignature(es []nftEntry) string {
 	return b.String()
 }
 
-// apply replaces the table with the given entries in one atomic transaction.
 func (n *nftNS) apply(want []nftEntry) error {
 	if nftSignature(want) == nftSignature(n.installed) && (len(want) > 0) == (n.installed != nil) {
 		return nil
@@ -66,7 +59,7 @@ func (n *nftNS) apply(want []nftEntry) error {
 	}
 	defer done()
 	t := &nftables.Table{Family: nftables.TableFamilyINet, Name: nftTable}
-	c.AddTable(t) // add+delete: start from an empty table whether or not it exists
+	c.AddTable(t)
 	c.DelTable(t)
 	if len(want) > 0 {
 		c.AddTable(t)
@@ -94,7 +87,6 @@ func (n *nftNS) apply(want []nftEntry) error {
 	return nil
 }
 
-// stats returns the installs per fault, with the number of rejected packets.
 func (n *nftNS) stats() map[string][]Install {
 	out := map[string][]Install{}
 	if len(n.installed) == 0 {
@@ -148,8 +140,6 @@ func cleanupNft(pid int) {
 	}
 }
 
-// rejectRules builds the rules of one chain. On egress the peer is the
-// destination, on ingress the source.
 func rejectRules(mt pods.Match, egress bool) [][]expr.Any {
 	ifKey, peerOff4, peerOff6 := expr.MetaKeyIIFNAME, uint32(12), uint32(8)
 	if egress {
@@ -190,7 +180,7 @@ func rejectRules(mt pods.Match, egress bool) [][]expr.Any {
 	if len(mt.Ports) > 0 {
 		portMatches = nil
 		for _, p := range mt.Ports {
-			for _, off := range []uint32{0, 2} { // source, destination port
+			for _, off := range []uint32{0, 2} {
 				portMatches = append(portMatches, []expr.Any{
 					&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: off, Len: 2},
 					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, p)},
@@ -208,7 +198,6 @@ func rejectRules(mt pods.Match, egress bool) [][]expr.Any {
 	var rules [][]expr.Any
 	for _, am := range addrMatches {
 		for _, pm := range portMatches {
-			// TCP first, then everything left (UDP only, when ports are given).
 			rules = append(rules, concat(base, am, l4(unix.IPPROTO_TCP), pm, rejectTCP))
 			if pm != nil {
 				rules = append(rules, concat(base, am, l4(unix.IPPROTO_UDP), pm, rejectOther))

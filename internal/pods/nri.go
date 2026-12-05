@@ -12,23 +12,18 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 )
 
-// NRI connects to the node's NRI socket (containerd or CRI-O) as an external
-// plugin. It maintains a live local pod & container cache and runs a
-// synchronous callback on RunPodSandbox so faults are installed before any
-// container in the pod starts.
 type NRI struct {
 	node       string
 	sock       string
-	onPodAdded func(*Pod) // called synchronously in RunPodSandbox; must be fast
-	onChange   func()     // called asynchronously to trigger a full reconcile
+	onPodAdded func(*Pod)
+	onChange   func()
 
 	mu         sync.RWMutex
 	synced     bool
-	pods       map[string]*Pod              // sandbox ID -> *Pod
-	containers map[string]map[string]string // sandbox ID -> container ID -> container name
+	pods       map[string]*Pod
+	containers map[string]map[string]string
 }
 
-// NewNRI creates an NRI plugin handle. Call Run(ctx) in a goroutine to connect.
 func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
 	return &NRI{
 		node:       node,
@@ -40,7 +35,6 @@ func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
 	}
 }
 
-// Run connects to the NRI socket and reconnects on disconnect until ctx is done.
 func (n *NRI) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -80,7 +74,6 @@ func (n *NRI) Run(ctx context.Context) {
 	}
 }
 
-// List returns the cached pods, or an error if NRI is not yet synchronized.
 func (n *NRI) List() ([]*Pod, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -95,7 +88,6 @@ func (n *NRI) List() ([]*Pod, error) {
 	return out, nil
 }
 
-// Containers returns the container ID -> name map for a pod sandbox.
 func (n *NRI) Containers(sandbox string) ContainerSet {
 	set := ContainerSet{sandbox: "(pause)"}
 	n.mu.RLock()
@@ -133,9 +125,6 @@ func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs [
 	return nil, nil
 }
 
-// RunPodSandbox fires synchronously after CNI sets up the pod's network and
-// before kubelet creates any container in the pod. Always returns nil so a
-// teletap error never blocks or fails pod creation.
 func (n *NRI) RunPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	p := n.sandboxToPod(sb)
 	if p == nil {
@@ -155,9 +144,6 @@ func (n *NRI) RunPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	return nil
 }
 
-// StopPodSandbox drops a stopped pod at once: its sandbox may be removed much
-// later, and until then its selectors would still match it. Its containers
-// stay known until the removal.
 func (n *NRI) StopPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	n.mu.Lock()
 	delete(n.pods, sb.GetId())
@@ -203,7 +189,7 @@ func (n *NRI) sandboxToPod(sb *api.PodSandbox) *Pod {
 	pid := int(sb.GetPid())
 	netnsPath := nriNetNS(sb)
 	if pid == 0 && netnsPath == "" {
-		return nil // stopped sandbox reported by Synchronize
+		return nil
 	}
 	hostNet := netnsPath == ""
 	if !hostNet && pid == 0 {

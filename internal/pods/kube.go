@@ -24,9 +24,6 @@ import (
 
 var errNotFound = errors.New("not found")
 
-// KubeClient talks to the Kubernetes API using client-go and maintains
-// selector-scoped informers for active faults so reconciliation resolves
-// peers and Services from memory without per-pass API calls.
 type KubeClient struct {
 	cs *kubernetes.Clientset
 
@@ -34,7 +31,7 @@ type KubeClient struct {
 	watches    map[watchKey]*watchedSelector
 	onChange   func()
 	nodeStopCh chan struct{}
-	nodeLabels map[string]map[string]string // "ns/name" -> live K8s pod labels
+	nodeLabels map[string]map[string]string
 }
 
 func NewKubeClient() (*KubeClient, error) {
@@ -53,7 +50,6 @@ func NewKubeClient() (*KubeClient, error) {
 	}, nil
 }
 
-// SetOnChange registers a callback invoked whenever any watched object changes.
 func (k *KubeClient) SetOnChange(fn func()) {
 	k.mu.Lock()
 	k.onChange = fn
@@ -70,9 +66,9 @@ func (k *KubeClient) notify() {
 }
 
 type watchKey struct {
-	kind string // "label" or "name"
+	kind string
 	ns   string
-	key  string // labelString or object name
+	key  string
 }
 
 type watchedSelector struct {
@@ -93,8 +89,6 @@ func (w *watchedSelector) isSynced() bool {
 	return len(w.synced) > 0
 }
 
-// SyncSelectors starts scoped watches for newly needed selectors and stops
-// watches for selectors no longer referenced by any enabled fault.
 func (k *KubeClient) SyncSelectors(ctx context.Context, sels []Selector) {
 	want := map[watchKey]bool{}
 	for _, sel := range sels {
@@ -140,8 +134,6 @@ func (k *KubeClient) SyncSelectors(ctx context.Context, sels []Selector) {
 	cache.WaitForCacheSync(waitCtx.Done(), syncs...)
 }
 
-// WatchNodePods watches pods scheduled on this node so dynamic label edits
-// (kubectl label pod) are reflected immediately without waiting for pod restarts.
 func (k *KubeClient) WatchNodePods(node string) {
 	if node == "" {
 		return
@@ -207,7 +199,6 @@ func (k *KubeClient) WatchNodePods(node string) {
 	go ctrl.Run(stopCh)
 }
 
-// PodLabels returns the latest Kubernetes labels for a local pod, if known.
 func (k *KubeClient) PodLabels(ns, name string) (map[string]string, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -218,7 +209,6 @@ func (k *KubeClient) PodLabels(ns, name string) (map[string]string, bool) {
 	return maps.Clone(lbls), true
 }
 
-// Close stops all active Kubernetes watches.
 func (k *KubeClient) Close() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -241,7 +231,7 @@ func (k *KubeClient) startWatch(key watchKey) *watchedSelector {
 			oldP, ok1 := oldObj.(*corev1.Pod)
 			newP, ok2 := newObj.(*corev1.Pod)
 			if ok1 && ok2 && slices.Equal(podIPStrings(oldP), podIPStrings(newP)) {
-				return // ignore status-only pod updates that don't change IPs
+				return
 			}
 			k.notify()
 		},
@@ -361,13 +351,11 @@ type portMap struct{ Port, Target uint16 }
 
 type serviceInfo struct {
 	ClusterIPs []string
-	IPs        []string // ClusterIPs and endpoint addresses
+	IPs        []string
 	Ports      []portMap
 	Selector   map[string]string
 }
 
-// service returns the ClusterIPs and endpoints of a Service, so that traffic
-// is matched both before and after kube-proxy DNAT, and its port mapping.
 func (k *KubeClient) service(ctx context.Context, ns, name string) (*serviceInfo, error) {
 	if w := k.getWatch(watchKey{kind: "name", ns: ns, key: name}); w != nil {
 		var svc *corev1.Service
@@ -447,8 +435,6 @@ func buildServiceInfo(svc *corev1.Service, slicesList []*discoveryv1.EndpointSli
 	return info
 }
 
-// Service is a Kubernetes Service with its ClusterIPs, resolved endpoint IPs,
-// and port mappings.
 type Service struct {
 	Namespace  string        `json:"namespace"`
 	Name       string        `json:"name"`
@@ -465,8 +451,6 @@ type ServicePort struct {
 	TargetPort uint16 `json:"target_port,omitempty"`
 }
 
-// listServices returns all Services (or those in one namespace) with their
-// ClusterIPs, endpoint addresses, and port mappings.
 func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Service, error) {
 	svcList, err := k.cs.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {

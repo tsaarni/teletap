@@ -1,6 +1,3 @@
-// Demo client: sends steady HTTP load to a URL with the echoclient library, so that
-// the effect of teletap faults is visible as application-level latency and
-// errors. Metrics are served at /metrics (Prometheus).
 package main
 
 import (
@@ -42,7 +39,7 @@ func main() {
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			slog.Debug("request failed", "err", err)
-			return nil // keep going: errors are counted in the metrics
+			return nil
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
@@ -84,9 +81,6 @@ func main() {
 	}
 }
 
-// transport is echoclient's default transport, with keep-alive optional and
-// the TLS session keys written to $SSLKEYLOGFILE if set, for decrypting
-// captures.
 func transport(keepAlive bool) *http.Transport {
 	t := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -95,7 +89,7 @@ func transport(keepAlive bool) *http.Transport {
 		MaxIdleConnsPerHost:   100,
 		TLSHandshakeTimeout:   2 * time.Second,
 		ResponseHeaderTimeout: 2 * time.Second,
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, // the demo's own CA
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 	}
 	if path := os.Getenv("SSLKEYLOGFILE"); path != "" {
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)

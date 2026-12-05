@@ -9,9 +9,8 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-const maxDNSName = 128 // wire format, as handled by classify.c
+const maxDNSName = 128
 
-// dnsWire encodes a name in DNS wire format, lowercased.
 func dnsWire(name string) ([]byte, error) {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if name == "" {
@@ -31,8 +30,6 @@ func dnsWire(name string) ([]byte, error) {
 	return b, nil
 }
 
-// nameHash is FNV-1a over the wire format from the last byte backwards, as
-// computed by classify.c.
 func nameHash(wire []byte) uint64 {
 	h := uint64(0xcbf29ce484222325)
 	for i := len(wire) - 1; i >= 0; i-- {
@@ -41,8 +38,6 @@ func nameHash(wire []byte) uint64 {
 	return h
 }
 
-// classifyState holds the maps that outlive program instances on an
-// interface: per-fault counters and flow state.
 type classifyState struct {
 	flows, counters *ebpf.Map
 }
@@ -54,8 +49,6 @@ func (s *classifyState) close() {
 	}
 }
 
-// counts returns the counters of a fault: packets matched, DNS queries
-// answered, flows that started to match.
 func (s *classifyState) counts(fault uint32) (c classifyCounter) {
 	if s != nil {
 		s.counters.Lookup(fault, &c)
@@ -63,8 +56,6 @@ func (s *classifyState) counts(fault uint32) (c classifyCounter) {
 	return c
 }
 
-// newClassifier loads a classifier instance for the entries, reusing the
-// state maps of st if not nil, and returns the state to keep.
 func newClassifier(entries []tcEntry, peerIsSrc bool, st *classifyState) (*classifyObjects, *classifyState, error) {
 	opts := &ebpf.CollectionOptions{}
 	if st != nil {
@@ -158,8 +149,6 @@ func fillClassify(objs *classifyObjects, entries []tcEntry, peerIsSrc bool) erro
 	return nil
 }
 
-// peerKey is the LPM key of a peer network: the rule, then the address in
-// IPv6 form, IPv4 as ::ffff:a.b.c.d.
 func peerKey(rule uint32, n *net.IPNet) classifyPeerKey {
 	ones, _ := n.Mask.Size()
 	k := classifyPeerKey{Rule: rule}

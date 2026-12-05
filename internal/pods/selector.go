@@ -12,19 +12,12 @@ import (
 	"strings"
 )
 
-// A Selector names pods or addresses, the same way everywhere:
-//
-//	namespace/name          a Service (its pods, as peer its ClusterIPs and
-//	                        endpoints), or a Pod if no Service has the name
-//	namespace/key=value,... pods with these labels
-//	name, key=value         same, in namespace "default"
-//	10.0.0.5, 10.0.0.0/16   addresses (only as peer)
 type Selector struct {
 	Raw       string
 	Namespace string
 	Name      string
 	Labels    map[string]string
-	Net       *net.IPNet // set for addresses
+	Net       *net.IPNet
 }
 
 func ParseSelector(s string) (Selector, error) {
@@ -92,9 +85,6 @@ func (sel Selector) matchesLabels(p *Pod) bool {
 	return true
 }
 
-// Local returns the pods among pods (this node's) selected by sels. A name
-// that is neither a Service nor a Pod anywhere in the cluster is an error. A
-// pod that exists on another node is not.
 func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*Pod, error) {
 	set := map[*Pod]bool{}
 	for _, sel := range sels {
@@ -147,10 +137,9 @@ func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*
 	return out, nil
 }
 
-// Match selects traffic by peer address and port.
 type Match struct {
-	Nets  []*net.IPNet // empty: any peer
-	Ports []uint16     // empty: any port, else TCP/UDP with this port on either side
+	Nets  []*net.IPNet
+	Ports []uint16
 }
 
 func (m Match) String() string {
@@ -165,13 +154,10 @@ func (m Match) String() string {
 	return b.String()
 }
 
-// Matches reports whether traffic with this remote address and these ports
-// is selected.
 func (m Match) Matches(remote net.IP, ports ...uint16) bool {
 	return m.MatchesAddr(remote) && m.MatchesPorts(ports...)
 }
 
-// MatchesAddr reports whether ip is one of the peers.
 func (m Match) MatchesAddr(ip net.IP) bool {
 	if len(m.Nets) == 0 {
 		return true
@@ -179,7 +165,6 @@ func (m Match) MatchesAddr(ip net.IP) bool {
 	return ip != nil && slices.ContainsFunc(m.Nets, func(n *net.IPNet) bool { return n.Contains(ip) })
 }
 
-// MatchesPorts reports whether one of ports is selected.
 func (m Match) MatchesPorts(ports ...uint16) bool {
 	if len(m.Ports) == 0 {
 		return true
@@ -187,16 +172,12 @@ func (m Match) MatchesPorts(ports ...uint16) bool {
 	return slices.ContainsFunc(ports, func(p uint16) bool { return slices.Contains(m.Ports, p) })
 }
 
-// Selection selects traffic the same way for faults, kill and inspection:
-// on the local pods matching Pods, with Peers at the other end (any if
-// empty), using one of Ports on either side (any if empty).
 type Selection struct {
 	Pods  StrList  `json:"pods,omitempty"`
 	Peers StrList  `json:"peers,omitempty"`
 	Ports []uint16 `json:"ports,omitempty"`
 }
 
-// Validate checks the selectors: pods must select pods, not addresses.
 func (s Selection) Validate() error {
 	sels, err := ParseSelectors(s.Pods)
 	if err != nil {
@@ -216,9 +197,6 @@ func (s Selection) Validate() error {
 	return nil
 }
 
-// Resolve returns the pods among local selected by s.Pods (all of local if
-// empty) and the match for the other end. Ports are expanded with the
-// port/targetPort pairs of Services named in Pods or Peers.
 func (r *Resolver) Resolve(ctx context.Context, s Selection, local []*Pod) ([]*Pod, Match, error) {
 	podSels, err := ParseSelectors(s.Pods)
 	if err != nil {
@@ -255,8 +233,6 @@ func (r *Resolver) Resolve(ctx context.Context, s Selection, local []*Pod) ([]*P
 	return targets, mt, nil
 }
 
-// Peers resolves peer selectors cluster-wide into addresses, and expands
-// ports with the port/targetPort pairs of selected Services.
 func (r *Resolver) Peers(ctx context.Context, sels []Selector, ports []uint16) (Match, error) {
 	set := map[string]*net.IPNet{}
 	add := func(n *net.IPNet) {
@@ -317,8 +293,6 @@ func (r *Resolver) Peers(ctx context.Context, sels []Selector, ports []uint16) (
 	return mt, nil
 }
 
-// expandPorts adds the other side of each Service port/targetPort pair that
-// has one side in ports.
 func expandPorts(ports []uint16, maps []portMap) []uint16 {
 	set := map[uint16]bool{}
 	for _, p := range ports {
@@ -337,7 +311,6 @@ func expandPorts(ports []uint16, maps []portMap) []uint16 {
 	return out
 }
 
-// StrList is a JSON string or list of strings.
 type StrList []string
 
 func (l *StrList) UnmarshalJSON(b []byte) error {

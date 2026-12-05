@@ -1,33 +1,3 @@
-// Package api is teletap's REST API, one instance per node. Responses are
-// JSON, /events JSON lines and /pcap pcapng (or pcap). Errors are
-// {"error": "..."} with a 4xx/5xx status. openapi.yaml describes the API in
-// full.
-//
-//	GET    /                node, version, kernel, features
-//	GET    /openapi.yaml    this API in OpenAPI (openapi.yaml)
-//	GET    /pods            pods on this node
-//	GET    /services        Kubernetes Services (ClusterIPs, endpoints, ports)
-//	GET    /faults          faults in order, with status on this node
-//	PUT    /faults          replace all faults (ordered list of specs)
-//	DELETE /faults          remove all faults, returns them
-//	GET    /faults/{name}
-//	PUT    /faults/{name}   create or update a fault (spec)
-//	DELETE /faults/{name}   returns the removed fault
-//	POST   /kill            reset TCP connections, or close them (fin): {pods, peers, ports, fin}
-//	GET    /sockets         sockets of pods with owning process
-//	GET    /conntrack       conntrack entries (Service NAT)
-//	DELETE /conntrack       delete them
-//	GET    /events          stream TCP events and packet drops
-//	GET    /counters        per-pod event and drop totals
-//	GET    /pcap            stream a pcapng (or format=pcap) of one pod's eth0
-//
-// Query parameters select the same way everywhere, each repeatable:
-//
-//	pods=SELECTOR    local pods (default: all with their own network)
-//	peers=SELECTOR   the other end
-//	ports=N          a port on either end
-//	proto=tcp|udp|icmp|icmp6
-//	duration=SEC     for streams: stop after SEC seconds (default 0 = until the client disconnects)
 package api
 
 import (
@@ -61,8 +31,8 @@ var openapi []byte
 type Server struct {
 	Pods         *pods.Resolver
 	Faults       *fault.Manager
-	Tracer       *trace.Tracer // nil when BPF tracing is unavailable
-	TracingError string        // why tracing is unavailable
+	Tracer       *trace.Tracer
+	TracingError string
 	Version      string
 }
 
@@ -74,7 +44,6 @@ func (s *Server) Handler() http.Handler {
 	return logRequests(mux)
 }
 
-// routes are the API's endpoints, as described in openapi.yaml.
 func (s *Server) routes() map[string]http.HandlerFunc {
 	return map[string]http.HandlerFunc{
 		"GET /{$}":              s.info,
@@ -102,7 +71,6 @@ func serveOpenAPI(w http.ResponseWriter, r *http.Request) {
 	w.Write(openapi)
 }
 
-// Info is what a node's teletap is and can do.
 type Info struct {
 	Node     string   `json:"node"`
 	Version  string   `json:"version"`
@@ -111,7 +79,7 @@ type Info struct {
 }
 
 type Features struct {
-	Tracing      bool   `json:"tracing"` // /events, /counters
+	Tracing      bool   `json:"tracing"`
 	TracingError string `json:"tracing_error,omitempty"`
 }
 
@@ -204,7 +172,6 @@ func (s *Server) clearFaults(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.Faults.Clear())
 }
 
-// kill resets the TCP connections of pods to peers: {pods, peers, ports}.
 func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
 	var req fault.KillRequest
 	if !decode(w, r, &req) {
@@ -218,11 +185,6 @@ func (s *Server) kill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, killed)
 }
 
-// pcap streams a pcapng (format=pcap: legacy pcap) of one pod's eth0.
-// pod=SELECTOR must match exactly one pod on this node, 404 if none, as it may
-// be on another node. peers, ports and proto filter the packets. count=N stops
-// after N packets, snaplen=N keeps N bytes per packet. tls_keys=true (pcapng
-// only) adds the TLS keys of the handshakes in the capture.
 func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	format, err := inspect.ParseFormat(q.Get("format"))
@@ -282,8 +244,6 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	slog.Info("capture started", "pod", pod.Ref(), "query", r.URL.RawQuery, "rcvbuf", c.RcvBuf)
 	w.Header().Set("Content-Type", opts.Format.ContentType())
 	w.WriteHeader(200)
-	// Once the capture is ending, a client that doesn't read gets 2 s to
-	// take the rest, so a stalled connection can't hold the stream forever.
 	rc := http.NewResponseController(w)
 	stopDeadline := context.AfterFunc(ctx, func() { rc.SetWriteDeadline(time.Now().Add(2 * time.Second)) })
 	defer stopDeadline()
@@ -292,7 +252,6 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// tlsKeysParam parses tls_keys, which needs pcapng.
 func tlsKeysParam(v string, f inspect.Format) (bool, error) {
 	if v == "" {
 		return false, nil
@@ -307,16 +266,13 @@ func tlsKeysParam(v string, f inspect.Format) (bool, error) {
 	return on, nil
 }
 
-// annotators add the pod's faults, TCP events, peer names, Service NAT and
-// socket owners to a pcapng capture, and with tlsKeys the TLS keys of its
-// handshakes. The capture closes them.
 func (s *Server) annotators(ctx context.Context, pod *pods.Pod, tlsKeys bool) []inspect.Annotator {
 	ref := pod.Ref()
 	as := []inspect.Annotator{
 		s.faultAnnotator(ref),
 		s.tracerAnnotator(ref),
 		{Name: s.Pods.NameOf},
-		inspect.NAT(s.Pods.IsClusterIP, s.Pods.NameOf), // its comments before the process
+		inspect.NAT(s.Pods.IsClusterIP, s.Pods.NameOf),
 	}
 	owner, why := s.flowOwner(ctx, pod)
 	if owner != nil {
@@ -328,8 +284,6 @@ func (s *Server) annotators(ctx context.Context, pod *pods.Pod, tlsKeys bool) []
 	return as
 }
 
-// tlsKeysAnnotator adds the TLS keys of the capture's handshakes, found
-// through the sockets' owners, or tells why there are none.
 func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), why string) inspect.Annotator {
 	if owner == nil {
 		return inspect.Annotator{Start: func() []string {
@@ -339,13 +293,9 @@ func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (ins
 	return inspect.TLSKeys(owner)
 }
 
-// faultChangesNote tells where the fault changes are.
 const faultChangesNote = "Changes of injected faults during the capture are systemd journal entries " +
 	"between the packets (Wireshark display filter: systemd_journal)."
 
-// faultAnnotator records the faults affecting the pod at start, their
-// changes during the capture and the changes of their counters. It subscribes
-// now, before the faults at start are listed, so no change falls between.
 func (s *Server) faultAnnotator(ref string) inspect.Annotator {
 	changes := s.Faults.Subscribe()
 	var start []inspect.CounterGroup
@@ -369,15 +319,12 @@ func (s *Server) faultAnnotator(ref string) inspect.Annotator {
 	}
 }
 
-// eventsNote tells where the TCP events are.
 const eventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
 	"matching the filter are systemd journal entries between the packets (Wireshark display " +
 	"filter: systemd_journal). Event times are the kernel's monotonic clock, converted to wall " +
 	"clock when teletap started, and packet times the realtime clock: expect small skew. Events " +
 	"are written as they arrive, so they can be slightly out of order with the packets."
 
-// tracerAnnotator records the pod's TCP events and the changes of its tracer
-// counters, or tells why there are none.
 func (s *Server) tracerAnnotator(ref string) inspect.Annotator {
 	if s.Tracer == nil {
 		return inspect.Annotator{Start: func() []string {
@@ -402,9 +349,6 @@ func (s *Server) tracerAnnotator(ref string) inspect.Annotator {
 	}
 }
 
-// forward sends the notes made of what arrives on in to out until ctx is
-// done; note's false skips one. A capture that falls behind blocks this, not
-// the tracer or the fault manager: they drop for slow subscribers.
 func forward[T any](ctx context.Context, in <-chan T, out chan<- inspect.Note, note func(T) (inspect.Note, bool)) {
 	for {
 		select {
@@ -424,21 +368,15 @@ func forward[T any](ctx context.Context, in <-chan T, out chan<- inspect.Note, n
 	}
 }
 
-// processNote tells about the process comments.
 const processNote = "The first packet of each TCP or UDP flow seen in the capture may have a " +
 	"comment with the pod's process owning the socket, recorded when the connection started or " +
 	"the socket was bound, or for sockets already open when teletap started, a process holding " +
 	"it then (Wireshark display filter: frame.comment)."
 
-// processComments annotates the first packet of each flow with the pod's
-// process owning its socket, from owner (local: the pod's end). A miss is not
-// retried.
 func processComments(owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool)) inspect.Annotator {
 	return inspect.Annotator{
 		Start: func() []string { return []string{processNote} },
 		Flow: func(f inspect.Flow) ([]string, bool) {
-			// The pod's end: the source of what it sends, the destination
-			// of what it receives.
 			local, remote := f.Dst, f.Src
 			if f.Out {
 				local, remote = f.Src, f.Dst
@@ -451,10 +389,6 @@ func processComments(owner func(proto uint8, local, remote netip.AddrPort) (insp
 	}
 }
 
-// flowOwner returns the lookup of the pod's process owning a flow's socket:
-// the one connected to remote, or else the one listening or bound on local's
-// port. From the tracer, with the container named by its cgroup. nil, and
-// why, without tracing or owners, or for a hostNetwork pod.
 func (s *Server) flowOwner(
 	ctx context.Context, pod *pods.Pod,
 ) (func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), string) {
@@ -481,8 +415,6 @@ func (s *Server) flowOwner(
 	}, ""
 }
 
-// eventNote is a TCP event as a note, e.g. MESSAGE "TCP connected
-// 10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms" with TELETAP_* fields.
 func eventNote(e *trace.Event) inspect.Note {
 	n := inspect.Note{Time: e.Time, Proto: e.Proto, Src: addrPort(e.Src), Dst: addrPort(e.Dst)}
 	n.Message = eventMessage(e)
@@ -504,15 +436,12 @@ func eventNote(e *trace.Event) inspect.Note {
 	return n
 }
 
-// dropHints explain the kernel drop reasons common with injected faults.
 var dropHints = map[string]string{
 	"QDISC_DROP":     "netem loss or full queue",
 	"NETFILTER_DROP": "firewall rule",
 	"NO_SOCKET":      "no socket for the port",
 }
 
-// eventMessage is a TCP event in one line, e.g. "TCP connected
-// 10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms".
 func eventMessage(e *trace.Event) string {
 	conn := addrText(e.Src) + " -> " + addrText(e.Dst)
 	switch e.Type {
@@ -543,8 +472,6 @@ func inState(s string) string {
 	return " (" + s + ")"
 }
 
-// faultNote is a fault change as a note, e.g. MESSAGE "injected fault slow
-// installed: netem delay 50ms; egress; installed egress eth0".
 func faultNote(c fault.Change, ref string) inspect.Note {
 	return inspect.Note{
 		Time:    c.Time,
@@ -557,8 +484,6 @@ func faultNote(c fault.Change, ref string) inspect.Note {
 	}
 }
 
-// addrText is ip:port ([ip]:port for IPv6), the IP alone without a port, "*"
-// if unknown.
 func addrText(a *netinfo.Addr) string {
 	if a == nil {
 		return "*"
@@ -580,8 +505,6 @@ func addrPort(a *netinfo.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(ip.Unmap(), a.Port)
 }
 
-// podFaults are the faults affecting the pod. Selected by Status.Pods, not by
-// Installs: close=fin faults have none.
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
 	var out []*fault.Fault
 	for _, f := range all {
@@ -592,8 +515,6 @@ func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
 	return out
 }
 
-// faultLines describe the faults affecting the pod, e.g. "injected fault slow: netem
-// delay 100ms; egress; installed egress eth0".
 func faultLines(all []*fault.Fault, ref string) []string {
 	var lines []string
 	for _, f := range podFaults(all, ref) {
@@ -602,8 +523,6 @@ func faultLines(all []*fault.Fault, ref string) []string {
 	return lines
 }
 
-// faultDetail is the fault's spec summary, where it is installed on the pod
-// and its error, if any.
 func faultDetail(f *fault.Fault, ref string) string {
 	line := f.Summary()
 	var where []string
@@ -621,9 +540,6 @@ func faultDetail(f *fault.Fault, ref string) string {
 	return line
 }
 
-// faultCounters are the counters of the faults affecting the pod, one group
-// per fault: per install on the pod, and the fault's own totals (over all its
-// pods on this node).
 func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, f := range podFaults(all, ref) {
@@ -660,9 +576,6 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	return gs
 }
 
-// tracerCounters are the tracer's TCP event and kernel drop counters. Drops
-// with reason PACKET_SOCK_ERROR are on packet capture sockets (including the
-// capture's own, overflowing), not drops of the pod's traffic: labelled so.
 func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, c := range cs {
@@ -685,8 +598,6 @@ func tracerCounters(cs []trace.Counters) []inspect.CounterGroup {
 	return gs
 }
 
-// queryText is a raw query made readable: unescaped, parameters in their
-// order, separated by spaces.
 func queryText(raw string) string {
 	var parts []string
 	for _, p := range strings.Split(raw, "&") {
@@ -700,8 +611,6 @@ func queryText(raw string) string {
 	return strings.Join(parts, " ")
 }
 
-// sockets lists the sockets of pods. states=NAME keeps TCP states such as
-// ESTABLISHED or LISTEN.
 func (s *Server) sockets(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ps, mt, err := s.selection(r.Context(), q)
@@ -717,8 +626,6 @@ func (s *Server) sockets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 
-// conntrack lists (GET) or deletes (DELETE) the node's conntrack entries of
-// the pods (all entries without pods=) with the peers and ports.
 func (s *Server) conntrack(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	ps, mt, err := s.selection(r.Context(), q)
@@ -739,8 +646,6 @@ func (s *Server) conntrack(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 
-// selection resolves pods, peers and ports query parameters to local pods
-// with their own network and the match for the other end.
 func (s *Server) selection(ctx context.Context, q url.Values) ([]*pods.Pod, pods.Match, error) {
 	sel := pods.Selection{Pods: q["pods"], Peers: q["peers"]}
 	for _, p := range q["ports"] {
@@ -765,8 +670,6 @@ func (s *Server) selection(ctx context.Context, q url.Values) ([]*pods.Pod, pods
 	return slices.DeleteFunc(slices.Clone(ps), hostNet), mt, nil
 }
 
-// events streams TCP events and packet drops as JSON lines. types=NAME keeps
-// connect, state, retransmit, reset_sent, reset_received or drop.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if s.Tracer == nil {
 		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
@@ -813,7 +716,6 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// counters returns per-pod event totals since teletap started.
 func (s *Server) counters(w http.ResponseWriter, r *http.Request) {
 	if s.Tracer == nil {
 		writeErr(w, 501, errors.New("tracing unavailable on this node: "+s.TracingError))
@@ -828,7 +730,6 @@ func (s *Server) counters(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.Tracer.Counters(refSet(ps, len(q["pods"]) > 0)))
 }
 
-// refSet is the set of pod references, or nil (all) if not selective.
 func refSet(ps []*pods.Pod, selective bool) map[string]bool {
 	if !selective {
 		return nil
@@ -862,7 +763,6 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
 }
 
-// flusher returns a function that flushes w to the client, for streaming.
 func flusher(w http.ResponseWriter) func() {
 	if f, ok := w.(http.Flusher); ok {
 		return f.Flush
@@ -870,8 +770,6 @@ func flusher(w http.ResponseWriter) func() {
 	return func() {}
 }
 
-// withDuration limits ctx to the duration in seconds given as a query
-// parameter. Empty or 0 means no limit.
 func withDuration(ctx context.Context, v string) (context.Context, context.CancelFunc, error) {
 	d := 0.0
 	if v != "" {

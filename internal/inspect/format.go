@@ -17,14 +17,12 @@ import (
 	"teletap/internal/pods"
 )
 
-// encoder writes a capture in one file format: begin once, then packets and
-// statistics, then end, unless the client is gone.
 type encoder interface {
 	begin() error
 	packet(p *packet) error
-	note(n *Note) error                       // an event between the packets, if it passes the filter
-	stats(st *streamStats) error              // periodic interface statistics
-	end(st *streamStats, reason string) error // final statistics, with why the capture stopped
+	note(n *Note) error
+	stats(st *streamStats) error
+	end(st *streamStats, reason string) error
 }
 
 func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
@@ -34,7 +32,6 @@ func newEncoder(w io.Writer, c *Capture, f *Filter, o StreamOptions) encoder {
 	return &pcapngEncoder{w: pcapng.NewWriter(w), c: c, f: f, o: o}
 }
 
-// pcapEncoder writes legacy pcap with microsecond timestamps.
 type pcapEncoder struct {
 	w       io.Writer
 	snaplen int
@@ -43,7 +40,7 @@ type pcapEncoder struct {
 
 func (e *pcapEncoder) begin() error {
 	h := make([]byte, 24)
-	binary.LittleEndian.PutUint32(h[0:], 0xa1b2c3d4) // microsecond timestamps
+	binary.LittleEndian.PutUint32(h[0:], 0xa1b2c3d4)
 	binary.LittleEndian.PutUint16(h[4:], 2)
 	binary.LittleEndian.PutUint16(h[6:], 4)
 	binary.LittleEndian.PutUint32(h[16:], uint32(e.snaplen))
@@ -52,7 +49,6 @@ func (e *pcapEncoder) begin() error {
 	return err
 }
 
-// Legacy pcap has no place for events or statistics.
 func (e *pcapEncoder) note(*Note) error               { return nil }
 func (e *pcapEncoder) stats(*streamStats) error       { return nil }
 func (e *pcapEncoder) end(*streamStats, string) error { return nil }
@@ -67,8 +63,6 @@ func (e *pcapEncoder) packet(p *packet) error {
 	return err
 }
 
-// pcapngEncoder writes pcapng with the pod, node and request in the headers,
-// the direction of each packet and the annotators' context.
 type pcapngEncoder struct {
 	w     *pcapng.Writer
 	c     *Capture
@@ -98,8 +92,6 @@ func (e *pcapngEncoder) begin() error {
 	return e.ownNames(own)
 }
 
-// ownNames writes the names of the pod's own IPs, known without a lookup.
-// A hostNetwork pod's IPs are the node's: no names.
 func (e *pcapngEncoder) ownNames(own []netip.Addr) error {
 	if e.c.pod.HostNetwork || len(own) == 0 {
 		return nil
@@ -130,7 +122,6 @@ func (e *pcapngEncoder) packet(p *packet) error {
 	return e.w.Packet(e.ifc, p.ts, p.data, p.origLen, appendComments(opts, a.comments)...)
 }
 
-// note writes n as a systemd journal entry: MESSAGE, then n's fields.
 func (e *pcapngEncoder) note(n *Note) error {
 	if !e.f.matchNote(n) {
 		return nil
@@ -144,8 +135,6 @@ func (e *pcapngEncoder) stats(st *streamStats) error {
 	return e.w.Stats(e.ifc, now, statsOptions(st, now)...)
 }
 
-// end writes the final statistics with the stop reason and the annotators'
-// comments.
 func (e *pcapngEncoder) end(st *streamStats, reason string) error {
 	now := time.Now()
 	opts := append(statsOptions(st, now), pcapng.Comment("capture stopped: "+reason))
@@ -164,10 +153,6 @@ func appendComments(opts []pcapng.Option, cs []string) []pcapng.Option {
 	return opts
 }
 
-// statsOptions are the ISB counters. isb_filteraccept - isb_usrdeliv is the
-// user drops (queue full), plus packets still queued in periodic blocks.
-// Socket drops go in isb_ifdrop too: Wireshark shows that one as dropped
-// packets, and dumpcap puts socket drops there.
 func statsOptions(st *streamStats, now time.Time) []pcapng.Option {
 	return []pcapng.Option{
 		pcapng.Timestamp(pcapng.IsbStartTime, st.start),
@@ -180,8 +165,6 @@ func statsOptions(st *streamStats, now time.Time) []pcapng.Option {
 	}
 }
 
-// epbFlags maps sll_pkttype to epb_flags direction and, for inbound packets,
-// reception type. PACKET_OUTGOING leaves the reception type unspecified.
 func epbFlags(pkttype uint8) uint32 {
 	switch pkttype {
 	case unix.PACKET_OUTGOING:
@@ -198,14 +181,11 @@ func epbFlags(pkttype uint8) uint32 {
 	return pcapng.FlagInbound
 }
 
-// readerNote tells where the capture point is relative to injected faults.
 const readerNote = "Captured on the pod's eth0. Egress is captured after the netem " +
 	"qdisc: egress packets dropped by an injected fault are not seen, delayed ones show " +
 	"when they leave. Injected ingress faults sit on the host veth, before eth0: " +
 	"packets show here after their faults."
 
-// sectionOptions describe the node, the request and the pod, then the
-// annotators' comments.
 func (e *pcapngEncoder) sectionOptions(kernel string) []pcapng.Option {
 	opts := []pcapng.Option{
 		pcapng.String(pcapng.ShbHardware, "node "+e.o.Node),
@@ -227,7 +207,6 @@ func (e *pcapngEncoder) sectionOptions(kernel string) []pcapng.Option {
 	return append(opts, pcapng.Comment(readerNote))
 }
 
-// podComment describes the pod in one line.
 func podComment(pod *pods.Pod) string {
 	var b strings.Builder
 	b.WriteString("pod " + pod.Ref())
@@ -270,7 +249,6 @@ func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, node, kernel stri
 	}
 	expr := f.expr()
 	if expr != "" {
-		// Type 0: libpcap filter syntax.
 		opts = append(opts, pcapng.Option{Code: pcapng.IfFilter, Value: append([]byte{0}, expr...)})
 	}
 	opts = append(opts, pcapng.String(pcapng.IfOS, "Linux "+kernel))
@@ -290,10 +268,6 @@ func interfaceOptions(pod *pods.Pod, ifc Interface, f *Filter, node, kernel stri
 	return opts
 }
 
-// expr is the filter as an equivalent tcpdump expression, e.g.
-// "tcp and (net 10.244.1.0/24) and (port 80)", or empty if f keeps all
-// packets. It is approximate: f also keeps ICMP errors about matching packets
-// (see keepsICMPErrors), and "port" in tcpdump also matches SCTP.
 func (f *Filter) expr() string {
 	var parts []string
 	switch f.proto {

@@ -16,38 +16,21 @@ import (
 	"teletap/internal/trace"
 )
 
-// close="fin" faults are carried out by teletap itself, on sockets: each
-// matching connection is closed like Kill with Fin, at once or after_s after
-// the fault first saw it. Connections are found when the fault is
-// reconciled (on changes and every few seconds) and, with tracing, as soon
-// as they are established.
-//
-// Not supported: close=fin at a byte position (after_bytes). Data beyond N
-// is already queued when teletap could act, and the FIN follows it. Tried
-// and working in a prototype: a sockops program adds new connections to a
-// SOCKHASH, an sk_msg program passes the first N bytes (bpf_msg_apply_bytes)
-// and swallows the rest (bpf_msg_pop_data, SK_PASS), then teletap shuts the
-// socket down as here. Exact, but only for connections set up after the
-// fault; the prototype delivered 7 bytes too many, unexplained.
-
-// connKey identifies a connection from the pod's side.
 type connKey struct {
 	pod           string
 	local, remote netip.AddrPort
 }
 
-// finConn is a connection a close="fin" fault has picked.
 type finConn struct {
-	pid   int // pod's sandbox process, for its network namespace
+	pid   int
 	first time.Time
 	timer *time.Timer
 }
 
-// finState is the progress of one close="fin" fault.
 type finState struct {
 	conns  map[connKey]*finConn
 	closed uint64
-	err    string // last error closing a connection
+	err    string
 }
 
 func (s *finState) stop() {
@@ -63,9 +46,6 @@ func addrPort(ip net.IP, port uint16) netip.AddrPort {
 	return netip.AddrPortFrom(a.Unmap(), port)
 }
 
-// connPicked reports whether connections_pct picks the connection. The hash
-// is filter.c's conn_bucket, so that close="fin" picks the same connections
-// as packet faults with the same share.
 func connPicked(pct int, local, remote netip.AddrPort) bool {
 	if pct <= 0 || pct >= 100 {
 		return true
@@ -77,8 +57,6 @@ func connPicked(pct int, local, remote netip.AddrPort) bool {
 	return h%100 < uint64(pct)
 }
 
-// endHash is filter.c's end_hash: FNV-1a over the address as the filter
-// stores it (IPv4 in the first 4 of 16 bytes) and the port in network order.
 func endHash(ap netip.AddrPort) uint64 {
 	var b [16]byte
 	if a := ap.Addr(); a.Is4() {
@@ -97,8 +75,6 @@ func endHash(ap netip.AddrPort) uint64 {
 	return h
 }
 
-// syncFin finds the established connections of a close="fin" fault's pods
-// and picks the new ones. Called with m.mu held.
 func (m *Manager) syncFin(name string, e *faultEntry, installs []install) {
 	st := m.fin[name]
 	if st == nil {
@@ -141,13 +117,11 @@ func (m *Manager) syncFin(name string, e *faultEntry, installs []install) {
 			if c.timer != nil {
 				c.timer.Stop()
 			}
-			delete(st.conns, k) // closed meanwhile
+			delete(st.conns, k)
 		}
 	}
 }
 
-// pickFin starts the countdown of a connection the fault has not seen yet.
-// Called with m.mu held.
 func (m *Manager) pickFin(name string, e *faultEntry, st *finState, k connKey, pid int, first time.Time) {
 	if _, ok := st.conns[k]; ok {
 		return
@@ -157,7 +131,7 @@ func (m *Manager) pickFin(name string, e *faultEntry, st *finState, k connKey, p
 		pct, after = mt.ConnectionsPct, mt.AfterS
 	}
 	if !connPicked(pct, k.local, k.remote) {
-		st.conns[k] = &finConn{pid: pid, first: first} // seen, not picked
+		st.conns[k] = &finConn{pid: pid, first: first}
 		return
 	}
 	c := &finConn{pid: pid, first: first}
@@ -166,13 +140,11 @@ func (m *Manager) pickFin(name string, e *faultEntry, st *finState, k connKey, p
 	c.timer = time.AfterFunc(max(wait, 0), func() { m.closeFin(name, st, k, c) })
 }
 
-// closeFin closes a picked connection: its sending side is shut down
-// through the owning process, so the peer sees a FIN after the data sent.
 func (m *Manager) closeFin(name string, st *finState, k connKey, c *finConn) {
 	m.mu.Lock()
 	if m.fin[name] != st || st.conns[k] != c {
 		m.mu.Unlock()
-		return // fault changed or connection gone
+		return
 	}
 	m.mu.Unlock()
 
@@ -190,8 +162,6 @@ func (m *Manager) closeFin(name string, st *finState, k connKey, c *finConn) {
 	st.closed++
 }
 
-// shutdownConn finds the socket of the connection in the pod's network
-// namespace and shuts down its sending side.
 func shutdownConn(pid int, k connKey) error {
 	var inode uint32
 	err := netns.Do(pid, func() error {
@@ -214,13 +184,11 @@ func shutdownConn(pid int, k connKey) error {
 		return err
 	}
 	if inode == 0 {
-		return nil // closed meanwhile
+		return nil
 	}
 	return shutdownSocket(inspect.SocketOwners([]uint32{inode}), inode)
 }
 
-// SetTracer makes close="fin" faults pick new connections as soon as the
-// tracer reports them established, not only on the next reconcile.
 func (m *Manager) SetTracer(t *trace.Tracer) {
 	ch := t.Subscribe()
 	go func() {
@@ -255,5 +223,4 @@ func (m *Manager) finEvent(ev *trace.Event) {
 	}
 }
 
-// isFin reports whether the fault is carried out on sockets by teletap.
 func (s Spec) isFin() bool { return s.Action.Close == "fin" }

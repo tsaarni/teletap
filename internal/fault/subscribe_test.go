@@ -8,8 +8,6 @@ import (
 	"teletap/internal/pods"
 )
 
-// testManager has no pods (no NRI): reconcile stops after expiring faults,
-// before installing anything.
 func testManager() *Manager {
 	return New(pods.NewResolver("node", nil), nil)
 }
@@ -44,22 +42,22 @@ func next(t *testing.T, ch chan Change) Change {
 
 func TestSubscribe(t *testing.T) {
 	m := testManager()
-	m.Put(delaySpec("before", 10)) // before subscribing: not seen
+	m.Put(delaySpec("before", 10))
 	ch := m.Subscribe()
 	defer m.Unsubscribe(ch)
 
 	m.Put(delaySpec("slow", 50))
-	m.Put(delaySpec("slow", 50)) // unchanged: no change
+	m.Put(delaySpec("slow", 50))
 	m.Put(delaySpec("slow", 80))
 	m.Delete("slow")
-	m.Replace([]Spec{delaySpec("a", 1), delaySpec("b", 2)}) // removes "before"
+	m.Replace([]Spec{delaySpec("a", 1), delaySpec("b", 2)})
 	m.Clear()
 	exp := delaySpec("short", 5)
 	exp.TTLSec = 0.001
 	m.Put(exp)
 	time.Sleep(5 * time.Millisecond)
 	m.mu.Lock()
-	m.reconcile() // as Run does
+	m.reconcile()
 	m.mu.Unlock()
 
 	want := []string{
@@ -85,8 +83,6 @@ func TestSubscribe(t *testing.T) {
 	}
 }
 
-// TestSubscribeSlow: a subscriber that doesn't read doesn't block the
-// manager; it misses changes beyond its buffer.
 func TestSubscribeSlow(t *testing.T) {
 	m := testManager()
 	ch := m.Subscribe()
@@ -108,7 +104,6 @@ func TestSubscribeSlow(t *testing.T) {
 	}
 }
 
-// TestChangePods: a change carries the pods affected before or after it.
 func TestChangePods(t *testing.T) {
 	m := testManager()
 	ch := m.Subscribe()
@@ -120,7 +115,7 @@ func TestChangePods(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	m.mu.Lock()
-	m.faults["slow"].status.Pods = []string{"demo/a"} // as a reconcile with pods would
+	m.faults["slow"].status.Pods = []string{"demo/a"}
 	m.mu.Unlock()
 	m.Delete("slow")
 	if c := next(t, ch); c.Kind != "removed" || fmt.Sprint(c.Pods) != "[demo/a]" ||

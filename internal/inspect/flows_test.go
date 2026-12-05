@@ -9,8 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fakeNAT answers from entries: original "src dst" -> reply "src dst". Each
-// query is logged. Entries can be added between packets.
 type fakeNAT struct {
 	entries map[string]string
 	queries []string
@@ -58,14 +56,10 @@ func testNAT(nat *fakeNAT) Annotator {
 		})
 }
 
-// testComments returns the comments the tracker makes for packet p.
 func (t *tracker) testComments(p *packet) []string {
 	return t.packet(p).comments
 }
 
-// TestFlowNAT: a NAT lookup only for flows with a ClusterIP end, on the
-// first packet; a miss is retried once on the next packet of the flow
-// (either direction), which then carries the comment; then no more lookups.
 func TestFlowNAT(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{}}
 	tr := newTracker([]Annotator{testNAT(nat)}, nil)
@@ -75,7 +69,6 @@ func TestFlowNAT(t *testing.T) {
 	if c := tr.testComments(syn); c != nil {
 		t.Errorf("SYN before the NAT entry: %q", c)
 	}
-	// kube-proxy creates the entry when the SYN reaches the host netns.
 	nat.entries["6 10.244.1.10:40000 10.96.0.20:80"] = "10.244.1.7:8080 10.244.1.10:40000"
 	if c := tr.testComments(synAck); strings.Join(c, "|") != "Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080" {
 		t.Errorf("retry: %q", c)
@@ -85,7 +78,6 @@ func TestFlowNAT(t *testing.T) {
 			t.Errorf("later packet: %q", c)
 		}
 	}
-	// Missed twice: given up.
 	other := flowPkt(tcp4(podIP, clusterIP, 40001, 80), true)
 	for range 3 {
 		tr.testComments(other)
@@ -94,10 +86,8 @@ func TestFlowNAT(t *testing.T) {
 	if c := tr.testComments(other); c != nil {
 		t.Errorf("after giving up: %q", c)
 	}
-	// Not a ClusterIP: no lookup.
 	tr.testComments(flowPkt(tcp4(podIP, backendIP, 40002, 8080), true))
 	tr.testComments(flowPkt(v4(ipv4(udp, podIP, "8.8.8.8", 0, ports(5353, 53))), true))
-	// Not TCP or UDP: not tracked.
 	tr.testComments(flowPkt(v4(ipv4(icmp4, podIP, clusterIP, 0, icmp(8, 0, nil))), true))
 
 	want := []string{
@@ -109,9 +99,6 @@ func TestFlowNAT(t *testing.T) {
 	}
 }
 
-// TestFlowNATReply: a flow first seen from the ClusterIP (capture started
-// mid-connection) is looked up in its original direction; SNAT is reported
-// too; IPv6.
 func TestFlowNATReply(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{
 		"6 10.244.1.10:40000 10.96.0.20:80":   "10.244.1.7:8080 10.244.0.1:50000",
@@ -128,12 +115,10 @@ func TestFlowNATReply(t *testing.T) {
 	}
 }
 
-// TestFlowCap: beyond maxFlows, new flows get no lookups; known ones still
-// finish theirs.
 func TestFlowCap(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{}}
 	tr := newTracker([]Annotator{testNAT(nat)}, nil)
-	tr.testComments(flowPkt(tcp4(podIP, clusterIP, 1, 80), true)) // a miss, retry pending
+	tr.testComments(flowPkt(tcp4(podIP, clusterIP, 1, 80), true))
 	for i := len(tr.flows); i < maxFlows; i++ {
 		tr.flows[flowKey{proto: tcp, a: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), uint16(i))}] = 0
 	}
@@ -147,9 +132,6 @@ func TestFlowCap(t *testing.T) {
 	}
 }
 
-// TestFlowRetry: each Flow annotator is called on a flow's first packet, and
-// those asking for a retry once more on its next one; comments are in
-// annotator order.
 func TestFlowRetry(t *testing.T) {
 	var calls []string
 	ann := func(name string, results ...[]string) Annotator {
@@ -158,16 +140,16 @@ func TestFlowRetry(t *testing.T) {
 			calls = append(calls, fmt.Sprintf("%s %d %s %s %v", name, f.Proto, f.Src, f.Dst, f.Out))
 			n++
 			if n > len(results) {
-				return nil, true // always wants another try
+				return nil, true
 			}
 			return results[n-1], n < len(results)
 		}}
 	}
 	tr := newTracker([]Annotator{
-		{Name: func(netip.Addr) (string, bool) { return "", false }}, // no Flow: no bit
-		ann("a", []string{"a"}),                  // done on the first packet
-		ann("b", []string{"b1"}, []string{"b2"}), // a comment, then a retry with another
-		ann("c"),                                 // misses: retried once only
+		{Name: func(netip.Addr) (string, bool) { return "", false }},
+		ann("a", []string{"a"}),
+		ann("b", []string{"b1"}, []string{"b2"}),
+		ann("c"),
 	}, nil)
 	out := flowPkt(tcp4(podIP, backendIP, 40000, 8080), true)
 	in := flowPkt(tcp4(backendIP, podIP, 8080, 40000), false)
@@ -192,9 +174,6 @@ func TestFlowRetry(t *testing.T) {
 	}
 }
 
-// TestTrackerNames: each address is looked up once, by the first Name
-// annotator that knows it; the pod's own, ICMP peers and special addresses
-// are not; beyond maxAddrs, new ones aren't.
 func TestTrackerNames(t *testing.T) {
 	var lookups []string
 	lookup := func(names map[string]string) func(netip.Addr) (string, bool) {

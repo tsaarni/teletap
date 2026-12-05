@@ -9,8 +9,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// TestOpenAPI checks that openapi.yaml parses, that its references resolve,
-// and that it describes exactly the routes the server has.
 func TestOpenAPI(t *testing.T) {
 	var doc map[string]any
 	if err := yaml.Unmarshal(openapi, &doc); err != nil {

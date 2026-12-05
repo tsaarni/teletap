@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-// TCP events and packet drops of watched network namespaces (the pods), and
-// the processes owning their sockets.
 //go:build ignore
 
 #include "vmlinux.h"
@@ -32,12 +30,12 @@ enum event_type {
 
 struct event {
 	__u64 ts;
-	__u64 duration_ns; // SYN_SENT -> ESTABLISHED
+	__u64 duration_ns;
 	__u32 netns;
-	__u32 reason;      // drop reason
+	__u32 reason;
 	__s32 old_state;
-	__s32 new_state;   // also the socket state for other events
-	__u16 sport;       // host byte order, for sockets the local end
+	__s32 new_state;
+	__u16 sport;
 	__u16 dport;
 	__u8 type;
 	__u8 family;
@@ -47,7 +45,6 @@ struct event {
 	__u8 daddr[16];
 };
 
-// Referenced so that bpf2go emits the Go type.
 const struct event *unused_event __attribute__((unused));
 
 struct {
@@ -55,7 +52,6 @@ struct {
 	__uint(max_entries, 1 << 22);
 } events SEC(".maps");
 
-// Network namespace inodes to report, maintained by userspace.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
@@ -63,7 +59,6 @@ struct {
 	__type(value, __u8);
 } watched SEC(".maps");
 
-// Connect start time per socket.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
@@ -71,33 +66,23 @@ struct {
 	__type(value, __u64);
 } connect_start SEC(".maps");
 
-// A socket's owner is recorded in process context when the connection
-// starts (TCP connect and accept, a UDP datagram sent) or the socket is bound
-// for receiving (TCP listen, UDP bind): by the connection's tuple, or for
-// bound sockets the local address and port with a zero remote. Sockets
-// already open when the pod's netns gets watched (set up before teletap
-// started) are recorded once by the on_task_file iterator; a socket opened and
-// closed while teletap wasn't running is not known. Entries are not deleted
-// on close: the LRU evicts old ones, and a new connection on the same tuple
-// overwrites.
 struct owner_key {
 	__u32 netns;
-	__u16 lport;    // host byte order
+	__u16 lport;
 	__u16 rport;
 	__u8 proto;
 	__u8 pad[3];
-	__u8 laddr[16]; // IPv4 as IPv4-mapped IPv6; unspecified if bound to all
+	__u8 laddr[16];
 	__u8 raddr[16];
 };
 
 struct owner {
-	__u64 cgroup_id; // cgroup v2 ID, the inode of the cgroup's directory
-	__u32 tgid;      // in teletap's PID namespace (the node's, with hostPID)
+	__u64 cgroup_id;
+	__u32 tgid;
 	char comm[16];
 	__u32 pad;
 };
 
-// Referenced so that bpf2go emits the Go types.
 const struct owner_key *unused_owner_key __attribute__((unused));
 const struct owner *unused_owner __attribute__((unused));
 
@@ -108,20 +93,11 @@ struct {
 	__type(value, struct owner);
 } owners SEC(".maps");
 
-// teletap's PID namespace, by its inode set by userspace before loading.
-// Owner PIDs are recorded as teletap sees them in /proc: in kind the node is a
-// container with a PID namespace of its own. Its level (depth below the root
-// namespace) can't be learned in userspace, which only sees the namespaces
-// below its own: ns_tgid finds it in the first process visible to teletap,
-// then remembers it, plus one (0: not found yet). Each program group finds
-// it for itself, the same.
 const volatile __u32 pidns_inum = 0;
 __u32 pidns_level1 = 0;
 
-#define MAX_PIDNS_LEVEL 32 // the kernel's MAX_PID_NS_LEVEL
+#define MAX_PIDNS_LEVEL 32
 
-// ns_tgid returns the ID of task's thread group (process) in teletap's PID
-// namespace, or 0 if the process is not visible in it.
 static __always_inline __u32 ns_tgid(struct task_struct *task)
 {
 	struct pid *pid = BPF_CORE_READ(task, group_leader, thread_pid);
@@ -137,7 +113,7 @@ static __always_inline __u32 ns_tgid(struct task_struct *task)
 		__u32 l = lo + n;
 		if (l > hi)
 			break;
-		l &= MAX_PIDNS_LEVEL - 1; // numbers is a flexible array
+		l &= MAX_PIDNS_LEVEL - 1;
 		struct upid up;
 		if (bpf_core_read(&up, sizeof(up), &pid->numbers[l]))
 			return 0;
@@ -195,7 +171,6 @@ static __always_inline void fill_sock(struct event *e, const struct sock *sk)
 	}
 }
 
-// fill_skb reads addresses and ports from the packet headers.
 static __always_inline void fill_skb(struct event *e, const struct sk_buff *skb)
 {
 	unsigned char *head = BPF_CORE_READ(skb, head);
@@ -295,8 +270,6 @@ int BPF_PROG(on_retransmit, const struct sock *sk, const struct sk_buff *skb)
 SEC("tp_btf/tcp_send_reset")
 int BPF_PROG(on_send_reset, const struct sock *sk, const struct sk_buff *skb)
 {
-	// Without a socket the reset answers a packet to a closed port: report
-	// that packet, whose source receives the reset.
 	__u32 ns = sk ? sk_netns(sk) : skb_netns(skb);
 	if (!is_watched(ns))
 		return 0;
@@ -331,7 +304,7 @@ SEC("tp_btf/kfree_skb")
 int BPF_PROG(on_drop, struct sk_buff *skb, void *location, enum skb_drop_reason reason)
 {
 	if (reason <= SKB_DROP_REASON_NOT_SPECIFIED)
-		return 0; // consumed, or no reason to tell
+		return 0;
 	__u32 ns = skb_netns(skb);
 	if (!is_watched(ns))
 		return 0;
@@ -342,14 +315,13 @@ int BPF_PROG(on_drop, struct sk_buff *skb, void *location, enum skb_drop_reason 
 	e->new_state = -1;
 	fill_skb(e, skb);
 	if (!e->family) {
-		bpf_ringbuf_discard(e, 0); // not an IP packet, e.g. netlink
+		bpf_ringbuf_discard(e, 0);
 		return 0;
 	}
 	bpf_ringbuf_submit(e, 0);
 	return 0;
 }
 
-// map_v4 stores an IPv4 address as IPv4-mapped IPv6.
 static __always_inline void map_v4(__u8 *dst, __be32 a)
 {
 	dst[10] = 0xff;
@@ -364,9 +336,6 @@ static __always_inline int is_v4_mapped(const __u8 *a)
 	return w[0] == 0 && w[1] == 0 && w[2] == bpf_htonl(0xffff);
 }
 
-// sock_key fills the key with a socket's local and, if remote, remote end.
-// An IPv6 socket talking IPv4 (IPv4-mapped addresses) uses the IPv4 fields:
-// in tcp_connect its IPv6 local address is not set yet.
 static __always_inline void sock_key(struct owner_key *k, const struct sock *sk, __u8 proto, int remote)
 {
 	__builtin_memset(k, 0, sizeof(*k));
@@ -389,9 +358,6 @@ static __always_inline void sock_key(struct owner_key *k, const struct sock *sk,
 		map_v4(k->raddr, BPF_CORE_READ(sk, __sk_common.skc_daddr));
 }
 
-// record_owner records the current process, tgid in teletap's PID namespace,
-// as the owner of the key's socket. A process not visible to teletap (tgid 0)
-// is not recorded.
 static __always_inline void record_owner(const struct owner_key *k, __u32 tgid)
 {
 	if (!tgid)
@@ -403,16 +369,12 @@ static __always_inline void record_owner(const struct owner_key *k, __u32 tgid)
 	bpf_map_update_elem(&owners, k, &o, BPF_ANY);
 }
 
-// record_task records task as the owner of the key's socket unless an owner
-// is recorded already (the hooks' records are newer) or the task is not
-// visible in teletap's PID namespace. It returns whether it recorded. The cgroup ID is what bpf_get_current_cgroup_id returns for the
-// task: its default hierarchy (v2) cgroup's kernfs ID.
 static __always_inline int record_task(const struct owner_key *k, struct task_struct *task)
 {
 	struct owner o = {};
 	o.tgid = ns_tgid(task);
 	if (!o.tgid)
-		return 0; // not visible to teletap
+		return 0;
 	o.cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
 	BPF_CORE_READ_INTO(&o.comm, task, comm);
 	return bpf_map_update_elem(&owners, k, &o, BPF_NOEXIST) == 0;
@@ -427,7 +389,6 @@ static __always_inline void record_sock(const struct sock *sk, __u8 proto, int r
 	record_owner(&k, current_tgid());
 }
 
-// TCP client: the source port is assigned, the SYN not sent yet.
 SEC("fentry/tcp_connect")
 int BPF_PROG(on_connect, struct sock *sk)
 {
@@ -435,8 +396,6 @@ int BPF_PROG(on_connect, struct sock *sk)
 	return 0;
 }
 
-// TCP server. The return value is read with bpf_get_func_ret: the arguments
-// after sk changed in 6.10.
 SEC("fexit/inet_csk_accept")
 int BPF_PROG(on_accept, struct sock *sk)
 {
@@ -447,10 +406,6 @@ int BPF_PROG(on_accept, struct sock *sk)
 	return 0;
 }
 
-// TCP listener: owns the connections not accepted yet. Not inet_listen:
-// MPTCP sockets (Go listens with MPTCP by default) listen through their TCP
-// subflow without it. The return value is read with bpf_get_func_ret: a
-// backlog argument was dropped in newer kernels.
 SEC("fexit/inet_csk_listen_start")
 int BPF_PROG(on_listen, struct sock *sk)
 {
@@ -467,7 +422,6 @@ static __always_inline void bound(struct socket *sock, int ret)
 		record_sock(sk, IPPROTO_UDP, 0);
 }
 
-// UDP server: the bound local address and port.
 SEC("fexit/inet_bind")
 int BPF_PROG(on_bind, struct socket *sock, struct sockaddr *uaddr, int addr_len, int ret)
 {
@@ -482,8 +436,6 @@ int BPF_PROG(on_bind6, struct socket *sock, struct sockaddr *uaddr, int addr_len
 	return 0;
 }
 
-// udp_sent records the sender of a UDP datagram, connected or not, unless
-// already recorded for the tuple: this runs for every datagram.
 static __always_inline void udp_sent(struct owner_key *k, const struct sock *sk)
 {
 	if (!sk || BPF_CORE_READ(sk, sk_protocol) != IPPROTO_UDP)
@@ -525,12 +477,6 @@ int BPF_PROG(on_udp6_send, struct sk_buff *skb, struct flowi6 *fl6)
 	return 0;
 }
 
-// Sockets open when it runs, for those set up before teletap started or
-// before their pod's netns was watched: TCP listeners and UDP sockets bound
-// but not connected by the local address and port, connected ones by the
-// tuple. Run by userspace after adding netns to watched. The kernel skips
-// threads that share the files of their thread group leader. Writes a byte
-// per owner recorded.
 SEC("iter/task_file")
 int on_task_file(struct bpf_iter__task_file *ctx)
 {
@@ -548,8 +494,6 @@ int on_task_file(struct bpf_iter__task_file *ctx)
 	if (family != FAMILY_INET && family != FAMILY_INET6)
 		return 0;
 
-	// MPTCP sockets (Go listens with MPTCP) have the addresses of their
-	// first TCP subflow, or are plain TCP after a fallback.
 	__u16 type = BPF_CORE_READ(sk, sk_type), proto = BPF_CORE_READ(sk, sk_protocol);
 	int connected = BPF_CORE_READ(sk, __sk_common.skc_dport) != 0;
 	struct owner_key k;
@@ -562,7 +506,7 @@ int on_task_file(struct bpf_iter__task_file *ctx)
 			return 0;
 	} else if (type == SOCK_DGRAM_ && proto == IPPROTO_UDP) {
 		if (!connected && BPF_CORE_READ(sk, __sk_common.skc_num) == 0)
-			return 0; // not bound
+			return 0;
 		sock_key(&k, sk, IPPROTO_UDP, connected);
 	} else {
 		return 0;

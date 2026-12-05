@@ -9,8 +9,6 @@ import (
 	"teletap/internal/pods"
 )
 
-// Hand-built frames: Ethernet + IP + L4, no checksums (match ignores them).
-
 func eth(etype uint16, payload []byte) []byte {
 	b := make([]byte, 14, 14+len(payload))
 	binary.BigEndian.PutUint16(b[12:], etype)
@@ -36,7 +34,6 @@ func ipv6(next uint8, src, dst string, l4 []byte) []byte {
 	return append(b, l4...)
 }
 
-// ports returns an 8-byte TCP/UDP header prefix with these ports.
 func ports(sport, dport uint16) []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint16(b[0:], sport)
@@ -76,7 +73,6 @@ func newFilter(t *testing.T, peers []string, ps []uint16, proto string) *Filter 
 }
 
 func TestFilterMatch(t *testing.T) {
-	// Pod 10.0.0.1 sent UDP/53 (or /123) to 10.0.0.2; node 10.0.0.254 reports.
 	udp53 := ipv4(udp, "10.0.0.1", "10.0.0.2", 0, ports(40000, 53))
 	udp123 := ipv4(udp, "10.0.0.1", "10.0.0.2", 0, ports(40000, 123))
 	tcp80v6 := ipv6(tcp, "fd00::1", "fd00::2", ports(40000, 80))
@@ -158,7 +154,7 @@ func TestFilterNote(t *testing.T) {
 	ap := netip.MustParseAddrPort
 	conn := Note{Proto: "tcp", Src: ap("10.0.0.1:40000"), Dst: ap("10.0.0.2:80")}
 	v6conn := Note{Proto: "tcp", Src: ap("[fd00::1]:80"), Dst: ap("[fd00::2]:5000")}
-	noDst := Note{Proto: "tcp", Src: ap("10.0.0.1:40000")} // e.g. not connected yet
+	noDst := Note{Proto: "tcp", Src: ap("10.0.0.1:40000")}
 	udpConn := Note{Proto: "udp", Src: ap("10.0.0.1:53"), Dst: ap("10.0.0.2:40000")}
 	sctp := Note{Proto: "sctp", Src: ap("10.0.0.1:80"), Dst: ap("10.0.0.2:80")}
 	faultChange := Note{Message: "fault slow installed"}

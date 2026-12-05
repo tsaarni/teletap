@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-// Redirect faults: cgroup connect4/connect6 hooks on a pod's cgroup that
-// rewrite the destination of the pod's TCP connect() calls. One instance per
-// pod, with that pod's redirect faults as rules in fault order: the first
-// matching rule wins.
 //go:build ignore
 
 #include "vmlinux.h"
@@ -16,14 +12,14 @@ char LICENSE[] SEC("license") = "GPL";
 
 struct rule {
 	__u32 used;
-	__u32 pct;      // share of connections, 1..100
-	__u32 any_peer; // no peer conditions
-	__u32 any_port; // no port conditions
-	__u32 has4;     // target has an IPv4 address
-	__u32 has6;     // target has an IPv6 address
-	__u8 to4[4];    // target, network order
+	__u32 pct;
+	__u32 any_peer;
+	__u32 any_port;
+	__u32 has4;
+	__u32 has6;
+	__u8 to4[4];
 	__u8 to6[16];
-	__u16 to_port;  // host order, 0 = keep the port
+	__u16 to_port;
 	__u16 pad;
 };
 
@@ -34,9 +30,8 @@ struct {
 	__type(value, struct rule);
 } rules SEC(".maps");
 
-// Peer networks per rule. Addresses are IPv6, IPv4 as ::ffff:a.b.c.d.
 struct peer_key {
-	__u32 prefixlen; // 32 for the rule, then address bits
+	__u32 prefixlen;
 	__u32 rule;
 	__u8 addr[16];
 };
@@ -51,7 +46,7 @@ struct {
 
 struct port_key {
 	__u32 rule;
-	__u32 port; // host order
+	__u32 port;
 };
 
 struct {
@@ -61,7 +56,6 @@ struct {
 	__type(value, __u8);
 } ports SEC(".maps");
 
-// Per rule: [2*i] connects to its peers and ports, [2*i+1] redirected.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 2 * MAX_RULES);
@@ -76,8 +70,6 @@ static __always_inline void count(__u32 i)
 		__sync_fetch_and_add(v, 1);
 }
 
-// match returns the index of the first rule that takes the connection to
-// addr (IPv6 or IPv4-mapped) and port, or -1.
 static __always_inline int match(const __u8 *addr, __u32 port)
 {
 	__u32 i;
@@ -142,7 +134,6 @@ int redirect6(struct bpf_sock_addr *ctx)
 	struct rule *r = bpf_map_lookup_elem(&rules, &k);
 	if (!r)
 		return ALLOW;
-	// An IPv4 peer reached through a dual-stack socket keeps its mapped form.
 	int mapped = a[0] == 0 && a[1] == 0 && a[2] == bpf_htonl(0xffff);
 	if (mapped) {
 		if (!r->has4)

@@ -16,7 +16,6 @@ import (
 	"teletap/internal/pods"
 )
 
-// KilledConn is a connection that Kill reset or closed, or tried to.
 type KilledConn struct {
 	Pod    string        `json:"pod"`
 	Local  *netinfo.Addr `json:"local,omitempty"`
@@ -25,8 +24,6 @@ type KilledConn struct {
 	Error  string        `json:"error,omitempty"`
 }
 
-// killable reports whether a socket is a live connection: not a listener and
-// not already closed.
 func killable(state uint8) bool {
 	switch netinfo.TCPStates[state] {
 	case "LISTEN", "TIME_WAIT", "CLOSE":
@@ -35,8 +32,6 @@ func killable(state uint8) bool {
 	return true
 }
 
-// KillRequest selects the connections to kill. With Fin they are closed
-// cleanly instead of reset.
 type KillRequest struct {
 	pods.Selection
 	Fin bool `json:"fin,omitempty"`
@@ -48,15 +43,6 @@ type killTarget struct {
 	sock *netlink.Socket
 }
 
-// Kill ends the TCP connections (IPv4 and IPv6, also IPv4-mapped) of the
-// selected pods that have a matching remote end.
-//
-// Without Fin the sockets are destroyed, like ss -K: the local application
-// gets ECONNABORTED and the peer a reset. With Fin, teletap takes a copy of
-// the socket from the process holding it (pidfd_getfd) and shuts down its
-// sending side: the kernel sends a FIN after the data already queued, the
-// peer sees a normal close, and the local application notices only when it
-// writes again (EPIPE) or reads the peer's close.
 func (m *Manager) Kill(ctx context.Context, req KillRequest) ([]KilledConn, error) {
 	sel := req.Selection
 	if len(sel.Pods) == 0 {
@@ -128,8 +114,6 @@ func (m *Manager) Kill(ctx context.Context, req KillRequest) ([]KilledConn, erro
 	return killed, nil
 }
 
-// shutdownSocket shuts down the sending side of the socket with this inode
-// through a copy of the descriptor of the process holding it.
 func shutdownSocket(owners map[uint32][2]int, inode uint32) error {
 	o, ok := owners[inode]
 	if !ok {
@@ -145,7 +129,6 @@ func shutdownSocket(owners map[uint32][2]int, inode uint32) error {
 		return fmt.Errorf("pidfd_getfd %d/%d: %w", o[0], o[1], err)
 	}
 	defer unix.Close(fd)
-	// The descriptor may have been closed and reused since /proc was read.
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil || st.Ino != uint64(inode) {
 		return errors.New("socket closed meanwhile")
@@ -156,8 +139,6 @@ func shutdownSocket(owners map[uint32][2]int, inode uint32) error {
 	return nil
 }
 
-// destroySocket destroys a TCP socket with SOCK_DESTROY, in the current
-// network namespace. The netlink library's SocketDestroy handles IPv4 only.
 func destroySocket(fam uint8, id netlink.SocketID) error {
 	req := nl.NewNetlinkRequest(nl.SOCK_DESTROY, unix.NLM_F_ACK)
 	req.AddData(&diagReq{fam: fam, id: id})
@@ -165,7 +146,6 @@ func destroySocket(fam uint8, id netlink.SocketID) error {
 	return err
 }
 
-// diagReq is struct inet_diag_req_v2 identifying one socket.
 type diagReq struct {
 	fam uint8
 	id  netlink.SocketID
@@ -176,7 +156,7 @@ func (r *diagReq) Len() int { return 56 }
 func (r *diagReq) Serialize() []byte {
 	b := make([]byte, 56)
 	b[0], b[1] = r.fam, unix.IPPROTO_TCP
-	binary.NativeEndian.PutUint32(b[4:], 0xfff) // all states
+	binary.NativeEndian.PutUint32(b[4:], 0xfff)
 	binary.BigEndian.PutUint16(b[8:], r.id.SourcePort)
 	binary.BigEndian.PutUint16(b[10:], r.id.DestinationPort)
 	src, dst := r.id.Source, r.id.Destination

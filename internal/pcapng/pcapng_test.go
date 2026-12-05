@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// unhex decodes hex with spaces, newlines and // comments, for readable
-// golden bytes.
 func unhex(t *testing.T, s string) []byte {
 	t.Helper()
 	var h strings.Builder
@@ -39,11 +37,11 @@ func TestSectionHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		0a0d0d0a 2c000000  // type, length 44
-		4d3c2b1a 0100 0000  // byte order, version 1.0
-		ffffffff ffffffff  // section length -1
-		0200 0600 6e6f64652061 0000  // shb_hardware "node a", padded
-		0000 0000  // opt_endofopt
+		0a0d0d0a 2c000000
+		4d3c2b1a 0100 0000
+		ffffffff ffffffff
+		0200 0600 6e6f64652061 0000
+		0000 0000
 		2c000000`))
 }
 
@@ -62,10 +60,10 @@ func TestInterface(t *testing.T) {
 		t.Fatalf("id %d, err %v", id, err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		01000000 28000000  // type, length 40
-		0100 0000 ffff0000  // LINKTYPE_ETHERNET, reserved, snaplen
-		0200 0400 65746830  // if_name "eth0", no padding needed
-		0900 0100 09 000000  // if_tsresol 9
+		01000000 28000000
+		0100 0000 ffff0000
+		0200 0400 65746830
+		0900 0100 09 000000
 		0000 0000
 		28000000`))
 	if id, _ := w.Interface(LinkTypeEthernet, 128); id != 1 {
@@ -75,7 +73,6 @@ func TestInterface(t *testing.T) {
 
 func TestPacket(t *testing.T) {
 	var buf bytes.Buffer
-	// 0x1_0000_0002 ns: above 2^32, so the high word is 1.
 	ts := time.Unix(0, 1<<32+2)
 	err := NewWriter(&buf).Packet(0, ts, []byte{1, 2, 3, 4, 5}, 60,
 		Uint32(EpbFlags, FlagInbound|RecvBroadcast))
@@ -83,12 +80,12 @@ func TestPacket(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		06000000 34000000  // type, length 52
-		00000000  // interface 0
-		01000000 02000000  // timestamp high, low
-		05000000 3c000000  // captured 5, original 60
-		0102030405 000000  // data, padded
-		0200 0400 0d000000  // epb_flags inbound|broadcast
+		06000000 34000000
+		00000000
+		01000000 02000000
+		05000000 3c000000
+		0102030405 000000
+		0200 0400 0d000000
 		0000 0000
 		34000000`))
 }
@@ -103,14 +100,14 @@ func TestStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		05000000 58000000  // type, length 88
-		00000000  // interface 0
-		02000000 03000000  // timestamp high, low
-		0200 0800 01000000 02000000  // isb_starttime high, low
-		0300 0800 02000000 03000000  // isb_endtime
-		0400 0800 0500000001000000  // isb_ifrecv, little-endian uint64
-		0700 0800 0700000000000000  // isb_osdrop
-		0100 0500 636f756e74 000000  // opt_comment "count", padded
+		05000000 58000000
+		00000000
+		02000000 03000000
+		0200 0800 01000000 02000000
+		0300 0800 02000000 03000000
+		0400 0800 0500000001000000
+		0700 0800 0700000000000000
+		0100 0500 636f756e74 000000
 		0000 0000
 		58000000`))
 }
@@ -120,19 +117,19 @@ func TestNames(t *testing.T) {
 	err := NewWriter(&buf).Names(
 		NameRecord{netip.MustParseAddr("10.244.1.5"), "a.demo.pod"},
 		NameRecord{netip.MustParseAddr("fd00::1"), "echo.demo.svc"},
-		NameRecord{netip.MustParseAddr("::ffff:10.0.0.1"), "x.y.pod"}, // as IPv4
+		NameRecord{netip.MustParseAddr("::ffff:10.0.0.1"), "x.y.pod"},
 		NameRecord{Name: "skipped"},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		04000000 58000000  // type, length 88
-		0100 0f00 0af40105 612e64656d6f2e706f6400 00  // ipv4 "a.demo.pod\0", padded
+		04000000 58000000
+		0100 0f00 0af40105 612e64656d6f2e706f6400 00
 		0200 1e00 fd000000000000000000000000000001
-		          6563686f2e64656d6f2e73766300 0000  // ipv6 "echo.demo.svc\0", padded
-		0100 0c00 0a000001 782e792e706f6400  // ipv4 "x.y.pod\0"
-		0000 0000  // nrb_record_end
+		          6563686f2e64656d6f2e73766300 0000
+		0100 0c00 0a000001 782e792e706f6400
+		0000 0000
 		58000000`))
 }
 
@@ -144,17 +141,17 @@ func TestNamesEmpty(t *testing.T) {
 
 func TestJournal(t *testing.T) {
 	var buf bytes.Buffer
-	err := NewWriter(&buf).Journal(time.UnixMicro(12).Add(999), // below 1 µs: cut
+	err := NewWriter(&buf).Journal(time.UnixMicro(12).Add(999),
 		Field{"MESSAGE", "hi"}, Field{"X", "a\nb"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		09000000 40000000  // type 9, length 64
-		5f5f5245414c54494d455f54494d455354414d503d31320a  // __REALTIME_TIMESTAMP=12\n
-		4d4553534147453d68690a  // MESSAGE=hi\n
-		580a 0300000000000000 610a620a  // X\n, length 3, a\nb\n: binary form
-		000000  // padding
+		09000000 40000000
+		5f5f5245414c54494d455f54494d455354414d503d31320a
+		4d4553534147453d68690a
+		580a 0300000000000000 610a620a
+		000000
 		40000000`))
 }
 
@@ -164,10 +161,10 @@ func TestSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, buf.Bytes(), unhex(t, `
-		0a000000 28000000  // type 10, length 40
-		4b534c54 12000000  // TLSK, 18 bytes
-		434c49454e545f52414e444f4d206120620a  // CLIENT_RANDOM a b\n
-		0000  // padding
+		0a000000 28000000
+		4b534c54 12000000
+		434c49454e545f52414e444f4d206120620a
+		0000
 		28000000`))
 }
 
@@ -187,15 +184,12 @@ func TestOptionPadding(t *testing.T) {
 	}
 }
 
-// block is a block read back by readBlocks.
 type block struct {
 	typ  uint32
-	body []byte // after the type and length, up to the options
+	body []byte
 	opts []Option
 }
 
-// readBlocks is a minimal little-endian pcapng reader for the block types
-// the writer knows: it splits each into its fixed part and its options.
 func readBlocks(t *testing.T, b []byte) []block {
 	t.Helper()
 	var blocks []block
@@ -290,7 +284,6 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-// writes counts Write calls.
 type writes struct{ n int }
 
 func (w *writes) Write(b []byte) (int, error) { w.n++; return len(b), nil }

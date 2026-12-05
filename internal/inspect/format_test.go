@@ -23,7 +23,7 @@ func TestEpbFlags(t *testing.T) {
 		{unix.PACKET_BROADCAST, 1 | 3<<2},
 		{unix.PACKET_MULTICAST, 1 | 2<<2},
 		{unix.PACKET_OTHERHOST, 1 | 4<<2},
-		{unix.PACKET_OUTGOING, 2}, // reception type not specified
+		{unix.PACKET_OUTGOING, 2},
 		{99, 1},
 	} {
 		if got := epbFlags(tc.pkttype); got != tc.want {
@@ -33,8 +33,6 @@ func TestEpbFlags(t *testing.T) {
 }
 
 func TestWithVLAN(t *testing.T) {
-	// frame returns a read buffer with a 16-byte frame at vlanRoom: MACs
-	// 0x01.. and 0x02.., ethertype IPv4, two payload bytes.
 	frame := func() []byte {
 		buf := make([]byte, vlanRoom+16)
 		f := buf[vlanRoom:]
@@ -47,7 +45,7 @@ func TestWithVLAN(t *testing.T) {
 	tagged := func(tpid uint16) []byte {
 		b := append(bytes.Repeat([]byte{1}, 6), bytes.Repeat([]byte{2}, 6)...)
 		b = binary.BigEndian.AppendUint16(b, tpid)
-		b = binary.BigEndian.AppendUint16(b, 0x0064) // TCI: VLAN 100
+		b = binary.BigEndian.AppendUint16(b, 0x0064)
 		return append(b, 0x08, 0x00, 0xaa, 0xbb)
 	}
 	untagged := frame()[vlanRoom:]
@@ -75,7 +73,6 @@ func TestWithVLAN(t *testing.T) {
 			t.Errorf("%s: % x (orig %d), want % x (orig %d)", tc.name, got, orig, tc.want, tc.orig)
 		}
 	}
-	// Too short to hold the MAC addresses: left alone.
 	buf := frame()
 	got, orig := withVLAN(buf, 10, 10, &unix.TpacketAuxdata{Status: unix.TP_STATUS_VLAN_VALID})
 	if len(got) != 10 || orig != 10 {
@@ -83,7 +80,6 @@ func TestWithVLAN(t *testing.T) {
 	}
 }
 
-// cmsg builds one control message.
 func cmsg(level, typ int32, data []byte) []byte {
 	b := make([]byte, unix.CmsgSpace(len(data)))
 	h := (*unix.Cmsghdr)(unsafe.Pointer(&b[0]))
@@ -94,7 +90,7 @@ func cmsg(level, typ int32, data []byte) []byte {
 }
 
 func TestParseControl(t *testing.T) {
-	want := time.Unix(1<<32, 123456789) // seconds above 32 bits
+	want := time.Unix(1<<32, 123456789)
 	tsp := unix.NsecToTimespec(want.UnixNano())
 	aux := unix.TpacketAuxdata{Status: unix.TP_STATUS_VLAN_VALID, Vlan_tci: 7}
 	oob := append(
@@ -138,8 +134,6 @@ func TestFilterExpr(t *testing.T) {
 	}
 }
 
-// TestEncoders writes one packet in both formats and checks the framing:
-// pcapng has the pod's own name after the IDB.
 func TestEncoders(t *testing.T) {
 	pod := &pods.Pod{Namespace: "demo", Name: "server", IPs: []string{"10.244.1.5"}, HostVeth: "veth1"}
 	_, a4, _ := net.ParseCIDR("10.244.1.5/24")
@@ -199,7 +193,7 @@ func TestEncoders(t *testing.T) {
 	if binary.LittleEndian.Uint32(epb) != 6 || !bytes.Contains(epb, opt) {
 		t.Errorf("pcapng: EPB % x", epb)
 	}
-	dropOpt := []byte{4, 0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0} // epb_dropcount 3
+	dropOpt := []byte{4, 0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0}
 	if !bytes.Contains(epb[:binary.LittleEndian.Uint32(epb[4:])], dropOpt) {
 		t.Errorf("pcapng: no epb_dropcount in EPB % x", epb)
 	}

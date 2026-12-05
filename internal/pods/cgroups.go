@@ -14,32 +14,22 @@ import (
 	"time"
 )
 
-// CgroupNames names a pod's containers by cgroup v2 ID, the inode of the
-// cgroup's directory (bpf_get_current_cgroup_id). The containers' cgroups
-// are under the pod's cgroup, the parent of the sandbox's, with the
-// container ID in their path. The directories are read at the first lookup
-// and again on a miss, at most every cgroupRefresh; IDs once read stay known
-// after the container is gone. Not safe for concurrent use.
 type CgroupNames struct {
-	pid        int // the sandbox process
+	pid        int
 	containers func() ContainerSet
 	names      map[uint64]string
-	readAt     time.Time // zero: never
+	readAt     time.Time
 }
 
 const (
 	cgroupRefresh = time.Second
-	maxCgroupDirs = 1024 // bounds one walk of the pod's cgroups
+	maxCgroupDirs = 1024
 )
 
-// NewCgroupNames names the containers of the pod whose sandbox process is
-// pid. containers returns their IDs and names.
 func NewCgroupNames(pid int, containers func() ContainerSet) *CgroupNames {
 	return &CgroupNames{pid: pid, containers: containers, names: map[uint64]string{}}
 }
 
-// Name returns the name of the pod's container in cgroup id, or "" if
-// unknown.
 func (c *CgroupNames) Name(id uint64) string {
 	if name, ok := c.names[id]; ok || time.Since(c.readAt) < cgroupRefresh {
 		return name
@@ -51,8 +41,6 @@ func (c *CgroupNames) Name(id uint64) string {
 	return c.names[id]
 }
 
-// read adds the pod's cgroups to names. teletap must see the node's cgroup
-// tree (the node's cgroup namespace).
 func (c *CgroupNames) read() error {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", c.pid))
 	if err != nil {
@@ -85,10 +73,6 @@ func (c *CgroupNames) read() error {
 	})
 }
 
-// podCgroup returns the pod's cgroup v2 path, the parent of the sandbox's,
-// from /proc/<pid>/cgroup. It refuses paths outside our cgroup namespace and
-// parents that don't look like a pod's (kubepods-...-pod<uid>.slice,
-// /kubepods/.../pod<uid>), so the walk stays within the pod.
 func podCgroup(cgroupFile string) (string, error) {
 	rel := ""
 	for line := range strings.Lines(cgroupFile) {

@@ -20,14 +20,8 @@ import (
 	"teletap/internal/pods"
 )
 
-// Redirect faults are cgroup connect4/connect6 programs (connect.c) on the
-// pod's cgroup: they rewrite the destination of the pod's TCP connect()
-// calls, so they act on new connections of all containers in the pod. Each
-// pod gets its own program instance with its redirect faults as rules; a
-// change loads a new instance and swaps it into the cgroup links.
-const maxRedirects = 16 // MAX_RULES in connect.c
+const maxRedirects = 16
 
-// redirEntry is one redirect fault on one pod, in fault order.
 type redirEntry struct {
 	Fault  string
 	Match  pods.Match
@@ -39,17 +33,15 @@ func (e redirEntry) key() string {
 	return fmt.Sprintf("%s|%s|%d|%v|%d", e.Fault, e.Match.String(), e.Pct, e.Target.IPs, e.Target.Port)
 }
 
-// redirPod is the redirect program instance on one pod's cgroup.
 type redirPod struct {
-	pid       int // sandbox (pause) process, node PID namespace
+	pid       int
 	pod       string
 	objs      *connectObjects
 	links     []link.Link
 	installed []redirEntry
-	totals    map[string][2]uint64 // counters of replaced instances, per fault
+	totals    map[string][2]uint64
 }
 
-// apply makes the pod's cgroup carry exactly the given redirects.
 func (r *redirPod) apply(want []redirEntry) error {
 	if slices.EqualFunc(want, r.installed, func(a, b redirEntry) bool { return a.key() == b.key() }) {
 		return nil
@@ -117,8 +109,6 @@ func (r *redirPod) close() {
 	r.links, r.objs, r.installed = nil, nil, nil
 }
 
-// counts returns per installed fault the connects to its peers and ports,
-// and the connections redirected.
 func (r *redirPod) counts() map[string][2]uint64 {
 	out := map[string][2]uint64{}
 	for f, t := range r.totals {
@@ -137,12 +127,11 @@ func (r *redirPod) counts() map[string][2]uint64 {
 	return out
 }
 
-// saveTotals keeps the counters of the current instance before it is replaced.
 func (r *redirPod) saveTotals() {
 	r.totals = r.counts()
 	for f := range r.totals {
 		if !slices.ContainsFunc(r.installed, func(e redirEntry) bool { return e.Fault == f }) {
-			delete(r.totals, f) // fault no longer on this pod
+			delete(r.totals, f)
 		}
 	}
 }
@@ -177,7 +166,7 @@ func fillRules(objs *connectObjects, want []redirEntry) error {
 			ones, _ := n.Mask.Size()
 			key := connectPeerKey{Rule: uint32(i)}
 			if v4 := n.IP.To4(); v4 != nil && len(n.Mask) == 4 {
-				copy(key.Addr[:], net.IPv4(v4[0], v4[1], v4[2], v4[3]).To16()) // ::ffff:a.b.c.d
+				copy(key.Addr[:], net.IPv4(v4[0], v4[1], v4[2], v4[3]).To16())
 				key.Prefixlen = 32 + 96 + uint32(ones)
 			} else {
 				copy(key.Addr[:], n.IP.To16())
@@ -203,14 +192,8 @@ func b2u(b bool) uint32 {
 	return 0
 }
 
-// nodeCgroupRoot is the node's cgroup2 mount, seen through the node's init
-// process (teletap runs with hostPID).
 const nodeCgroupRoot = "/proc/1/root/sys/fs/cgroup"
 
-// podCgroup returns the path of the cgroup of the pod whose sandbox runs as
-// pid: the parent of the sandbox container's cgroup. /proc/<pid>/cgroup
-// shows paths relative to the reader's cgroup namespace, so it is read from
-// the node's.
 func podCgroup(pid int) (string, error) {
 	data, err := readInNodeCgroupNS(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
@@ -255,7 +238,6 @@ func readInNodeCgroupNS(file string) ([]byte, error) {
 	}
 	data, rerr := os.ReadFile(file)
 	if err := unix.Setns(self, unix.CLONE_NEWCGROUP); err != nil {
-		// Keep the thread locked: the runtime discards it.
 		return nil, errors.Join(rerr, fmt.Errorf("restore cgroup namespace: %w", err))
 	}
 	runtime.UnlockOSThread()

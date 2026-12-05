@@ -11,38 +11,27 @@ import (
 	"teletap/internal/pods"
 )
 
-// ConntrackRow is one connection tracking entry of the node, where kube-proxy
-// translates Service addresses.
 type ConntrackRow struct {
-	Pods     []string      `json:"pods"` // local pods taking part
+	Pods     []string      `json:"pods"`
 	Proto    string        `json:"proto"`
 	State    string        `json:"state,omitempty"`
-	Original netinfo.Flow  `json:"original"`       // as sent by the initiator
-	Reply    netinfo.Flow  `json:"reply"`          // as the answers are sent
-	DNAT     *netinfo.Addr `json:"dnat,omitempty"` // the destination was translated to this
-	SNAT     *netinfo.Addr `json:"snat,omitempty"` // the source was translated to this
+	Original netinfo.Flow  `json:"original"`
+	Reply    netinfo.Flow  `json:"reply"`
+	DNAT     *netinfo.Addr `json:"dnat,omitempty"`
+	SNAT     *netinfo.Addr `json:"snat,omitempty"`
 	TimeoutS uint32        `json:"timeout_s"`
-	Packets  Directions    `json:"packets"` // needs nf_conntrack_acct
+	Packets  Directions    `json:"packets"`
 	Bytes    Directions    `json:"bytes"`
 }
 
-// Directions are counters of both directions of a connection.
 type Directions struct {
 	Original uint64 `json:"original"`
 	Reply    uint64 `json:"reply"`
 }
 
-// Conntrack TCP states as in include/uapi/linux/netfilter/nf_conntrack_tcp.h.
 var conntrackTCPStates = []string{"NONE", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT",
 	"CLOSE_WAIT", "LAST_ACK", "TIME_WAIT", "CLOSE", "SYN_SENT2"}
 
-// Conntrack lists the node's conntrack entries, or deletes them if del is
-// set. Deleting makes the next packets of a connection go through load
-// balancing again, or fail if the connection was established through a NAT
-// that no longer exists.
-//
-// Entries are labelled with the pods among ps taking part. If onlyPods, other
-// entries are skipped. mt filters by address (any of the four) and port.
 func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]ConntrackRow, error) {
 	podByIP := map[netip.Addr]string{}
 	for _, p := range ps {
@@ -52,7 +41,7 @@ func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]Conntr
 			}
 		}
 	}
-	c, err := conntrack.Dial(nil) // node netns: we run with hostNetwork
+	c, err := conntrack.Dial(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +79,7 @@ func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]Conntr
 		}
 		if del {
 			if err := c.Delete(f); err != nil {
-				continue // already gone
+				continue
 			}
 		}
 		rows = append(rows, conntrackRow(f, involved))
@@ -121,8 +110,6 @@ func conntrackRow(f conntrack.Flow, pods []string) ConntrackRow {
 	if f.ProtoInfo.TCP != nil && int(f.ProtoInfo.TCP.State) < len(conntrackTCPStates) {
 		row.State = conntrackTCPStates[f.ProtoInfo.TCP.State]
 	}
-	// The reply comes from where the original was really sent to, and goes
-	// to where it really came from.
 	if row.Original.Dst != row.Reply.Src {
 		a := row.Reply.Src
 		row.DNAT = &a

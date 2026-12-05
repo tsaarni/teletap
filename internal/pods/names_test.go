@@ -19,8 +19,6 @@ var (
 	ipExt = netip.MustParseAddr("1.1.1.1")
 )
 
-// fakeNames is a Resolver whose names come from load, counting the lists,
-// with a clock set by the test.
 type fakeNames struct {
 	r     *Resolver
 	loads atomic.Int32
@@ -47,32 +45,28 @@ func (f *fakeNames) check(t *testing.T, ip netip.Addr, wantName string, wantLoad
 	}
 }
 
-// TestNameOfRefresh: the first lookup lists the names; hits don't list
-// again; misses list again at most once every 30 s.
 func TestNameOfRefresh(t *testing.T) {
 	f := newFakeNames(func(n int32) (map[netip.Addr]string, error) {
 		m := map[netip.Addr]string{ipA: "a.demo.pod", ipSvc: "kube-dns.kube-system.svc"}
 		if n >= 2 {
-			m[netip.MustParseAddr("10.244.1.6")] = "b.demo.pod" // a new pod
+			m[netip.MustParseAddr("10.244.1.6")] = "b.demo.pod"
 		}
 		return m, nil
 	})
 	f.check(t, ipA, "a.demo.pod", 1)
-	f.check(t, netip.MustParseAddr("::ffff:10.244.1.5"), "a.demo.pod", 1) // IPv4-mapped
+	f.check(t, netip.MustParseAddr("::ffff:10.244.1.5"), "a.demo.pod", 1)
 	f.check(t, ipSvc, "kube-dns.kube-system.svc", 1)
-	f.check(t, ipExt, "", 1) // just listed
+	f.check(t, ipExt, "", 1)
 	f.now = f.now.Add(29 * time.Second)
 	f.check(t, ipExt, "", 1)
-	f.check(t, netip.MustParseAddr("10.244.1.6"), "", 1) // not yet
+	f.check(t, netip.MustParseAddr("10.244.1.6"), "", 1)
 	f.now = f.now.Add(time.Second)
-	f.check(t, ipExt, "", 2) // 30 s: listed again, still a miss
+	f.check(t, ipExt, "", 2)
 	f.check(t, netip.MustParseAddr("10.244.1.6"), "b.demo.pod", 2)
 	f.check(t, ipExt, "", 2)
 	f.check(t, ipA, "a.demo.pod", 2)
 }
 
-// TestNameOfError: a failed list keeps the old names and counts against the
-// rate limit.
 func TestNameOfError(t *testing.T) {
 	f := newFakeNames(func(n int32) (map[netip.Addr]string, error) {
 		if n == 2 {
@@ -82,13 +76,11 @@ func TestNameOfError(t *testing.T) {
 	})
 	f.check(t, ipA, "a.demo.pod", 1)
 	f.now = f.now.Add(time.Minute)
-	f.check(t, ipExt, "", 2) // fails
+	f.check(t, ipExt, "", 2)
 	f.check(t, ipA, "a.demo.pod", 2)
 	f.check(t, ipExt, "", 2)
 }
 
-// TestNameOfConcurrent: callers missing during a refresh wait for it instead
-// of listing again; hits don't wait.
 func TestNameOfConcurrent(t *testing.T) {
 	release := make(chan struct{})
 	f := newFakeNames(func(n int32) (map[netip.Addr]string, error) {
@@ -98,7 +90,7 @@ func TestNameOfConcurrent(t *testing.T) {
 		return map[netip.Addr]string{ipA: "a.demo.pod", ipSvc: "x.y.svc"}, nil
 	})
 	f.check(t, ipA, "a.demo.pod", 1)
-	f.now = f.now.Add(time.Minute) // set before the goroutines: no race on f.now
+	f.now = f.now.Add(time.Minute)
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
@@ -110,7 +102,7 @@ func TestNameOfConcurrent(t *testing.T) {
 	for f.loads.Load() < 2 {
 		time.Sleep(time.Millisecond)
 	}
-	f.check(t, ipA, "a.demo.pod", 2) // a hit during the refresh
+	f.check(t, ipA, "a.demo.pod", 2)
 	close(release)
 	wg.Wait()
 	if n := f.loads.Load(); n != 2 {
@@ -122,13 +114,13 @@ func TestNameMap(t *testing.T) {
 	ps := []*Pod{
 		{Namespace: "demo", Name: "a", IPs: []string{"10.244.1.5", "fd00::5"}},
 		{Namespace: "kube-system", Name: "kube-proxy-x", IPs: []string{"172.18.0.2"}, HostNetwork: true},
-		{Namespace: "demo", Name: "web.v1", IPs: []string{"10.244.1.7"}}, // dots in pod names are fine
+		{Namespace: "demo", Name: "web.v1", IPs: []string{"10.244.1.7"}},
 	}
 	svcs := []Service{{Namespace: "demo", Name: "echo", ClusterIPs: []string{"10.96.1.1", "fd00:96::1"},
 		Endpoints: []string{"10.244.1.5"}}}
 	got := nameMap(ps, svcs)
 	want := map[string]string{
-		"10.244.1.5": "a.demo.pod", // an endpoint: the pod's name
+		"10.244.1.5": "a.demo.pod",
 		"fd00::5":    "a.demo.pod",
 		"10.244.1.7": "web.v1.demo.pod",
 		"10.96.1.1":  "echo.demo.svc",
@@ -165,7 +157,6 @@ func TestKubePodAddrs(t *testing.T) {
 	}
 }
 
-// TestNameOfNoKube: without the Kubernetes API, local pods from NRI.
 func TestNameOfNoKube(t *testing.T) {
 	r := NewResolver("node", nil)
 	r.SetNRI(&NRI{synced: true, pods: map[string]*Pod{

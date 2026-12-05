@@ -12,39 +12,21 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Names for IPs, as recorded in captures: pods <pod>.<namespace>.pod,
-// Services <svc>.<namespace>.svc. Valid host names that don't collide with
-// cluster DNS (.cluster.local).
-
 const (
-	// nameRefresh is how often the names may be listed again on a miss.
-	// Misses count too: external and node IPs never resolve.
 	nameRefresh = 30 * time.Second
-	// nameTimeout bounds a refresh, which callers may wait for.
 	nameTimeout = 5 * time.Second
 )
 
-// nameCache maps IPs to names, refreshed lazily on a miss at most once every
-// nameRefresh. The zero value is ready to use.
 type nameCache struct {
-	// load lists the names; nil: the Resolver's loadNames. now is the clock;
-	// nil: time.Now. Both for tests.
 	load func(context.Context) (map[netip.Addr]string, error)
 	now  func() time.Time
 
 	mu      sync.Mutex
-	names   map[netip.Addr]string // replaced as a whole on refresh, never modified
-	last    time.Time             // when the last refresh started; zero: never
-	pending chan struct{}         // closed when the refresh in progress ends; nil: none
+	names   map[netip.Addr]string
+	last    time.Time
+	pending chan struct{}
 }
 
-// NameOf returns the name of a pod or Service IP: <pod>.<namespace>.pod or
-// <svc>.<namespace>.svc (ClusterIPs). Endpoint IPs of Services are pod IPs
-// and get the pod's name. hostNetwork pods are left out: they share the
-// node's IP. Without the Kubernetes API, only local pods are known.
-//
-// On a miss the names are listed again, at most once every 30 s; the call
-// waits for that, at most 5 s. Hits only take a lock.
 func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	c := &r.names
 	ip = ip.Unmap()
@@ -56,11 +38,11 @@ func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	if c.pending == nil && (c.last.IsZero() || c.clock().Sub(c.last) >= nameRefresh) {
 		c.last, c.pending = c.clock(), make(chan struct{})
 		c.mu.Unlock()
-		r.refreshNames() // without the lock: hits go on meanwhile
+		r.refreshNames()
 		c.mu.Lock()
 	} else if wait := c.pending; wait != nil {
 		c.mu.Unlock()
-		<-wait // another caller's refresh, bounded by its timeout
+		<-wait
 		c.mu.Lock()
 	}
 	name, ok := c.names[ip]
@@ -68,8 +50,6 @@ func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	return name, ok
 }
 
-// IsClusterIP tells whether ip is a Service ClusterIP, by its name (see
-// NameOf, which it may wait for).
 func (r *Resolver) IsClusterIP(ip netip.Addr) bool {
 	name, ok := r.NameOf(ip)
 	return ok && strings.HasSuffix(name, ".svc")
@@ -82,8 +62,6 @@ func (c *nameCache) clock() time.Time {
 	return time.Now()
 }
 
-// refreshNames lists the names and ends the pending refresh. On an error the
-// old names stay.
 func (r *Resolver) refreshNames() {
 	c := &r.names
 	load := c.load
@@ -108,8 +86,6 @@ func (r *Resolver) refreshNames() {
 	c.mu.Unlock()
 }
 
-// loadNames lists all pods and Services, or without the Kubernetes API the
-// local pods.
 func (r *Resolver) loadNames(ctx context.Context) (map[netip.Addr]string, error) {
 	if r.kube == nil {
 		ps, err := r.List(ctx)
@@ -129,8 +105,6 @@ func (r *Resolver) loadNames(ctx context.Context) (map[netip.Addr]string, error)
 	return nameMap(ps, svcs), nil
 }
 
-// nameMap maps the IPs of pods (except hostNetwork ones) and the ClusterIPs
-// of Services to names.
 func nameMap(ps []*Pod, svcs []Service) map[netip.Addr]string {
 	names := map[netip.Addr]string{}
 	add := func(ip, name string) {
@@ -154,12 +128,8 @@ func nameMap(ps []*Pod, svcs []Service) map[netip.Addr]string {
 	return names
 }
 
-// PodName is a pod's name for its IPs: <pod>.<namespace>.pod.
 func PodName(namespace, name string) string { return name + "." + namespace + ".pod" }
 
-// listPods lists the pods of all namespaces that have or may get IPs (not
-// finished ones, whose IPs may be reused), with their IPs only. It is served
-// from the API server's cache (resourceVersion 0).
 func (k *KubeClient) listPods(ctx context.Context) ([]*Pod, error) {
 	list, err := k.cs.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
@@ -174,7 +144,6 @@ func (k *KubeClient) listPods(ctx context.Context) ([]*Pod, error) {
 	return out, nil
 }
 
-// kubePodAddrs is a pod's name and IPs, or nil for a finished pod.
 func kubePodAddrs(p *corev1.Pod) *Pod {
 	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 		return nil

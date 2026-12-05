@@ -1,13 +1,3 @@
-// teletap runs as a privileged daemon on each Kubernetes node. It injects
-// network faults into local pods and inspects their traffic, serving a REST API
-// on the node's loopback interface (reached via kubectl port-forward).
-//
-// Configuration (environment):
-//
-//	TELETAP_LISTEN      listen address (default 127.0.0.1:9050)
-//	TELETAP_NRI_SOCKET  NRI socket (default /var/run/nri/nri.sock)
-//	TELETAP_LOG_LEVEL   debug, info, warn, error (default info)
-//	NODE_NAME           node name reported in responses (default hostname)
 package main
 
 import (
@@ -80,9 +70,6 @@ func main() {
 
 	go s.Faults.Run(2 * time.Second)
 
-	// Requests' contexts are cancelled with errShutdown first, so streams
-	// end with their final records (a pcapng's final statistics say "server
-	// shutdown"). Faults are removed after that, so captures still see them.
 	base, cancelBase := context.WithCancelCause(context.Background())
 	srv := &http.Server{
 		Addr: listen, Handler: s.Handler(),
@@ -96,7 +83,7 @@ func main() {
 		slog.Info("shutting down, removing faults")
 		cancelBase(errShutdown)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		srv.Shutdown(ctx) // waits for streams to finish, up to the timeout
+		srv.Shutdown(ctx)
 		cancel()
 		srv.Close()
 		s.Faults.Shutdown()

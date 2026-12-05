@@ -15,30 +15,26 @@ import (
 	"teletap/internal/pcapng"
 )
 
-// Annotator adds context to a pcapng capture. Nil fields are unused. They are
-// called from the writer goroutine, except Events, which runs in its own.
 type Annotator struct {
-	Start   func() []string                              // SHB comments
-	Flow    func(f Flow) (comments []string, retry bool) // first packet of a new TCP/UDP flow; retry: call once more on the flow's next packet
-	Name    func(netip.Addr) (string, bool)              // NRB, once per new address
-	Secrets func(f Flow, payload []byte) []byte          // each TCP packet with payload: TLS key log lines to write (DSB) before it
-	Events  func(ctx context.Context, out chan<- Note)   // journal entries, until ctx is done
-	End     func() []string                              // final ISB comments
-	Close   func()                                       // after Events returned; also on early failure
+	Start   func() []string
+	Flow    func(f Flow) (comments []string, retry bool)
+	Name    func(netip.Addr) (string, bool)
+	Secrets func(f Flow, payload []byte) []byte
+	Events  func(ctx context.Context, out chan<- Note)
+	End     func() []string
+	Close   func()
 }
 
-// Flow is a TCP or UDP packet's flow, in the packet's direction.
 type Flow struct {
 	Proto    uint8
 	Src, Dst netip.AddrPort
-	Out      bool // sent by the pod (PACKET_OUTGOING)
+	Out      bool
 }
 
-// Process is the owner of a socket.
 type Process struct {
-	PID       int // in teletap's PID namespace (the node's, with hostPID)
+	PID       int
 	Comm      string
-	Container string // "" if unknown
+	Container string
 }
 
 func (p Process) String() string {
@@ -50,16 +46,11 @@ func (p Process) String() string {
 }
 
 const (
-	// maxAddrs and maxFlows bound the addresses and flows a capture
-	// remembers. Further new ones get no names or comments.
-	maxAddrs = 1 << 16
-	maxFlows = 1 << 16
-	// natTimeout bounds a conntrack query. After a timeout the capture makes
-	// no more NAT lookups.
+	maxAddrs   = 1 << 16
+	maxFlows   = 1 << 16
 	natTimeout = 250 * time.Millisecond
 )
 
-// flowKey is a flow, the same for both directions: a <= b.
 type flowKey struct {
 	proto uint8
 	a, b  netip.AddrPort
@@ -72,22 +63,18 @@ func newFlowKey(proto uint8, src, dst netip.AddrPort) flowKey {
 	return flowKey{proto, src, dst}
 }
 
-// tracker follows a capture's addresses and flows for the annotators: names
-// for new addresses, comments for new flows, secrets for TCP payloads. Only
-// the writer uses it.
 type tracker struct {
 	names   []func(netip.Addr) (string, bool)
-	flow    []func(Flow) ([]string, bool) // at most 64: one bit each in flows
+	flow    []func(Flow) ([]string, bool)
 	secrets []func(Flow, []byte) []byte
-	addrs   map[netip.Addr]bool // looked up (found or not), and the pod's own
-	flows   map[flowKey]uint64  // per flow, bit i: flow[i] is due a retry
+	addrs   map[netip.Addr]bool
+	flows   map[flowKey]uint64
 }
 
-// annotations are what the tracker adds around a packet.
 type annotations struct {
-	names    []pcapng.NameRecord // NRB before it
-	secrets  []byte              // TLS key log DSB before it
-	comments []string            // its comments
+	names    []pcapng.NameRecord
+	secrets  []byte
+	comments []string
 }
 
 func newTracker(as []Annotator, own []netip.Addr) *tracker {
@@ -109,11 +96,6 @@ func newTracker(as []Annotator, own []netip.Addr) *tracker {
 	return t
 }
 
-// packet returns p's annotations: the names of its addresses new to the
-// capture (outer source and destination); its comments: the Flow annotators'
-// on the first packet of a TCP or UDP flow, and on the next one for those due
-// a retry; and the Secrets annotators' secrets for a TCP payload. Non-first
-// IPv4 fragments have no ports, comments or secrets.
 func (t *tracker) packet(p *packet) annotations {
 	var a annotations
 	v6, ip, ok := ipPacket(p.data)
@@ -150,16 +132,13 @@ func (t *tracker) packet(p *packet) annotations {
 	return a
 }
 
-// tcpPayload returns the payload of the TCP segment l4 in IP packet ip, as
-// captured: without Ethernet padding, as far as the IP length tells (0 in
-// GSO frames over 64 KB).
 func tcpPayload(v6 bool, ip, l4 []byte) []byte {
 	if len(l4) < 20 {
 		return nil
 	}
-	end := int(binary.BigEndian.Uint16(ip[2:])) // IPv4 total length
+	end := int(binary.BigEndian.Uint16(ip[2:]))
 	if v6 {
-		end = 40 + int(binary.BigEndian.Uint16(ip[4:])) // IPv6 header + payload length
+		end = 40 + int(binary.BigEndian.Uint16(ip[4:]))
 	}
 	hdr := len(ip) - len(l4)
 	if end > hdr && end < len(ip) {
@@ -172,15 +151,13 @@ func tcpPayload(v6 bool, ip, l4 []byte) []byte {
 	return l4[off:]
 }
 
-// name appends the name of a, if new and found, to recs. Each address is
-// looked up once; the first Name annotator to know it names it.
 func (t *tracker) name(a netip.Addr, recs []pcapng.NameRecord) []pcapng.NameRecord {
 	if len(t.names) == 0 || t.addrs[a] || len(t.addrs) >= maxAddrs {
 		return recs
 	}
 	t.addrs[a] = true
 	if a.IsUnspecified() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLoopback() {
-		return recs // never a pod or Service
+		return recs
 	}
 	for _, lookup := range t.names {
 		if name, ok := lookup(a); ok {
@@ -190,8 +167,6 @@ func (t *tracker) name(a netip.Addr, recs []pcapng.NameRecord) []pcapng.NameReco
 	return recs
 }
 
-// comments calls the Flow annotators for a new flow, or those due a retry for
-// a known one, and returns their comments in annotator order.
 func (t *tracker) comments(f Flow) []string {
 	if len(t.flow) == 0 {
 		return nil
@@ -217,32 +192,22 @@ func (t *tracker) comments(f Flow) []string {
 	return out
 }
 
-// natNote tells about the NAT comments.
 const natNote = "The first packet of each TCP or UDP flow seen in the capture with a Service " +
 	"ClusterIP end may have a comment with the Service DNAT from conntrack (on the flow's " +
 	"second packet if the first was captured before kube-proxy's NAT entry existed; " +
 	"Wireshark display filter: frame.comment)."
 
-// NAT annotates flows with a Service ClusterIP end (isClusterIP) with the NAT
-// kube-proxy applied, from the node's conntrack table, e.g. "Service DNAT:
-// echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080"; nameOf names the
-// addresses. The
-// outbound SYN is captured on the pod's eth0 before it reaches the host
-// netns, where the NAT entry is created, so a miss is retried once on the
-// flow's next packet.
 func NAT(isClusterIP func(netip.Addr) bool, nameOf func(netip.Addr) (string, bool)) Annotator {
 	return newNAT(&conntrackNAT{}, isClusterIP, nameOf)
 }
 
 func newNAT(nat natTable, isClusterIP func(netip.Addr) bool, nameOf func(netip.Addr) (string, bool)) Annotator {
-	// "name ip:port", or "ip:port" without a name.
 	addrName := func(a netip.AddrPort) string {
 		if name, ok := nameOf(a.Addr()); ok {
 			return name + " " + a.String()
 		}
 		return a.String()
 	}
-	// A Service is "name:port": its ClusterIP is in the packet.
 	svcName := func(a netip.AddrPort) string {
 		if name, ok := nameOf(a.Addr()); ok {
 			return fmt.Sprintf("%s:%d", name, a.Port())
@@ -252,9 +217,6 @@ func newNAT(nat natTable, isClusterIP func(netip.Addr) bool, nameOf func(netip.A
 	return Annotator{
 		Start: func() []string { return []string{natNote} },
 		Flow: func(f Flow) ([]string, bool) {
-			// The connection goes to the ClusterIP. A packet from it
-			// (capture started mid-connection, or the retry on a reply)
-			// is a reply.
 			src, dst := f.Src, f.Dst
 			switch {
 			case isClusterIP(f.Dst.Addr()):
@@ -280,18 +242,11 @@ func newNAT(nat natTable, isClusterIP func(netip.Addr) bool, nameOf func(netip.A
 	}
 }
 
-// natTable looks up connection tracking entries; a fake in tests.
 type natTable interface {
-	// get returns the reply tuple of the entry whose original direction is
-	// src -> dst: where the packets really go (replySrc) and where they
-	// really come from (replyDst). ok is false if there is no entry.
 	get(proto uint8, src, dst netip.AddrPort) (replySrc, replyDst netip.AddrPort, ok bool)
 	close()
 }
 
-// conntrackNAT queries the node's conntrack table (teletap runs with
-// hostNetwork) over one netlink connection, opened at the first query. A
-// failure to connect or a timeout turns NAT lookups off for the capture.
 type conntrackNAT struct {
 	c   *conntrack.Conn
 	off bool
@@ -311,7 +266,7 @@ func (n *conntrackNAT) get(proto uint8, src, dst netip.AddrPort) (netip.AddrPort
 		}
 		n.c = c
 	}
-	var q conntrack.Flow // the original tuple only: the kernel looks it up directly
+	var q conntrack.Flow
 	q.TupleOrig.IP.SourceAddress, q.TupleOrig.IP.DestinationAddress = src.Addr(), dst.Addr()
 	q.TupleOrig.Proto.Protocol = proto
 	q.TupleOrig.Proto.SourcePort, q.TupleOrig.Proto.DestinationPort = src.Port(), dst.Port()
@@ -340,7 +295,7 @@ func (n *conntrackNAT) get(proto uint8, src, dst netip.AddrPort) (netip.AddrPort
 			netip.AddrPortFrom(rp.IP.DestinationAddress.Unmap(), rp.Proto.DestinationPort), true
 	case <-timer.C:
 		slog.Warn("capture: conntrack query timed out, no more NAT comments")
-		n.close() // unblocks the query
+		n.close()
 		n.off = true
 		return none, none, false
 	}

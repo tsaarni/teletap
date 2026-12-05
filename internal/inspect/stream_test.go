@@ -20,18 +20,14 @@ import (
 	"teletap/internal/pods"
 )
 
-// fakeSource returns pkts in order, then, if loop is set, pkts again forever,
-// else read timeouts. before(i), if set, runs before packet i is returned.
-// Each socketStats call returns the packets read since the previous call and
-// the next of drops.
 type fakeSource struct {
 	pkts   [][]byte
 	loop   bool
 	before func(i int)
 	drops  []uint32
 	n      int
-	read0  int           // n at the last socketStats
-	done   chan struct{} // closed when pkts are used up (not looping)
+	read0  int
+	done   chan struct{}
 	once   sync.Once
 }
 
@@ -65,7 +61,6 @@ func (s *fakeSource) socketStats() (uint32, uint32, error) {
 	return p, d, nil
 }
 
-// frame is a TCP frame of size bytes between ports 1234 and port.
 func frame(port uint16, size int) []byte {
 	b := v4(ipv4(tcp, "10.0.0.1", "10.0.0.2", 0, ports(1234, port)))
 	return append(b, make([]byte, size-len(b))...)
@@ -77,17 +72,14 @@ func testCapture() *Capture {
 
 var port80 = func() *Filter { f, _ := NewFilter(pods.Match{Ports: []uint16{80}}, ""); return f }()
 
-// TestReadLoopDrops checks drop attribution: user drops (queue full) and
-// kernel drops go with the next queued packet; filtered-out packets are
-// neither counted nor queued.
 func TestReadLoopDrops(t *testing.T) {
-	q := newQueue(2000) // two 1000-byte packets
+	q := newQueue(2000)
 	src := &fakeSource{
 		pkts:  [][]byte{frame(80, 1000), frame(80, 1000), frame(22, 1000), frame(80, 1000), frame(80, 1000), frame(80, 1000)},
-		drops: []uint32{5}, // read after the first user drop
+		drops: []uint32{5},
 	}
 	src.before = func(i int) {
-		if i == 5 { // the writer catches up
+		if i == 5 {
 			for len(q.ch) > 0 {
 				p := <-q.ch
 				q.bytes.Add(-int64(len(p.data)))
@@ -122,11 +114,10 @@ func TestQueuePush(t *testing.T) {
 	}
 }
 
-// ngBlock is a pcapng block read back by readNg.
 type ngBlock struct {
 	typ  uint32
 	opts map[uint16][][]byte
-	body []byte // systemd journal entries only
+	body []byte
 }
 
 func (b ngBlock) u64(code uint16) uint64 {
@@ -158,7 +149,7 @@ func readNg(t *testing.T, b []byte) []ngBlock {
 			fixed = 20 + (int(binary.LittleEndian.Uint32(body[12:]))+3)/4*4
 		}
 		blk := ngBlock{typ: typ, opts: map[uint16][][]byte{}}
-		if typ == 9 || typ == 10 { // no options
+		if typ == 9 || typ == 10 {
 			blk.body, body = body, nil
 		}
 		for o := body[fixed:]; len(o) >= 4; {
@@ -175,7 +166,6 @@ func readNg(t *testing.T, b []byte) []ngBlock {
 	return blocks
 }
 
-// byType counts blocks by type.
 func byType(blocks []ngBlock, typ uint32) []ngBlock {
 	var out []ngBlock
 	for _, b := range blocks {
@@ -186,8 +176,6 @@ func byType(blocks []ngBlock, typ uint32) []ngBlock {
 	return out
 }
 
-// testWriter collects output. Writes after the first free ones wait for gate
-// (if set) and then fail with err (if set).
 type testWriter struct {
 	mu   sync.Mutex
 	buf  bytes.Buffer
@@ -236,7 +224,7 @@ func runStream(t *testing.T, ctx context.Context, src source, w *testWriter, o S
 func TestStreamCount(t *testing.T) {
 	src := &fakeSource{pkts: [][]byte{frame(80, 100), frame(22, 100)}, loop: true, drops: []uint32{2}}
 	tn := fast
-	tn.statsEvery = 0 // after every packet
+	tn.statsEvery = 0
 	blocks := runStream(t, context.Background(), src, &testWriter{}, StreamOptions{Count: 3}, tn)
 	epbs, isbs := byType(blocks, 6), byType(blocks, 5)
 	if len(epbs) != 3 || len(isbs) != 1 || blocks[len(blocks)-1].typ != 5 {
@@ -260,15 +248,13 @@ func TestStreamCount(t *testing.T) {
 	}
 }
 
-// TestStreamUserDrops stalls the client so the queue fills: the final
-// statistics account for every matched packet.
 func TestStreamUserDrops(t *testing.T) {
 	var pkts [][]byte
 	for range 20 {
 		pkts = append(pkts, frame(80, 1000))
 	}
 	src := &fakeSource{pkts: pkts, done: make(chan struct{})}
-	w := &testWriter{free: 2, gate: make(chan struct{})} // SHB and IDB pass
+	w := &testWriter{free: 2, gate: make(chan struct{})}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	go func() {
 		<-src.done
@@ -294,7 +280,6 @@ func TestStreamUserDrops(t *testing.T) {
 			drops += binary.LittleEndian.Uint64(v[0])
 		}
 	}
-	// Drops after the last queued packet have no packet to go with.
 	if drops > accept-deliv {
 		t.Errorf("epb_dropcount total %d > user drops %d", drops, accept-deliv)
 	}
@@ -323,8 +308,6 @@ func TestStreamDuration(t *testing.T) {
 	}
 }
 
-// TestStreamClientGone: a plain cancel (client disconnected) writes no final
-// statistics; a write error stops the reader, and both goroutines end.
 func TestStreamClientGone(t *testing.T) {
 	src := &fakeSource{pkts: [][]byte{frame(80, 100)}, done: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -358,21 +341,19 @@ func TestStreamPcap(t *testing.T) {
 	}
 }
 
-// TestStreamNames: the pod's own IPs are named after the IDB; a peer IP is
-// looked up once, at its first packet, and named before it if found.
 func TestStreamNames(t *testing.T) {
 	pkt := func(src, dst string) []byte { return v4(ipv4(tcp, src, dst, 0, ports(1234, 80))) }
 	src := &fakeSource{pkts: [][]byte{
 		pkt("10.0.0.1", "10.0.0.2"),
 		pkt("10.0.0.2", "10.0.0.1"),
-		pkt("10.0.0.1", "1.1.1.1"), // a miss
+		pkt("10.0.0.1", "1.1.1.1"),
 		pkt("1.1.1.1", "10.0.0.1"),
 		v6(ipv6(tcp, "fd00::1", "fd00::3", ports(1234, 80))),
 	}}
 	var lookups []string
 	names := map[string]string{"10.0.0.2": "b.demo.pod", "fd00::3": "echo.demo.svc"}
 	o := StreamOptions{Count: 5, Annotators: []Annotator{{Name: func(a netip.Addr) (string, bool) {
-		lookups = append(lookups, a.String()) // the writer only: no lock needed
+		lookups = append(lookups, a.String())
 		name, ok := names[a.String()]
 		return name, ok
 	}}}}
@@ -385,7 +366,7 @@ func TestStreamNames(t *testing.T) {
 	var got []string
 	for _, b := range readNg(t, w.buf.Bytes()) {
 		switch b.typ {
-		case 4: // records read as options: type, then address and names
+		case 4:
 			for _, typ := range []uint16{1, 2} {
 				for _, v := range b.opts[typ] {
 					n := map[uint16]int{1: 4, 2: 16}[typ]
@@ -438,7 +419,7 @@ func TestCounterDeltas(t *testing.T) {
 		"fault idle: no change",
 		"fault new (added during capture): x 2",
 		"kernel drops: TCP_INVALID_SEQUENCE 4",
-		"pod network: RetransSegs 3, TCPTimeouts 1", // went down: reset, counts from zero
+		"pod network: RetransSegs 3, TCPTimeouts 1",
 		"fault gone: removed during capture",
 	}
 	if got := CounterDeltas(start, end); strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -514,7 +495,6 @@ func TestOffloadComment(t *testing.T) {
 	}
 }
 
-// forwardTo is an annotator whose Events forwards notes.
 func forwardTo(notes <-chan Note) Annotator {
 	return Annotator{Events: func(ctx context.Context, out chan<- Note) {
 		for {
@@ -532,8 +512,6 @@ func forwardTo(notes <-chan Note) Annotator {
 	}}
 }
 
-// TestStreamNotes: notes are written between the packets as they arrive, if
-// they pass the filter; legacy pcap uses no annotators but closes them.
 func TestStreamNotes(t *testing.T) {
 	ap := netip.MustParseAddrPort
 	ts := time.UnixMicro(1_000_002)
@@ -544,7 +522,7 @@ func TestStreamNotes(t *testing.T) {
 			Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:80")},
 		{Time: ts, Message: "port 22: filtered out", Proto: "tcp", Src: ap("10.0.0.1:1234"), Dst: ap("10.0.0.2:22")},
 	}
-	notes := make(chan Note) // unbuffered: a send returns when the writer has it
+	notes := make(chan Note)
 	w := &testWriter{}
 	written := func() int { w.mu.Lock(); defer w.mu.Unlock(); return w.n }
 	waitWritten := func(n int) {
@@ -554,8 +532,6 @@ func TestStreamNotes(t *testing.T) {
 			}
 		}
 	}
-	// Before packet i (i = 1..3), packet i-1 is written, then note i-1 is.
-	// Writes so far: SHB, IDB, i packets and the notes kept.
 	kept := 0
 	src := &fakeSource{pkts: [][]byte{frame(80, 100)}, loop: true}
 	src.before = func(i int) {
@@ -574,7 +550,7 @@ func TestStreamNotes(t *testing.T) {
 	for _, b := range runStream(t, context.Background(), src, w, o, fast) {
 		switch b.typ {
 		case 9:
-			body := strings.TrimRight(string(b.body), "\x00") // padding
+			body := strings.TrimRight(string(b.body), "\x00")
 			got = append(got, strings.ReplaceAll(body, "\n", "|"))
 		default:
 			got = append(got, map[uint32]string{0x0A0D0D0A: "SHB", 1: "IDB", 5: "ISB", 6: "EPB"}[b.typ])
@@ -591,7 +567,6 @@ func TestStreamNotes(t *testing.T) {
 		t.Errorf("blocks\n%q\nwant\n%q", got, want)
 	}
 
-	// Legacy pcap: packets only.
 	used, closed := false, false
 	w = &testWriter{}
 	o = StreamOptions{Format: FormatPcap, Count: 2, Annotators: []Annotator{{
@@ -605,9 +580,6 @@ func TestStreamNotes(t *testing.T) {
 	}
 }
 
-// TestStreamAnnotators: Start comments go in the section header between the
-// pod's and the reader's, Flow comments into the packet's EPB, End comments
-// into the final statistics; Close is called at the end.
 func TestStreamAnnotators(t *testing.T) {
 	nat := &fakeNAT{entries: map[string]string{
 		"6 10.244.1.10:40000 10.96.0.20:80": "10.244.1.7:8080 10.244.1.10:40000",
@@ -635,9 +607,6 @@ func TestStreamAnnotators(t *testing.T) {
 	}
 }
 
-// TestStreamEvents: when the capture stops (count), the Events goroutines are
-// cancelled, even when blocked sending, and have returned before any Close;
-// a failure to begin still closes the annotators.
 func TestStreamEvents(t *testing.T) {
 	var mu sync.Mutex
 	var log []string
@@ -677,11 +646,10 @@ func TestStreamEvents(t *testing.T) {
 	}
 }
 
-// recEncoder records what is written; the first packet waits for gate.
 type recEncoder struct {
 	mu      sync.Mutex
 	log     []string
-	entered chan struct{} // closed when the first packet is being written
+	entered chan struct{}
 	gate    chan struct{}
 }
 
@@ -705,10 +673,6 @@ func (e *recEncoder) note(n *Note) error             { e.add(n.Message); return 
 func (e *recEncoder) stats(*streamStats) error       { return nil }
 func (e *recEncoder) end(*streamStats, string) error { return nil }
 
-// TestWriteLoopNoteOrder: notes are written between the packets in time
-// order, even when they arrive after later packets were queued or written
-// late; with the queue empty they are held for the hold, and the ones left
-// are written when the queue closes.
 func TestWriteLoopNoteOrder(t *testing.T) {
 	at := func(ns int) time.Time { return time.Unix(1, int64(ns)) }
 	q := newQueue(1 << 20)
@@ -728,8 +692,6 @@ func TestWriteLoopNoteOrder(t *testing.T) {
 		}
 	}
 
-	// The writer lags: packets 20 and 30 are queued, then notes for 15 and
-	// 40 arrive.
 	q.push(&packet{ts: at(10), data: []byte{1}})
 	<-entered
 	q.push(&packet{ts: at(20), data: []byte{1}})
@@ -737,10 +699,8 @@ func TestWriteLoopNoteOrder(t *testing.T) {
 	notes <- Note{Time: at(40), Message: "n40"}
 	notes <- Note{Time: at(15), Message: "n15"}
 	close(enc.gate)
-	waitFor("p10 n15 p20 p30 n40") // n40 is long past its hold
+	waitFor("p10 n15 p20 p30 n40")
 
-	// A current note waits for packets captured before it, then is written
-	// with no more packets.
 	start := time.Now()
 	notes <- Note{Time: start, Message: "now"}
 	waitFor("p10 n15 p20 p30 n40 now")
@@ -748,8 +708,6 @@ func TestWriteLoopNoteOrder(t *testing.T) {
 		t.Errorf("written after %v, want a hold of %v", d, tn.hold)
 	}
 
-	// A current packet waits for a note before it that comes by a slower
-	// path.
 	start = time.Now()
 	q.push(&packet{ts: start, data: []byte{1}})
 	time.Sleep(5 * time.Millisecond)
@@ -760,7 +718,6 @@ func TestWriteLoopNoteOrder(t *testing.T) {
 		t.Errorf("packet written after %v, want a hold of %v", d, tn.hold)
 	}
 
-	// At the end, held notes are written in time order.
 	notes <- Note{Time: time.Now().Add(time.Hour), Message: "late"}
 	notes <- Note{Time: time.Now().Add(time.Minute), Message: "soon"}
 	for len(notes) > 0 {

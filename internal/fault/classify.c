@@ -1,13 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-// Packet faults on one interface: a TCX egress program that checks the
-// interface's faults in order and acts on the first one matching the packet.
-// Netem faults steer the packet into their class of the root prio qdisc
-// (skb->priority = 7474:minor). DNS answers turn the query around into a
-// response and send it back. close=reset turns segments into resets.
-//
-// A pod's eth0 carries the egress side of its faults, its host-side veth the
-// ingress side (the veth's egress is the pod's ingress): there the peer is
-// the packet's source.
 //go:build ignore
 
 #include "vmlinux.h"
@@ -16,46 +7,44 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
-#define TCX_NEXT -1 // TCX_NEXT: let the next program (or the qdisc) decide
+#define TCX_NEXT -1
 #define TCX_DROP 2
 
 #define ETH_HLEN   14
 #define P_IP       0x0800
 #define P_IPV6     0x86DD
-#define F_INGRESS  1    // BPF_F_INGRESS
-#define F_MANGLED0 0x20 // BPF_F_MARK_MANGLED_0
+#define F_INGRESS  1
+#define F_MANGLED0 0x20
 #define CSUM_SIZE2 2
 
-#define ROOT_MAJOR 0x7474 // tc.go rootMajor
-#define MAX_RULES  15     // tc.go: classes 7474:2..16
+#define ROOT_MAJOR 0x7474
+#define MAX_RULES  15
 
-// TCP segment kinds
 #define K_SYN    1
 #define K_SYNACK 2
 #define K_FIN    4
 #define K_RST    8
 
-#define QMAX 128 // longest DNS question name handled, wire format
+#define QMAX 128
 
-// rule is one fault on this interface, in fault order.
 struct rule {
 	__u32 used;
-	__u32 fault;       // fault id: key of its counters and flow state
-	__u32 class_minor; // prio class 7474:minor of its netem, 0 = none
-	__u8 peer_src;     // the peer is the packet's source (ingress side)
-	__u8 any_peer;     // no peer conditions
-	__u8 any_port;     // no port conditions
-	__u8 tcp;          // condition on TCP segments
-	__u8 tcp_kinds;    // K_* bitmask, 0 = any segment
-	__u8 has_after;    // only payload beyond after_bytes of the flow
-	__u8 conn_pct;     // only this share of connections, 0 = all
-	__u8 close_reset;  // turn the first matching segment of a flow into a reset
-	__u8 dns;          // condition on DNS questions (dns_names)
-	__u8 dns_answer;   // answer queries with dns_rcode instead of passing them
+	__u32 fault;
+	__u32 class_minor;
+	__u8 peer_src;
+	__u8 any_peer;
+	__u8 any_port;
+	__u8 tcp;
+	__u8 tcp_kinds;
+	__u8 has_after;
+	__u8 conn_pct;
+	__u8 close_reset;
+	__u8 dns;
+	__u8 dns_answer;
 	__u8 dns_rcode;
 	__u8 pad;
 	__u64 after_bytes;
-	__u64 after_ns; // only once the flow is this old, 0 = any age
+	__u64 after_ns;
 };
 
 struct {
@@ -65,9 +54,8 @@ struct {
 	__type(value, struct rule);
 } rules SEC(".maps");
 
-// Peer networks per rule. Addresses are IPv6, IPv4 as ::ffff:a.b.c.d.
 struct peer_key {
-	__u32 prefixlen; // 32 for the rule, then address bits
+	__u32 prefixlen;
 	__u32 rule;
 	__u8 addr[16];
 };
@@ -82,7 +70,7 @@ struct {
 
 struct port_key {
 	__u32 rule;
-	__u32 port; // host order
+	__u32 port;
 };
 
 struct {
@@ -92,10 +80,6 @@ struct {
 	__type(value, __u8);
 } ports SEC(".maps");
 
-// DNS names, looked up by length and FNV-1a hash of the wire format,
-// computed from the last byte backwards, so that every suffix of a question
-// name can be looked up in one pass. The value is a bitmask of the rules
-// asking for the name.
 struct name_key {
 	__u32 len;
 	__u32 pad;
@@ -109,8 +93,6 @@ struct {
 	__type(value, __u32);
 } dns_names SEC(".maps");
 
-// The maps below keep state across program instances: teletap swaps in a
-// new instance when the faults change, and reuses these maps.
 
 struct flow_key {
 	__u32 fault;
@@ -120,8 +102,6 @@ struct flow_key {
 	__be16 dport;
 };
 
-// Per fault, flow and direction: when it was first seen and its first
-// sequence number, for counting age and bytes, and whether it has matched.
 struct flow_state {
 	__u64 first_ns;
 	__u32 base;
@@ -136,15 +116,15 @@ struct {
 } flows SEC(".maps");
 
 struct counter {
-	__u64 matched;  // packets
-	__u64 answered; // DNS queries
-	__u64 flows;    // TCP flows that started to match
+	__u64 matched;
+	__u64 answered;
+	__u64 flows;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 256);
-	__type(key, __u32); // fault id
+	__type(key, __u32);
 	__type(value, struct counter);
 } counters SEC(".maps");
 
@@ -152,12 +132,12 @@ struct pkt {
 	__u32 l4off;
 	__u8 proto;
 	__u8 v6;
-	__u8 frag;        // a non-first fragment: no L4 header
+	__u8 frag;
 	__u8 has_ports;
 	__be16 sport, dport;
-	__u8 saddr[16];   // as received: IPv4 in the first 4 bytes
+	__u8 saddr[16];
 	__u8 daddr[16];
-	__u8 peer[16];    // the peer's address for lookups, IPv4 mapped
+	__u8 peer[16];
 };
 
 static __always_inline struct counter *counter(__u32 fault)
@@ -189,7 +169,7 @@ static __always_inline int parse(struct __sk_buff *skb, struct pkt *p)
 		if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip6, sizeof(ip6)))
 			return -1;
 		p->v6 = 1;
-		p->proto = ip6.nexthdr; // extension headers are not followed
+		p->proto = ip6.nexthdr;
 		p->l4off = ETH_HLEN + sizeof(ip6);
 		__builtin_memcpy(p->saddr, &ip6.saddr, 16);
 		__builtin_memcpy(p->daddr, &ip6.daddr, 16);
@@ -207,7 +187,6 @@ static __always_inline int parse(struct __sk_buff *skb, struct pkt *p)
 	return 0;
 }
 
-// set_peer fills p->peer with the peer's address for a rule's side.
 static __always_inline void set_peer(struct pkt *p, int src)
 {
 	const __u8 *a = src ? p->saddr : p->daddr;
@@ -221,7 +200,6 @@ static __always_inline void set_peer(struct pkt *p, int src)
 	}
 }
 
-// end_hash hashes one end of a connection, FNV-1a over address and port.
 static __always_inline __u64 end_hash(const __u8 *addr, __be16 port)
 {
 	__u64 h = 0xcbf29ce484222325ULL;
@@ -232,19 +210,15 @@ static __always_inline __u64 end_hash(const __u8 *addr, __be16 port)
 	return h;
 }
 
-// conn_bucket maps a connection to 0..99, the same for both directions and
-// in every fault (closer.go connPicked computes the same).
 static __always_inline __u32 conn_bucket(struct pkt *p)
 {
 	__u64 h = end_hash(p->saddr, p->sport) ^ end_hash(p->daddr, p->dport);
-	h ^= h >> 33; // murmur3 finalizer
+	h ^= h >> 33;
 	h *= 0xff51afd7ed558ccdULL;
 	h ^= h >> 33;
 	return h % 100;
 }
 
-// tcp_match returns 0 for no match, 1 for a match, and 2 for the first
-// matching segment of the flow.
 static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rule *r)
 {
 	struct tcphdr th;
@@ -263,7 +237,6 @@ static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rul
 	}
 	if (r->conn_pct && conn_bucket(p) >= r->conn_pct)
 		return 0;
-	// Conditions on the flow's progress do not apply to the handshake.
 	int progress = r->has_after || r->after_ns || r->close_reset;
 
 	struct flow_key key = {.fault = r->fault, .sport = th.source, .dport = th.dest};
@@ -281,7 +254,6 @@ static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rul
 	} else {
 		st = bpf_map_lookup_elem(&flows, &key);
 		if (!st) {
-			// Flow older than the fault: count from now.
 			struct flow_state init = {.first_ns = now, .base = seq};
 			bpf_map_update_elem(&flows, &key, &init, BPF_NOEXIST);
 			st = bpf_map_lookup_elem(&flows, &key);
@@ -294,7 +266,7 @@ static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rul
 	if (r->has_after) {
 		__u32 hdr = p->l4off + th.doff * 4;
 		if (skb->len <= hdr)
-			return 0; // no payload
+			return 0;
 		__u64 end = (__u64)(__u32)(seq - st->base) + (skb->len - hdr);
 		if (end <= r->after_bytes)
 			return 0;
@@ -305,11 +277,6 @@ static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rul
 		if (c)
 			__sync_fetch_and_add(&c->flows, 1);
 		if (r->close_reset && !th.rst) {
-			// The first matching segment becomes a reset: RST and ACK,
-			// sequence and acknowledgment numbers kept, so that the peer
-			// accepts it as in order. The payload is left in; a reset
-			// carrying data is still a reset. The peer, its socket gone,
-			// answers the segments after it with resets.
 			__be16 old, new;
 			if (bpf_skb_load_bytes(skb, p->l4off + 12, &old, 2) == 0) {
 				new = (old & bpf_htons(0xff00)) | bpf_htons(0x0014);
@@ -322,16 +289,14 @@ static __noinline int tcp_match(struct __sk_buff *skb, struct pkt *p, struct rul
 	return 1;
 }
 
-// Question name scan state, for bpf_loop callbacks.
 struct qscan {
 	__u8 q[QMAX];
-	__u64 starts_lo, starts_hi; // label start offsets
+	__u64 starts_lo, starts_hi;
 	__u64 h;
 	__u32 pos, qlen;
-	__u32 rules; // bitmask of the rules asking for the name or a parent
+	__u32 rules;
 };
 
-// label_step follows one label and stops at the root label.
 static long label_step(__u64 n, void *ctx)
 {
 	struct qscan *s = ctx;
@@ -348,13 +313,11 @@ static long label_step(__u64 n, void *ctx)
 		return 1;
 	}
 	if (l > 63)
-		return 1; // compression pointer or invalid
+		return 1;
 	s->pos = pos + l + 1;
 	return 0;
 }
 
-// hash_step hashes one more byte from the end. At a label start the suffix
-// from there is looked up.
 static long hash_step(__u64 n, void *ctx)
 {
 	struct qscan *s = ctx;
@@ -376,12 +339,11 @@ static long hash_step(__u64 n, void *ctx)
 }
 
 struct dnsq {
-	__u32 off;   // DNS header offset
+	__u32 off;
 	__be16 flags;
-	__u32 rules; // rules asking for the question name
+	__u32 rules;
 };
 
-// dns_scan reports which rules ask for the question of a DNS message over UDP.
 static __noinline int dns_scan(struct __sk_buff *skb, struct pkt *p, struct dnsq *d)
 {
 	if (p->proto != IPPROTO_UDP || !p->has_ports)
@@ -389,7 +351,7 @@ static __noinline int dns_scan(struct __sk_buff *skb, struct pkt *p, struct dnsq
 	if (p->dport != bpf_htons(53) && p->sport != bpf_htons(53))
 		return 0;
 	__u32 off = p->l4off + sizeof(struct udphdr);
-	__be16 hdr[6]; // id, flags, qdcount, ancount, nscount, arcount
+	__be16 hdr[6];
 	if (bpf_skb_load_bytes(skb, off, hdr, sizeof(hdr)) || hdr[2] != bpf_htons(1))
 		return 0;
 	d->off = off;
@@ -399,10 +361,9 @@ static __noinline int dns_scan(struct __sk_buff *skb, struct pkt *p, struct dnsq
 	__u32 qoff = off + sizeof(hdr);
 	if (skb->len <= qoff)
 		return 0;
-	__u32 avail = skb->len - qoff; // at least 1
+	__u32 avail = skb->len - qoff;
 	if (avail > QMAX)
 		avail = QMAX;
-	// Bound it to 1..QMAX in a way the verifier can follow.
 	__u64 n = avail - 1;
 	asm volatile("%[n] &= %[m]" : [n] "+r"(n) : [m] "i"(QMAX - 1));
 	if (bpf_skb_load_bytes(skb, qoff, s.q, n + 1))
@@ -415,8 +376,6 @@ static __noinline int dns_scan(struct __sk_buff *skb, struct pkt *p, struct dnsq
 	return 0;
 }
 
-// answer turns the query around into a response with the rcode and no
-// records, and sends it back. The query is dropped.
 static __noinline int answer(struct __sk_buff *skb, struct pkt *p, struct dnsq *d, __u32 rcode)
 {
 	__u8 mac[12], sw[12];
@@ -426,7 +385,6 @@ static __noinline int answer(struct __sk_buff *skb, struct pkt *p, struct dnsq *
 	__builtin_memcpy(sw + 6, mac, 6);
 	bpf_skb_store_bytes(skb, 0, sw, 12, 0);
 
-	// Swapping addresses and ports leaves the checksums unchanged.
 	if (p->v6) {
 		__u8 a[32];
 		__builtin_memcpy(a, p->daddr, 16);
@@ -441,7 +399,6 @@ static __noinline int answer(struct __sk_buff *skb, struct pkt *p, struct dnsq *
 	__be16 swp[2] = {p->dport, p->sport};
 	bpf_skb_store_bytes(skb, p->l4off, swp, 4, 0);
 
-	// QR, opcode and RD from the query, RA, rcode.
 	__u16 f = bpf_ntohs(d->flags);
 	__be16 nf = bpf_htons(0x8000 | (f & 0x7900) | 0x0080 | (rcode & 0xf));
 	bpf_l4_csum_replace(skb, p->l4off + 6, d->flags, nf, CSUM_SIZE2 | (p->v6 ? 0 : F_MANGLED0));
@@ -451,7 +408,6 @@ static __noinline int answer(struct __sk_buff *skb, struct pkt *p, struct dnsq *
 	return TCX_DROP;
 }
 
-// rule_matches checks a rule's peers and ports.
 static __always_inline int rule_matches(struct pkt *p, struct rule *r, __u32 k)
 {
 	if (!r->any_port) {
@@ -498,7 +454,7 @@ int classify(struct __sk_buff *skb)
 			if (!(d.rules & (1U << (k & 31))))
 				continue;
 			if (r->dns_answer && (bpf_ntohs(d.flags) & 0x8000))
-				continue; // a response: only queries are answered
+				continue;
 		}
 		struct counter *c = counter(r->fault);
 		if (c)

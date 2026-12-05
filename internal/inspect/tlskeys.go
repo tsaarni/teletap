@@ -17,36 +17,32 @@ import (
 )
 
 const (
-	maxHandshakes = 1 << 16 // client randoms remembered per capture
-	maxUnmatched  = 1 << 12 // client randoms of key log lines kept until their ClientHello
-	maxKeyLogs    = 64      // key log files open per capture
-	maxKeyPIDs    = 1 << 12 // processes whose key log file is remembered
-	maxKeyLogLine = 1024    // longer lines are skipped
-	keyLogTail    = 4 << 20 // bytes read of a key log file when opened: its end
-	keyLogRead    = 1 << 20 // bytes read of a key log file per packet, at most
+	maxHandshakes = 1 << 16
+	maxUnmatched  = 1 << 12
+	maxKeyLogs    = 64
+	maxKeyPIDs    = 1 << 12
+	maxKeyLogLine = 1024
+	keyLogTail    = 4 << 20
+	keyLogRead    = 1 << 20
 
-	keyFollow     = 5 * time.Second       // how long a handshake's flow is followed for its keys
-	keyFlowWait   = 50 * time.Millisecond // waiting for a flow's handshake keys, at most
-	keyWaitBudget = time.Second           // waiting per capture, at most at once ...
-	keyWaitShare  = 10                    // ... refilled by 1/keyWaitShare of the time passing
+	keyFollow     = 5 * time.Second
+	keyFlowWait   = 50 * time.Millisecond
+	keyWaitBudget = time.Second
+	keyWaitShare  = 10
 	keyPoll       = time.Millisecond
 )
 
-// tlsKeysNote tells what the TLS keys in the capture are.
 const tlsKeysNote = "TLS keys: this capture contains TLS session keys (Decryption Secrets Blocks, " +
 	"TLS key log) for the TLS handshakes in it, taken from the SSLKEYLOGFILE of the pod's processes " +
 	"owning the sockets: treat the file as secret. Wireshark decrypts with them without setup. Not " +
 	"decrypted: connections whose handshake is not in the capture, processes without SSLKEYLOGFILE " +
 	"(or with a relative path), sockets whose owner is unknown."
 
-// clientRandom identifies a TLS handshake, and its lines in key logs.
 type clientRandom [32]byte
 
-// Key log labels as bits: those telling whether a handshake's keys are all
-// there.
 const (
-	labelClientRandom = 1 << iota // TLS 1.2: the master secret
-	labelClientHS                 // TLS 1.3 handshake and application traffic secrets
+	labelClientRandom = 1 << iota
+	labelClientHS
 	labelServerHS
 	labelClient0
 	labelServer0
@@ -62,19 +58,15 @@ var keyLabels = map[string]uint8{
 	"SERVER_TRAFFIC_SECRET_0":         labelServer0,
 }
 
-// handshake is a TLS handshake seen in the capture.
 type handshake struct {
-	labels uint8 // of the key log lines written
-	late   bool  // an encrypted packet was written before all its keys
+	labels uint8
+	late   bool
 }
 
-// complete tells whether all the handshake's keys are there: TLS 1.2's
-// master secret or TLS 1.3's handshake and application traffic secrets.
 func (h *handshake) complete() bool {
 	return h.labels&labelClientRandom != 0 || h.labels&tls13All == tls13All
 }
 
-// tlsFlow is a TCP flow followed for its handshake's keys.
 type tlsFlow struct {
 	hs     *handshake
 	log    *keyLog
@@ -84,37 +76,23 @@ type tlsFlow struct {
 
 type devIno struct{ dev, ino uint64 }
 
-// tlsKeys adds the TLS key log lines of the handshakes in the capture. Only
-// the writer uses it.
 type tlsKeys struct {
 	owner      func(proto uint8, local, remote netip.AddrPort) (Process, bool)
-	proc       string // /proc
+	proc       string
 	handshakes map[clientRandom]*handshake
 	flows      map[flowKey]*tlsFlow
-	unmatched  map[clientRandom][]byte // key log lines read before their ClientHello was
-	unmatchedQ []clientRandom          // unmatched in the order added, to drop the oldest
-	pids       map[int]*keyLog         // nil: no key log
+	unmatched  map[clientRandom][]byte
+	unmatchedQ []clientRandom
+	pids       map[int]*keyLog
 	logs       map[devIno]*keyLog
 	buf        []byte
-	pending    []byte // lines for the next DSB
+	pending    []byte
 	budget     time.Duration
 	budgetAt   time.Time
-	noOwner    int // handshakes whose socket owner is unknown
-	noKeyLog   int // ... whose process has no key log file
+	noOwner    int
+	noKeyLog   int
 }
 
-// TLSKeys adds the TLS keys of the handshakes in the capture as Decryption
-// Secrets Blocks: for each ClientHello, it opens the SSLKEYLOGFILE of the
-// pod's process owning the flow's socket (owner) and writes the key log
-// lines with its client random before the packets that need them. Lines of
-// other handshakes are not written.
-//
-// A TLS 1.3 client writes its handshake secrets after it reads the
-// ServerHello, a TLS 1.2 server its master secret after the client's key
-// exchange: after the packet carrying them, often encrypted records too, is
-// captured. So before an encrypted record of a flow still without its
-// handshake keys the writer polls the key log for them, for at most
-// keyFlowWait per flow and keyWaitBudget per capture, refilled over time.
 func TLSKeys(owner func(proto uint8, local, remote netip.AddrPort) (Process, bool)) Annotator {
 	return newTLSKeys(owner, "/proc").annotator()
 }
@@ -142,8 +120,6 @@ func (t *tlsKeys) annotator() Annotator {
 	}
 }
 
-// secrets returns the key log lines to write before a TCP packet of flow f
-// with payload.
 func (t *tlsKeys) secrets(f Flow, payload []byte) []byte {
 	key := newFlowKey(f.Proto, f.Src, f.Dst)
 	if r, ok := clientHelloRandom(payload); ok {
@@ -156,10 +132,9 @@ func (t *tlsKeys) secrets(f Flow, payload []byte) []byte {
 	return out
 }
 
-// hello starts following the handshake with client random r on flow f.
 func (t *tlsKeys) hello(key flowKey, f Flow, r clientRandom) {
 	if t.handshakes[r] != nil || len(t.handshakes) >= maxHandshakes {
-		return // a retransmission, or too many
+		return
 	}
 	h := &handshake{}
 	t.handshakes[r] = h
@@ -169,7 +144,7 @@ func (t *tlsKeys) hello(key flowKey, f Flow, r clientRandom) {
 			t.line(bytes.TrimSuffix(l, []byte("\n")))
 		}
 	}
-	local, remote := f.Dst, f.Src // the pod's end, as in its process comments
+	local, remote := f.Dst, f.Src
 	if f.Out {
 		local, remote = f.Src, f.Dst
 	}
@@ -189,11 +164,6 @@ func (t *tlsKeys) hello(key flowKey, f Flow, r clientRandom) {
 	}
 }
 
-// follow reads the flow's key log before a packet after its ClientHello, and
-// waits for all the handshake's keys before an encrypted one. Not only the
-// TLS 1.3 handshake secrets: Wireshark derives the application keys when it
-// reads the Finished message, which a TLS 1.3 client receives in the same
-// flight as the ServerHello, before it has logged the traffic secrets.
 func (t *tlsKeys) follow(key flowKey, fl *tlsFlow, payload []byte) {
 	t.read(fl.log)
 	if !fl.hs.complete() && encrypted(payload) {
@@ -207,8 +177,6 @@ func (t *tlsKeys) follow(key flowKey, fl *tlsFlow, payload []byte) {
 	}
 }
 
-// wait polls fl's key log until all its handshake's keys are there, within
-// the flow's and the capture's waiting budgets.
 func (t *tlsKeys) wait(fl *tlsFlow) {
 	start := time.Now()
 	t.budget = min(keyWaitBudget, t.budget+start.Sub(t.budgetAt)/keyWaitShare)
@@ -223,16 +191,12 @@ func (t *tlsKeys) wait(fl *tlsFlow) {
 	t.budget -= d
 }
 
-// read handles the lines appended to k since the last read.
 func (t *tlsKeys) read(k *keyLog) {
 	if err := k.read(t.buf, t.line); err != nil {
 		slog.Debug("capture: key log read failed", "file", k.f.Name(), "err", err)
 	}
 }
 
-// line adds a key log line to the next DSB if its handshake is in the
-// capture, or else keeps it for a while: the writer may not have reached the
-// ClientHello yet.
 func (t *tlsKeys) line(l []byte) {
 	label, r, line, ok := keyLogLine(l)
 	if !ok {
@@ -256,8 +220,6 @@ func (t *tlsKeys) line(l []byte) {
 	}
 }
 
-// keyLogOf returns the key log file of process pid, opened at its first use,
-// or nil if it has none.
 func (t *tlsKeys) keyLogOf(pid int) *keyLog {
 	if k, ok := t.pids[pid]; ok {
 		return k
@@ -272,9 +234,6 @@ func (t *tlsKeys) keyLogOf(pid int) *keyLog {
 	return k
 }
 
-// openKeyLog opens the file named by SSLKEYLOGFILE in the environment of
-// process pid, in the process's root. A file already open (another process
-// or the same one) is shared.
 func (t *tlsKeys) openKeyLog(pid int) (*keyLog, error) {
 	env, err := os.ReadFile(fmt.Sprintf("%s/%d/environ", t.proc, pid))
 	if err != nil {
@@ -309,7 +268,6 @@ func (t *tlsKeys) openKeyLog(pid int) (*keyLog, error) {
 	return k, nil
 }
 
-// summary tells how many handshakes got keys, and why the others didn't.
 func (t *tlsKeys) summary() string {
 	withKeys, late := 0, 0
 	for _, h := range t.handshakes {
@@ -342,9 +300,6 @@ func (t *tlsKeys) close() {
 	}
 }
 
-// clientHelloRandom returns the client random of a TLS ClientHello starting
-// a TCP payload: a handshake record (22, version 3.x) whose first message is
-// a ClientHello (1).
 func clientHelloRandom(p []byte) (clientRandom, bool) {
 	var r clientRandom
 	if len(p) < 11+32 || p[0] != 22 || p[1] != 3 || p[5] != 1 {
@@ -354,11 +309,6 @@ func clientHelloRandom(p []byte) (clientRandom, bool) {
 	return r, true
 }
 
-// encrypted tells whether a TCP payload starting with TLS records holds an
-// encrypted one: application data (23; TLS 1.3 encrypts handshake messages
-// as such too) or a record after change cipher spec (20; TLS 1.2's
-// Finished). A payload not starting with a record header continues an
-// earlier record: not counted.
 func encrypted(p []byte) bool {
 	ccs := false
 	for len(p) >= 5 && p[0] >= 20 && p[0] <= 23 && p[1] == 3 {
@@ -371,8 +321,6 @@ func encrypted(p []byte) bool {
 	return false
 }
 
-// keyLogLine parses a key log line, "LABEL <client random> <secret>" in hex,
-// and returns it rewritten with single spaces and a newline.
 func keyLogLine(l []byte) (label uint8, r clientRandom, line []byte, ok bool) {
 	f := bytes.Fields(l)
 	if len(f) != 3 || len(f[0]) == 0 || f[0][0] == '#' || len(f[1]) != 2*len(r) || len(f[2])%2 != 0 {
@@ -393,8 +341,6 @@ func keyLogLine(l []byte) (label uint8, r clientRandom, line []byte, ok bool) {
 	return keyLabels[string(f[0])], r, line, true
 }
 
-// keyLogPath returns SSLKEYLOGFILE from a process's environment
-// (/proc/<pid>/environ: NUL-terminated NAME=value), or "".
 func keyLogPath(environ []byte) string {
 	for v := range bytes.SplitSeq(environ, []byte{0}) {
 		if path, ok := bytes.CutPrefix(v, []byte("SSLKEYLOGFILE=")); ok {
@@ -404,9 +350,6 @@ func keyLogPath(environ []byte) string {
 	return ""
 }
 
-// openInRoot opens path for reading as a process with root directory root
-// (/proc/<pid>/root) sees it: symlinks resolve inside root. A FIFO doesn't
-// block the open.
 func openInRoot(root, path string) (*os.File, error) {
 	dir, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -423,14 +366,12 @@ func openInRoot(root, path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-// keyLog is an open key log file, read as it grows.
 type keyLog struct {
 	f       *os.File
-	partial []byte // the last line read, not complete yet
-	skip    bool   // drop the current line: it started before the read or is too long
+	partial []byte
+	skip    bool
 }
 
-// newKeyLog reads f from its last keyLogTail bytes on, from a line start.
 func newKeyLog(f *os.File) *keyLog {
 	k := &keyLog{f: f}
 	if fi, err := f.Stat(); err == nil && fi.Size() > keyLogTail {
@@ -441,9 +382,6 @@ func newKeyLog(f *os.File) *keyLog {
 	return k
 }
 
-// read calls line with each complete line, without its newline, appended
-// since the last read, up to keyLogRead bytes: what is there, without
-// waiting. buf is the read buffer.
 func (k *keyLog) read(buf []byte, line func([]byte)) error {
 	for total := 0; total < keyLogRead; {
 		n, err := k.f.Read(buf)

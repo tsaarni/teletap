@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""Make a sample teletap capture from the kind demo (make cluster deploy demo).
-
-Captures the demo's HTTPS client (demo/app=tls-client, a new TLS connection to demo/echo
-twice a second) for 15 s with its TLS keys embedded. From 5 s to 10 s an injected fault
-resets half of the client's connections to demo/echo after the TLS handshake (at ~1750 bytes
-sent, where the HTTP/2 request goes). The capture then holds decryptable HTTP/2, the
-resets, the TCP events and the fault being installed and removed.
-
-    python3 demo/sample.py [output.pcapng] [--context kind-teletap]
-
-Open it in Wireshark: it decrypts the TLS by itself (the keys are in the file, so treat it
-as secret). For the teletap events and comments as fields, add the plugin:
-    wireshark -X lua_script:wireshark/teletap.lua sample.pcapng
-or copy wireshark/teletap.lua to the personal Lua plugins folder.
-"""
+"""Make a sample teletap capture from the kind demo (make cluster deploy demo)."""
 
 import argparse
 import os

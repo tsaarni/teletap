@@ -15,32 +15,17 @@ import (
 	"teletap/internal/netns"
 )
 
-// System context recorded in a capture besides the packets: counters read at
-// the start and the end (their changes go into the final statistics block),
-// clock sync, MTU and offloads.
-
-// CounterGroup is counters under one heading, e.g. a fault. Groups are matched
-// by Name between the start and the end of a capture, counters by Name within
-// a group.
 type CounterGroup struct {
 	Name     string
 	Counters []Counter
-	// Tracked groups (faults) are reported even without change, and when
-	// they appear or disappear during the capture. Others only with
-	// non-zero changes.
-	Tracked bool
+	Tracked  bool
 }
 
-// Counter is a cumulative value.
 type Counter struct {
 	Name  string
 	Value uint64
 }
 
-// CounterDeltas describes what changed between start and end, one line per
-// group, e.g. "injected fault slow: egress eth0 netem dropped 37". A group only at the
-// end counts from zero; a counter that went down was reset and counts from
-// zero too.
 func CounterDeltas(start, end []CounterGroup) []string {
 	var lines []string
 	before := map[string]CounterGroup{}
@@ -84,8 +69,6 @@ func CounterDeltas(start, end []CounterGroup) []string {
 	return lines
 }
 
-// networkCounters annotates the final statistics with the changes of
-// netCounters during the capture.
 func networkCounters(pid int, iface string) Annotator {
 	var start []CounterGroup
 	read := func() []CounterGroup { return []CounterGroup{netCounters(pid, iface)} }
@@ -95,15 +78,10 @@ func networkCounters(pid int, iface string) Annotator {
 	}
 }
 
-// netCounters are curated TCP counters of the netns of pid (0: the node's)
-// and the interface's drops. Unreadable ones are left out.
 func netCounters(pid int, iface string) CounterGroup {
 	g := CounterGroup{Name: "pod network (nstat)"}
 	dir := fmt.Sprintf("/proc/%d/net", pid)
 	if pid == 0 {
-		// teletap is hostNetwork: pid 1 is in the node's netns either way
-		// (hostPID or not). /proc/self/net would follow whichever thread
-		// netns.Do may have switched.
 		dir, g.Name = "/proc/1/net", "node network"
 	}
 	for _, f := range []struct {
@@ -137,9 +115,6 @@ func netCounters(pid int, iface string) CounterGroup {
 	return g
 }
 
-// parseProcNet parses /proc/net/snmp or /proc/net/netstat: pairs of lines,
-// "Tcp: Name1 Name2" then "Tcp: 1 2". Keys are "Tcp:Name1". Negative values
-// (Tcp MaxConn -1) are left out.
 func parseProcNet(r io.Reader) map[string]uint64 {
 	out := map[string]uint64{}
 	sc := bufio.NewScanner(r)
@@ -151,7 +126,7 @@ func parseProcNet(r io.Reader) map[string]uint64 {
 			continue
 		}
 		if names == nil || names[0] != f[0] {
-			names = f // header line
+			names = f
 			continue
 		}
 		for i := 1; i < len(f) && i < len(names); i++ {
@@ -164,17 +139,14 @@ func parseProcNet(r io.Reader) map[string]uint64 {
 	return out
 }
 
-// KernelRelease is the kernel's release, as in uname -r.
 func KernelRelease() string {
 	var u unix.Utsname
 	unix.Uname(&u)
 	return unix.ByteSliceToString(u.Release[:])
 }
 
-// clockComment tells whether the node's clock is synchronized (NTP), which
-// decides whether captures from different nodes can be merged.
 func clockComment() string {
-	var tx unix.Timex // Modes 0: read only
+	var tx unix.Timex
 	state, err := unix.Adjtimex(&tx)
 	if err != nil {
 		return ""
@@ -193,9 +165,6 @@ func clockText(state int, status int32, esterrorUs int64) string {
 	return "clock synchronized, est. error ±" + est
 }
 
-// offloadComment describes the MTU and offloads, which explain frames larger
-// than the MTU and bad checksums, e.g. "mtu 1500; offloads: tso gso gro
-// tx-csum. ...".
 func offloadComment(ifc Interface) string {
 	if ifc.MTU == 0 && ifc.Offloads == nil {
 		return ""

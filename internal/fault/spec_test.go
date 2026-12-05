@@ -14,7 +14,7 @@ func TestSpecValidate(t *testing.T) {
 		name  string
 		match *PacketMatch
 		act   Action
-		err   string // substring, "" = valid
+		err   string
 	}{
 		{"after_s with netem", &PacketMatch{AfterS: 5}, Action{Netem: netem}, ""},
 		{"connections_pct with netem", &PacketMatch{ConnectionsPct: 10}, Action{Netem: netem}, ""},
@@ -58,7 +58,6 @@ func TestSpecValidate(t *testing.T) {
 }
 
 func TestDiagReqSerialize(t *testing.T) {
-	// struct inet_diag_req_v2 is 56 bytes; the kernel rejects other sizes.
 	if n := len((&diagReq{fam: 10}).Serialize()); n != 56 {
 		t.Fatalf("inet_diag_req_v2 serialized to %d bytes, want 56", n)
 	}

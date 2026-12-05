@@ -9,16 +9,11 @@ import (
 	"strings"
 )
 
-// Target is where a redirect sends connections: one address per family, and
-// a port (0 = keep the port the application connected to).
 type Target struct {
 	IPs  []net.IP
 	Port uint16
 }
 
-// ParseTarget splits a redirect target into the address part and the port:
-// "ns/name", "ns/name:port", "10.0.0.5", "10.0.0.5:80", "fd00::5" or
-// "[fd00::5]:80".
 func ParseTarget(s string) (addr string, port uint16, err error) {
 	if ip := net.ParseIP(s); ip != nil {
 		return s, 0, nil
@@ -44,9 +39,6 @@ func ParseTarget(s string) (addr string, port uint16, err error) {
 	return addr, port, nil
 }
 
-// Target resolves a redirect target. A Service resolves to its ClusterIPs,
-// so that connections are still load-balanced to its endpoints, and a port
-// is the Service's port. A Pod resolves to its IPs.
 func (r *Resolver) Target(ctx context.Context, s string) (Target, error) {
 	addr, port, err := ParseTarget(s)
 	if err != nil {

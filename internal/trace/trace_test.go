@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// TestOwnerKey: addresses as the BPF programs store them, IPv4 mapped, a
-// zero remote all zeros.
 func TestOwnerKey(t *testing.T) {
 	k := ownerKey(7, 17, netip.MustParseAddrPort("10.244.1.10:5353"), netip.MustParseAddrPort("[fd00::a]:53"))
 	want := traceOwnerKey{Netns: 7, Proto: 17, Lport: 5353, Rport: 53,

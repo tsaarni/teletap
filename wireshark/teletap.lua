@@ -1,22 +1,5 @@
--- teletap.lua: filterable fields for teletap pcapng captures (Wireshark 4.0+).
---
--- Adds the TCP events and injected-fault changes (journal entries) and the
--- per-flow comments as fields under "teletap", e.g.:
---
---   teletap.type == "retransmit"         teletap.fault == "slow"
---   teletap.reason == "NETFILTER_DROP"   teletap.connect_ms > 100
---   teletap.process == "nslookup"        teletap.dnat contains "coredns"
---   teletap.message                      (all events)
---
--- All fields: skill/SKILL.md (Wireshark plugin).
---
--- Install: copy to the personal Lua plugins folder (Help > About Wireshark >
--- Folders), e.g. ~/.local/lib/wireshark/plugins, or for one run:
--- tshark -X lua_script:teletap.lua ...
-
 local p = Proto("teletap", "teletap")
 
--- Journal entry fields: MESSAGE and TELETAP_<NAME> as teletap.<name>.
 local names = { "MESSAGE", "TYPE", "PROTO", "SRC", "DST", "STATE", "OLD_STATE", "REASON", "FAULT", "CHANGE" }
 local journal = { CONNECT_MS = ProtoField.double("teletap.connect_ms", "Connect time (ms)") }
 for _, n in ipairs(names) do
@@ -43,14 +26,13 @@ function p.dissector(tvb, pinfo, tree)
 		return sub
 	end
 
-	-- A journal entry: NAME=value lines, the timestamp first.
 	local s = tvb:raw()
 	if s:sub(1, 21) == "__REALTIME_TIMESTAMP=" then
 		for pos, full, value in s:gmatch("()([%u_]+)=([^\n]*)") do
 			local name = full:gsub("^TELETAP_", "")
 			local f = journal[name]
 			if f then
-				local at = tvb(pos + #full, #value) -- pos is 1-based, past "="
+				local at = tvb(pos + #full, #value)
 				root():add(f, at, f == journal.CONNECT_MS and tonumber(value) or value)
 			end
 			if name == "MESSAGE" then
@@ -60,9 +42,6 @@ function p.dissector(tvb, pinfo, tree)
 		end
 	end
 
-	-- Flow comments: "Service DNAT: svc:port -> pod ip:port", "SNAT: peer
-	-- sees source ip:port", "socket owner: comm pid N (container c)". Their
-	-- fields are hidden: filterable, but Wireshark shows the comments already.
 	local function hidden(f, v)
 		tree:add(f, v):set_hidden()
 	end
