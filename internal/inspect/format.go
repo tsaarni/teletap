@@ -13,8 +13,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/pcapng"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pcapng"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 type encoder interface {

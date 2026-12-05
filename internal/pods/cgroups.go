@@ -1,3 +1,4 @@
+// Package pods finds the pods on this node (through NRI and the Kubernetes API) and resolves pod, Service and address selectors.
 package pods
 
 import (
@@ -14,6 +15,7 @@ import (
 	"time"
 )
 
+// CgroupNames maps cgroup IDs to container names for one pod. It reads the cgroup tree lazily and at most once per second.
 type CgroupNames struct {
 	pid        int
 	containers func() ContainerSet
@@ -26,10 +28,12 @@ const (
 	maxCgroupDirs = 1024
 )
 
+// NewCgroupNames returns a CgroupNames for the pod whose process is pid. containers lists the pod's containers by ID.
 func NewCgroupNames(pid int, containers func() ContainerSet) *CgroupNames {
 	return &CgroupNames{pid: pid, containers: containers, names: map[uint64]string{}}
 }
 
+// Name returns the container name for a cgroup ID, or "" if it is not one of the pod's containers.
 func (c *CgroupNames) Name(id uint64) string {
 	if name, ok := c.names[id]; ok || time.Since(c.readAt) < cgroupRefresh {
 		return name

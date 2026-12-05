@@ -1,3 +1,4 @@
+// Package inspect reads live state of pod networks: packet captures, sockets, conntrack entries and kernel counters.
 package inspect
 
 import (
@@ -10,11 +11,12 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netns"
-	"teletap/internal/pcapng"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/pcapng"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// Capture is an open packet socket on a pod's eth0. Close it when done.
 type Capture struct {
 	fd     int
 	pod    *pods.Pod
@@ -23,6 +25,7 @@ type Capture struct {
 	RcvBuf int
 }
 
+// Interface describes the captured interface.
 type Interface struct {
 	Name     string
 	MAC      net.HardwareAddr
@@ -31,6 +34,7 @@ type Interface struct {
 	Offloads []string
 }
 
+// OpenCapture opens a packet socket in the pod's network namespace.
 func OpenCapture(pod *pods.Pod) (*Capture, error) {
 	pid := pod.PID
 	if pod.HostNetwork {
@@ -47,6 +51,7 @@ func OpenCapture(pod *pods.Pod) (*Capture, error) {
 
 func (c *Capture) Close() { unix.Close(c.fd) }
 
+// Format is the capture file format.
 type Format string
 
 const (
@@ -54,6 +59,7 @@ const (
 	FormatPcap   Format = "pcap"
 )
 
+// ParseFormat parses a format name. The empty string means pcapng.
 func ParseFormat(s string) (Format, error) {
 	switch Format(s) {
 	case "", FormatPcapng:
@@ -73,6 +79,7 @@ func (f Format) ContentType() string {
 
 const MaxSnaplen = 65535
 
+// StreamOptions sets the format and limits of a capture stream, and the annotators that add comments and secrets.
 type StreamOptions struct {
 	Format                 Format
 	Snaplen                int
@@ -81,6 +88,7 @@ type StreamOptions struct {
 	Annotators             []Annotator
 }
 
+// Note is an event written into a capture at Time. Proto, Src and Dst tie it to a flow.
 type Note struct {
 	Time     time.Time
 	Message  string
@@ -250,11 +258,13 @@ func offloads(fd int, iface string) []string {
 	return out
 }
 
+// Filter selects packets by remote address, port and protocol.
 type Filter struct {
 	mt    pods.Match
 	proto uint8
 }
 
+// NewFilter returns a Filter for mt and proto (tcp, udp, icmp, icmp6, or "" for any). ICMP errors match by the packet they quote.
 func NewFilter(mt pods.Match, proto string) (*Filter, error) {
 	f := &Filter{mt: mt}
 	if proto != "" {

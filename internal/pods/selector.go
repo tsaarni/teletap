@@ -12,6 +12,7 @@ import (
 	"strings"
 )
 
+// Selector picks pods, or addresses when Net is set. It is written as an IP, a CIDR, namespace/name, or namespace/key=value,... The namespace defaults to "default".
 type Selector struct {
 	Raw       string
 	Namespace string
@@ -20,6 +21,7 @@ type Selector struct {
 	Net       *net.IPNet
 }
 
+// ParseSelector parses one selector string.
 func ParseSelector(s string) (Selector, error) {
 	sel := Selector{Raw: s}
 	if ip := net.ParseIP(s); ip != nil {
@@ -52,6 +54,7 @@ func ParseSelector(s string) (Selector, error) {
 	return sel, nil
 }
 
+// ParseSelectors parses all selectors, failing on the first invalid one.
 func ParseSelectors(ss []string) ([]Selector, error) {
 	var out []Selector
 	for _, s := range ss {
@@ -85,6 +88,7 @@ func (sel Selector) matchesLabels(p *Pod) bool {
 	return true
 }
 
+// Local returns the pods from the list that the selectors select, sorted by name. A Service name selects its backing pods. Address selectors are ignored.
 func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*Pod, error) {
 	set := map[*Pod]bool{}
 	for _, sel := range sels {
@@ -137,6 +141,7 @@ func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*
 	return out, nil
 }
 
+// Match is a filter on the remote address and port of traffic. An empty list matches everything.
 type Match struct {
 	Nets  []*net.IPNet
 	Ports []uint16
@@ -172,12 +177,14 @@ func (m Match) MatchesPorts(ports ...uint16) bool {
 	return slices.ContainsFunc(ports, func(p uint16) bool { return slices.Contains(m.Ports, p) })
 }
 
+// Selection says which pods to act on (Pods, all local pods if empty) and which traffic to match by remote peers and ports.
 type Selection struct {
 	Pods  StrList  `json:"pods,omitempty"`
 	Peers StrList  `json:"peers,omitempty"`
 	Ports []uint16 `json:"ports,omitempty"`
 }
 
+// Validate checks that the selection parses and selects pods, not addresses.
 func (s Selection) Validate() error {
 	sels, err := ParseSelectors(s.Pods)
 	if err != nil {
@@ -197,6 +204,7 @@ func (s Selection) Validate() error {
 	return nil
 }
 
+// Resolve returns the local pods and the traffic match for a selection. Ports of a selected Service are extended with its target ports.
 func (r *Resolver) Resolve(ctx context.Context, s Selection, local []*Pod) ([]*Pod, Match, error) {
 	podSels, err := ParseSelectors(s.Pods)
 	if err != nil {
@@ -233,6 +241,7 @@ func (r *Resolver) Resolve(ctx context.Context, s Selection, local []*Pod) ([]*P
 	return targets, mt, nil
 }
 
+// Peers resolves peer selectors to a Match. Service and pod peers become their IP addresses, and Service ports are added to ports with their target ports.
 func (r *Resolver) Peers(ctx context.Context, sels []Selector, ports []uint16) (Match, error) {
 	set := map[string]*net.IPNet{}
 	add := func(n *net.IPNet) {
@@ -311,6 +320,7 @@ func expandPorts(ports []uint16, maps []portMap) []uint16 {
 	return out
 }
 
+// StrList is a list of strings that also accepts a single string in JSON.
 type StrList []string
 
 func (l *StrList) UnmarshalJSON(b []byte) error {

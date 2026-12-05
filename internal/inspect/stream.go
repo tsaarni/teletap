@@ -90,11 +90,14 @@ func (c *Capture) stream(
 	if flush == nil {
 		flush = func() {}
 	}
-	for _, a := range o.Annotators {
-		if a.Close != nil {
-			defer a.Close()
+	annotators := o.Annotators
+	defer func() {
+		for i := len(annotators) - 1; i >= 0; i-- {
+			if annotators[i].Close != nil {
+				annotators[i].Close()
+			}
 		}
-	}
+	}()
 	if o.Format == FormatPcap {
 		o.Annotators = nil
 	} else {
@@ -213,6 +216,9 @@ func readLoop(
 	}
 }
 
+// writeLoop writes packets and notes to the encoder in time order. It holds each packet for tn.hold so
+// that notes with an earlier time can still arrive and be written first. It also writes interface
+// statistics every tn.isbEvery. A write error stops the capture.
 func writeLoop(
 	q *queue, notes <-chan Note, enc encoder, flush func(), st *streamStats, tn tuning, stop func(),
 ) error {

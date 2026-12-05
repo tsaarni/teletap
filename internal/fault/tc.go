@@ -15,8 +15,8 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netns"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 const (
@@ -28,6 +28,7 @@ const (
 
 var rootHandle = netlink.MakeHandle(rootMajor, 0)
 
+// NetemSpec holds Linux netem parameters. Zero fields are not applied.
 type NetemSpec struct {
 	DelayMs      float64 `json:"delay_ms,omitempty"`
 	JitterMs     float64 `json:"jitter_ms,omitempty"`

@@ -1,4 +1,4 @@
-module teletap
+module github.com/tsaarni/teletap
 
 go 1.27.3
 

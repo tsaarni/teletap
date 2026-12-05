@@ -207,7 +207,7 @@ func TestTLSKeys(t *testing.T) {
 	proc, keys := fakeProc(t)
 	appendFile(t, keys, keyLines(1, tls13Handshakes...)+keyLines(2, "CLIENT_RANDOM")+"CLIENT_TRAFF")
 	pids := map[uint16]int{443: 7, 8443: 8, 9443: 9}
-	k := newTLSKeys(func(proto uint8, local, remote netip.AddrPort) (Process, bool) {
+	k := newTLSKeys(func(_ uint8, local, _ netip.AddrPort) (Process, bool) {
 		pid, ok := pids[local.Port()]
 		return Process{PID: pid}, ok
 	}, proc)
@@ -291,7 +291,7 @@ func TestStreamSecrets(t *testing.T) {
 		return append(b, 0, 0, 0, 0)
 	}
 	var payloads []string
-	o := StreamOptions{Count: 3, Annotators: []Annotator{{Secrets: func(f Flow, p []byte) []byte {
+	o := StreamOptions{Count: 3, Annotators: []Annotator{{Secrets: func(_ Flow, p []byte) []byte {
 		payloads = append(payloads, string(p))
 		if string(p) == "hello" {
 			return []byte("KEYS\n")

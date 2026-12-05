@@ -10,13 +10,14 @@ import (
 	"strconv"
 	"strings"
 
-	"teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/netns"
 )
 
 var ErrNoMatch = errors.New("no matching pod on this node")
 
 var ErrKubeUnavailable = errors.New("kubernetes API unavailable")
 
+// Pod describes a workload on this node: its IPs, labels and the process whose network namespace it uses.
 type Pod struct {
 	Namespace   string            `json:"namespace"`
 	Name        string            `json:"name"`
@@ -31,6 +32,7 @@ type Pod struct {
 
 func (p *Pod) Ref() string { return p.Namespace + "/" + p.Name }
 
+// Resolver finds local pods and resolves selectors to pods and addresses. The Kubernetes client is optional. Without it only IP selectors and local pods work.
 type Resolver struct {
 	Node string
 	nri  *NRI
@@ -39,12 +41,14 @@ type Resolver struct {
 	names nameCache
 }
 
+// NewResolver returns a Resolver for the given node. kube may be nil.
 func NewResolver(node string, kube *KubeClient) *Resolver {
 	return &Resolver{Node: node, kube: kube}
 }
 
 func (r *Resolver) SetNRI(n *NRI) { r.nri = n }
 
+// Services lists Services in a namespace, or in all namespaces if it is empty. It returns ErrKubeUnavailable without a Kubernetes client.
 func (r *Resolver) Services(ctx context.Context, namespace string) ([]Service, error) {
 	if r.kube == nil {
 		return nil, ErrKubeUnavailable
@@ -52,6 +56,7 @@ func (r *Resolver) Services(ctx context.Context, namespace string) ([]Service, e
 	return r.kube.listServices(ctx, namespace)
 }
 
+// SyncSelectors starts Kubernetes watches for the selectors and stops the ones no longer needed.
 func (r *Resolver) SyncSelectors(ctx context.Context, sels []Selector) {
 	if r.kube != nil {
 		r.kube.SyncSelectors(ctx, sels)
@@ -64,6 +69,7 @@ func (r *Resolver) SetOnKubeChange(fn func()) {
 	}
 }
 
+// WatchNodePods starts tracking labels of the pods on this node, so label selectors see changes.
 func (r *Resolver) WatchNodePods() {
 	if r.kube != nil {
 		r.kube.WatchNodePods(r.Node)
@@ -76,6 +82,7 @@ func (r *Resolver) Close() {
 	}
 }
 
+// List returns the pods on this node, with labels from the Kubernetes API when available. It fails until NRI has synchronized.
 func (r *Resolver) List(_ context.Context) ([]*Pod, error) {
 	if r.nri == nil {
 		return nil, errors.New("nri not configured")
@@ -112,6 +119,7 @@ func hostVeth(pid int) (string, error) {
 	return ifc.Name, nil
 }
 
+// One returns the single local pod that ref selects. It is an error if none or several match.
 func (r *Resolver) One(ctx context.Context, ref string) (*Pod, error) {
 	if ref == "" {
 		return nil, errors.New("pod is required")
@@ -141,6 +149,7 @@ func (r *Resolver) One(ctx context.Context, ref string) (*Pod, error) {
 	return nil, fmt.Errorf("%s matches %d pods on this node: %v", ref, len(pods), names)
 }
 
+// MatchQuery builds a Match from peer selectors and port strings, as given in query parameters.
 func (r *Resolver) MatchQuery(ctx context.Context, peers, ports []string) (Match, error) {
 	var ps []uint16
 	for _, p := range ports {
@@ -157,6 +166,7 @@ func (r *Resolver) MatchQuery(ctx context.Context, peers, ports []string) (Match
 	return r.Peers(ctx, sels, ps)
 }
 
+// Containers returns the container names of a pod sandbox by container ID.
 func (r *Resolver) Containers(_ context.Context, sandbox string) ContainerSet {
 	if r.nri == nil {
 		return ContainerSet{sandbox: "(pause)"}
@@ -164,8 +174,10 @@ func (r *Resolver) Containers(_ context.Context, sandbox string) ContainerSet {
 	return r.nri.Containers(sandbox)
 }
 
+// ContainerSet maps container IDs to container names.
 type ContainerSet map[string]string
 
+// Lookup returns the name of the container that process pid belongs to, or "-" if unknown.
 func (cs ContainerSet) Lookup(pid int) string {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {

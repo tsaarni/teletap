@@ -1,3 +1,4 @@
+// Package netinfo has the address and protocol types shared by the inspection and trace packages.
 package netinfo
 
 import (
@@ -6,11 +7,13 @@ import (
 	"strconv"
 )
 
+// Addr is an IP address with an optional port, in JSON form.
 type Addr struct {
 	IP   string `json:"ip"`
 	Port uint16 `json:"port,omitempty"`
 }
 
+// NewAddr returns an Addr for ip, or nil if ip is nil. IPv4-mapped IPv6 addresses are shown as IPv4.
 func NewAddr(ip net.IP, port uint16) *Addr {
 	if ip == nil {
 		return nil
@@ -25,6 +28,7 @@ func AddrFrom(a netip.Addr, port uint16) Addr {
 	return Addr{IP: a.Unmap().String(), Port: port}
 }
 
+// Flow is a source and destination address pair.
 type Flow struct {
 	Src Addr `json:"src"`
 	Dst Addr `json:"dst"`
@@ -35,6 +39,7 @@ var TCPStates = map[uint8]string{
 	7: "CLOSE", 8: "CLOSE_WAIT", 9: "LAST_ACK", 10: "LISTEN", 11: "CLOSING", 12: "NEW_SYN_RECV",
 }
 
+// ProtoName returns the name of an IP protocol number, or the number itself if unknown.
 func ProtoName(p uint8) string {
 	switch p {
 	case 6:

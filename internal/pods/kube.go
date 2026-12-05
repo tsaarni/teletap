@@ -24,6 +24,7 @@ import (
 
 var errNotFound = errors.New("not found")
 
+// KubeClient reads pods, Services and EndpointSlices from the Kubernetes API and watches the ones that selectors refer to.
 type KubeClient struct {
 	cs *kubernetes.Clientset
 
@@ -34,6 +35,7 @@ type KubeClient struct {
 	nodeLabels map[string]map[string]string
 }
 
+// NewKubeClient connects with the in-cluster configuration. It fails outside a cluster.
 func NewKubeClient() (*KubeClient, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
@@ -89,6 +91,7 @@ func (w *watchedSelector) isSynced() bool {
 	return len(w.synced) > 0
 }
 
+// SyncSelectors starts watches for the pod, Service and label selectors and stops the others. It waits briefly for the caches to fill.
 func (k *KubeClient) SyncSelectors(ctx context.Context, sels []Selector) {
 	want := map[watchKey]bool{}
 	for _, sel := range sels {
@@ -134,6 +137,7 @@ func (k *KubeClient) SyncSelectors(ctx context.Context, sels []Selector) {
 	cache.WaitForCacheSync(waitCtx.Done(), syncs...)
 }
 
+// WatchNodePods tracks labels of all pods on node. It runs the onChange callback when the labels of a known pod change.
 func (k *KubeClient) WatchNodePods(node string) {
 	if node == "" {
 		return
@@ -199,6 +203,7 @@ func (k *KubeClient) WatchNodePods(node string) {
 	go ctrl.Run(stopCh)
 }
 
+// PodLabels returns the labels of a pod on this node, if it is known.
 func (k *KubeClient) PodLabels(ns, name string) (map[string]string, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -435,6 +440,7 @@ func buildServiceInfo(svc *corev1.Service, slicesList []*discoveryv1.EndpointSli
 	return info
 }
 
+// Service is a Kubernetes Service with its ClusterIPs and endpoint addresses.
 type Service struct {
 	Namespace  string        `json:"namespace"`
 	Name       string        `json:"name"`
@@ -444,6 +450,7 @@ type Service struct {
 	Ports      []ServicePort `json:"ports"`
 }
 
+// ServicePort is a Service port with the port that the endpoints listen on.
 type ServicePort struct {
 	Name       string `json:"name,omitempty"`
 	Protocol   string `json:"protocol"`
@@ -489,53 +496,9 @@ func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Serv
 		}
 
 		eps := bySvc[svcKey{svc.Namespace, svc.Name}]
-		seenEP := map[string]bool{}
-		for _, s := range eps {
-			for _, e := range s.Endpoints {
-				for _, addr := range e.Addresses {
-					if !seenEP[addr] {
-						seenEP[addr] = true
-						svc.Endpoints = append(svc.Endpoints, addr)
-					}
-				}
-			}
-		}
-		slices.Sort(svc.Endpoints)
-
+		svc.Endpoints = endpointAddrs(eps)
 		for _, sp := range item.Spec.Ports {
-			proto := strings.ToLower(string(sp.Protocol))
-			if proto == "" {
-				proto = "tcp"
-			}
-			var target uint16
-			for _, s := range eps {
-				for _, ep := range s.Ports {
-					epName := ""
-					if ep.Name != nil {
-						epName = *ep.Name
-					}
-					if ep.Port != nil && epName == sp.Name {
-						target = uint16(*ep.Port)
-						break
-					}
-				}
-				if target != 0 {
-					break
-				}
-			}
-			if target == 0 {
-				if sp.TargetPort.Type == intstr.Int && sp.TargetPort.IntVal != 0 {
-					target = uint16(sp.TargetPort.IntVal)
-				} else if sp.TargetPort.IntVal == 0 && sp.TargetPort.StrVal == "" {
-					target = uint16(sp.Port)
-				}
-			}
-			svc.Ports = append(svc.Ports, ServicePort{
-				Name:       sp.Name,
-				Protocol:   proto,
-				Port:       uint16(sp.Port),
-				TargetPort: target,
-			})
+			svc.Ports = append(svc.Ports, servicePort(sp, eps))
 		}
 		out = append(out, svc)
 	}
@@ -547,4 +510,52 @@ func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Serv
 		return cmp.Compare(a.Name, b.Name)
 	})
 	return out, nil
+}
+
+func endpointAddrs(slicesIn []*discoveryv1.EndpointSlice) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, s := range slicesIn {
+		for _, e := range s.Endpoints {
+			for _, addr := range e.Addresses {
+				if !seen[addr] {
+					seen[addr] = true
+					out = append(out, addr)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func servicePort(sp corev1.ServicePort, eps []*discoveryv1.EndpointSlice) ServicePort {
+	proto := strings.ToLower(string(sp.Protocol))
+	if proto == "" {
+		proto = "tcp"
+	}
+	target := endpointPort(sp.Name, eps)
+	if target == 0 {
+		if sp.TargetPort.Type == intstr.Int && sp.TargetPort.IntVal != 0 {
+			target = uint16(sp.TargetPort.IntVal)
+		} else if sp.TargetPort.IntVal == 0 && sp.TargetPort.StrVal == "" {
+			target = uint16(sp.Port)
+		}
+	}
+	return ServicePort{Name: sp.Name, Protocol: proto, Port: uint16(sp.Port), TargetPort: target}
+}
+
+func endpointPort(name string, eps []*discoveryv1.EndpointSlice) uint16 {
+	for _, s := range eps {
+		for _, ep := range s.Ports {
+			epName := ""
+			if ep.Name != nil {
+				epName = *ep.Name
+			}
+			if ep.Port != nil && epName == name {
+				return uint16(*ep.Port)
+			}
+		}
+	}
+	return 0
 }

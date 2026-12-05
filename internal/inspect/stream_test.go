@@ -16,8 +16,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/pcapng"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pcapng"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 type fakeSource struct {
@@ -31,7 +31,7 @@ type fakeSource struct {
 	once   sync.Once
 }
 
-func (s *fakeSource) read(buf, oob []byte, snaplen int) (packet, error) {
+func (s *fakeSource) read(buf, _ []byte, snaplen int) (packet, error) {
 	if s.n >= len(s.pkts) && !s.loop {
 		if s.done != nil {
 			s.once.Do(func() { close(s.done) })

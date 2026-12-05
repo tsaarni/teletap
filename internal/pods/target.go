@@ -9,11 +9,13 @@ import (
 	"strings"
 )
 
+// Target is the resolved destination of a redirect fault.
 type Target struct {
 	IPs  []net.IP
 	Port uint16
 }
 
+// ParseTarget splits a redirect target into an address and a port. The address is an IP, a Service or a Pod name. The port is 0 if not given.
 func ParseTarget(s string) (addr string, port uint16, err error) {
 	if ip := net.ParseIP(s); ip != nil {
 		return s, 0, nil
@@ -39,6 +41,7 @@ func ParseTarget(s string) (addr string, port uint16, err error) {
 	return addr, port, nil
 }
 
+// Target resolves a redirect target (IP, Service or Pod, with optional port) to IP addresses. A Service resolves to its ClusterIPs.
 func (r *Resolver) Target(ctx context.Context, s string) (Target, error) {
 	addr, port, err := ParseTarget(s)
 	if err != nil {

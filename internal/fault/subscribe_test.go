@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 func testManager() *Manager {

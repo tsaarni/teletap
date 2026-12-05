@@ -1,7 +1,7 @@
 CLUSTER ?= teletap
 IMAGE   ?= ghcr.io/tsaarni/teletap:latest
 
-.PHONY: bpf build test image cluster deploy logs clean
+.PHONY: bpf build test lint lint-diff image cluster deploy logs clean
 
 GO_IMAGE := $(shell sed -n 's/^ARG GO_IMAGE=//p' Dockerfile)
 
@@ -29,6 +29,19 @@ ifeq ($(shell uname -s),Linux)
 else
 	$(DOCKER_GO) $(GO_IMAGE) go test -race $(TESTFLAGS) $(PKGS)
 endif
+
+# Tools have their own module in tools/, so their dependencies stay out of
+# go.mod. Revive and govibekill parse the code and need no Linux.
+lint:
+	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
+	GOOS=linux go vet ./...
+	go tool -modfile=tools/go.mod revive -config tools/revive.toml ./...
+	go tool -modfile=tools/go.mod govibekill cmd internal
+
+# Checks only what changed since BASE, and also shows hints.
+BASE ?= main
+lint-diff:
+	go tool -modfile=tools/go.mod govibekill -diff $(BASE) cmd internal
 
 # The image for kind, from bin/teletap. CI builds its images with the
 # Dockerfile, which compiles inside.

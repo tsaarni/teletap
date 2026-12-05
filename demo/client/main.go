@@ -31,7 +31,7 @@ func main() {
 
 	httpClient := http.Client{Transport: client.NewMeasuringRoundTripper(transport(*keepAlive)), Timeout: *timeout}
 
-	load := func(ctx context.Context, wp *worker.WorkerPool) error {
+	load := func(ctx context.Context, _ *worker.WorkerPool) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, *url, nil)
 		if err != nil {
 			return err

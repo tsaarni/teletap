@@ -12,11 +12,12 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netinfo"
-	"teletap/internal/netns"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// SocketRow is one socket of a pod. Owner fields are "-" or 0 if the owner is unknown.
 type SocketRow struct {
 	Pod       string        `json:"pod"`
 	Container string        `json:"container"`
@@ -32,6 +33,7 @@ type SocketRow struct {
 	TCP       *TCPStats     `json:"tcp,omitempty"`
 }
 
+// TCPStats is the kernel's TCP info for a socket, with times in milliseconds.
 type TCPStats struct {
 	RTTMs        float64 `json:"rtt_ms"`
 	RTTVarMs     float64 `json:"rttvar_ms"`
@@ -47,6 +49,7 @@ type TCPStats struct {
 	DeliveryRate uint64  `json:"delivery_rate_bps"`
 }
 
+// Sockets lists the TCP and UDP sockets of the pods that match mt, proto ("" for both) and states, with owner process and container.
 func Sockets(ctx context.Context, r *pods.Resolver, ps []*pods.Pod, mt pods.Match,
 	proto string, states []string,
 ) ([]SocketRow, error) {
@@ -168,6 +171,7 @@ type socketOwner struct {
 	comm string
 }
 
+// SocketOwners returns the process ID and file descriptor that own each socket inode.
 func SocketOwners(inodes []uint32) map[uint32][2]int {
 	out := map[uint32][2]int{}
 	if len(inodes) == 0 {

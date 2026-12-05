@@ -1,3 +1,4 @@
+// Package trace uses BPF to follow TCP events and socket owners in pod network namespaces.
 package trace
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner trace trace.c -- -I/tmp/bpf -O2 -g -Wall
@@ -27,10 +28,11 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netinfo"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// Event is a TCP event in a pod: state change, connect, retransmit, reset or packet drop.
 type Event struct {
 	Time      time.Time     `json:"time"`
 	Pod       string        `json:"pod"`
@@ -47,6 +49,7 @@ type Event struct {
 	sport, dport uint16
 }
 
+// Counters are the event totals of one pod since start.
 type Counters struct {
 	Pod            string            `json:"pod"`
 	Connects       uint64            `json:"connects"`
@@ -56,6 +59,7 @@ type Counters struct {
 	Drops          map[string]uint64 `json:"drops"`
 }
 
+// Tracer loads the BPF programs and collects events and per-pod counters for the watched pods.
 type Tracer struct {
 	maps    traceMaps
 	colls   []*ebpf.Collection
@@ -78,6 +82,7 @@ var (
 	}
 )
 
+// New loads and attaches the BPF programs. It fails if the kernel does not support the required tracing. Owner tracing is optional.
 func New() (*Tracer, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, err
@@ -230,6 +235,7 @@ func bootTime() time.Time {
 	return time.Now().Add(-time.Duration(ts.Nano()))
 }
 
+// Netns returns the network namespace ID of process pid.
 func Netns(pid int) (uint32, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &st); err != nil {
@@ -238,6 +244,7 @@ func Netns(pid int) (uint32, error) {
 	return uint32(st.Ino), nil
 }
 
+// Watch sets the pods to trace. It replaces the previous set.
 func (t *Tracer) Watch(local []*pods.Pod) {
 	want := map[uint32]string{}
 	for _, p := range local {
@@ -269,6 +276,7 @@ func (t *Tracer) Watch(local []*pods.Pod) {
 	}
 }
 
+// WatchPod adds one pod to the traced set, without waiting for the next Watch.
 func (t *Tracer) WatchPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork || p.PID == 0 {
 		return
@@ -286,6 +294,7 @@ func (t *Tracer) WatchPod(p *pods.Pod) {
 	t.pods[ns] = p.Ref()
 }
 
+// Run reads events from the kernel until the Tracer is closed. Call it in its own goroutine.
 func (t *Tracer) Run() {
 	rd, err := ringbuf.NewReader(t.maps.Events)
 	if err != nil {
@@ -376,6 +385,7 @@ func (t *Tracer) dispatch(e *Event) {
 	}
 }
 
+// Subscribe returns a channel of events for all watched pods. Events are dropped when the channel is full.
 func (t *Tracer) Subscribe() chan *Event {
 	ch := make(chan *Event, 1024)
 	t.mu.Lock()
@@ -394,6 +404,7 @@ func (e *Event) Matches(mt pods.Match) bool {
 	return mt.Matches(e.dst, e.sport, e.dport) || mt.Matches(e.src, e.sport, e.dport)
 }
 
+// Counters returns the counters of the watched pods, or only of those in pods if it is not nil.
 func (t *Tracer) Counters(pods map[string]bool) []Counters {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -413,12 +424,14 @@ func (t *Tracer) Counters(pods map[string]bool) []Counters {
 	return out
 }
 
+// Owner is the process that owns a socket.
 type Owner struct {
 	PID      int
 	Comm     string
 	CgroupID uint64
 }
 
+// Owner looks up the process that owns the socket in a network namespace. It also tries sockets bound to the local port on any address.
 func (t *Tracer) Owner(netns uint32, proto uint8, local, remote netip.AddrPort) (Owner, bool) {
 	tries := []traceOwnerKey{ownerKey(netns, proto, local, remote)}
 	for _, a := range []netip.Addr{local.Addr(), netip.IPv4Unspecified(), netip.IPv6Unspecified()} {

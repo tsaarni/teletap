@@ -101,7 +101,7 @@ Events are pcapng systemd journal entries; Wireshark shows them as rows in the p
 
 ## Try it in kind
 
-This command creates a kind cluster, installs teletap and starts a demo application: an HTTP client and an HTTPS client of echoserver. The HTTPS ends log their TLS keys (`SSLKEYLOGFILE`), so their captures can be decrypted. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go run`, so only Go is needed):
+This command creates a kind cluster, installs teletap and starts a demo application: an HTTP client and an HTTPS client of echoserver. The HTTPS ends log their TLS keys (`SSLKEYLOGFILE`), so their captures can be decrypted. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go tool`, so only Go is needed):
 
 ```bash
 make cluster deploy demo

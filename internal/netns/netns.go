@@ -1,3 +1,4 @@
+// Package netns runs code and opens netlink handles inside the network namespace of a process.
 package netns
 
 import (
@@ -9,6 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Do runs fn in the network namespace of pid. Pid 0 means the current namespace.
 func Do(pid int, fn func() error) error {
 	if pid == 0 {
 		return fn()
@@ -38,6 +40,7 @@ func Do(pid int, fn func() error) error {
 	return ferr
 }
 
+// Handle returns a netlink handle for the network namespace of pid. Pid 0 means the current namespace.
 func Handle(pid int) (*netlink.Handle, error) {
 	if pid == 0 {
 		return netlink.NewHandle(unix.NETLINK_ROUTE)

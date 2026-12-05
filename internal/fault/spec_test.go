@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 func TestSpecValidate(t *testing.T) {

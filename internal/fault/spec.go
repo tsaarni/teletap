@@ -7,9 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// Spec is the definition of a fault: which pods and traffic it applies to, and the Action. Direction
+// defaults to egress.
 type Spec struct {
 	Name string `json:"name"`
 	pods.Selection
@@ -20,6 +22,7 @@ type Spec struct {
 	TTLSec    float64      `json:"ttl_s,omitempty"`
 }
 
+// PacketMatch narrows a fault to some TCP or DNS traffic. TCP conditions and DNS names cannot be combined.
 type PacketMatch struct {
 	TCPFlags       []string `json:"tcp_flags,omitempty"`
 	AfterBytes     uint64   `json:"after_bytes,omitempty"`
@@ -28,6 +31,7 @@ type PacketMatch struct {
 	DNSNames       []string `json:"dns_names,omitempty"`
 }
 
+// Action is what a fault does. Exactly one field is set.
 type Action struct {
 	Netem     *NetemSpec `json:"netem,omitempty"`
 	Reject    bool       `json:"reject,omitempty"`
@@ -46,6 +50,8 @@ var tcpKinds = map[string]uint8{"syn": 1, "synack": 2, "fin": 4, "rst": 8}
 
 var dnsRcodes = map[string]uint8{"nodata": 0, "servfail": 2, "nxdomain": 3, "refused": 5}
 
+// validate checks a Spec before it is installed. Most of it is rejecting combinations that cannot work,
+// for example a redirect with packet conditions, since a redirect is decided when the connection is made.
 func (s *Spec) validate() error {
 	if s.Name == "" || strings.ContainsAny(s.Name, "/ ") {
 		return fmt.Errorf("invalid fault name %q", s.Name)
@@ -171,6 +177,7 @@ func (s *Spec) sides() (egress, ingress bool) {
 	return true, false
 }
 
+// Fault is a Spec with its creation time, expiry and current Status.
 type Fault struct {
 	Spec
 	Created time.Time  `json:"created"`
@@ -178,6 +185,7 @@ type Fault struct {
 	Status  Status     `json:"status"`
 }
 
+// Status is the current state of a fault on this node. Error is set if it could not be applied or resolved.
 type Status struct {
 	Node        string    `json:"node"`
 	Pods        []string  `json:"pods"`
@@ -190,6 +198,7 @@ type Status struct {
 	Error       string    `json:"error,omitempty"`
 }
 
+// Install is the kernel hook a fault uses on one pod, with its packet counts.
 type Install struct {
 	Pod       string `json:"pod"`
 	Interface string `json:"interface"`
@@ -200,6 +209,7 @@ type Install struct {
 	Queued    uint32 `json:"queued,omitempty"`
 }
 
+// Summary returns a one-line description of the fault.
 func (s *Spec) Summary() string {
 	var act string
 	switch a := s.Action; {

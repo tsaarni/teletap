@@ -10,8 +10,8 @@ import (
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netns"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 const nftTable = "teletap"

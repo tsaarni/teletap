@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 func eth(etype uint16, payload []byte) []byte {

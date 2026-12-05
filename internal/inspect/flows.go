@@ -12,11 +12,14 @@ import (
 	"github.com/ti-mo/conntrack"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/pcapng"
+	"github.com/tsaarni/teletap/internal/pcapng"
 )
 
+// Annotator adds comments, names, TLS secrets and events to a capture. All fields are optional.
 type Annotator struct {
-	Start   func() []string
+	// Start and End return comments for the capture start and end.
+	Start func() []string
+	// Flow returns comments for a flow. With retry, it is called again on the next packet of the flow.
 	Flow    func(f Flow) (comments []string, retry bool)
 	Name    func(netip.Addr) (string, bool)
 	Secrets func(f Flow, payload []byte) []byte
@@ -25,12 +28,14 @@ type Annotator struct {
 	Close   func()
 }
 
+// Flow identifies a flow in a capture. Out is true for packets sent by the pod.
 type Flow struct {
 	Proto    uint8
 	Src, Dst netip.AddrPort
 	Out      bool
 }
 
+// Process is the process that owns a socket.
 type Process struct {
 	PID       int
 	Comm      string

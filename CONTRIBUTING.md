@@ -8,7 +8,8 @@ Requirements: Go, Docker, kind, kubectl, Python 3, Wireshark or tshark, and [uv]
 make build                  # bin/teletap
 make test                   # narrow with PKGS=./internal/inspect/ TESTFLAGS='-run Stream'
 make bpf                    # after changing internal/*/*.c: regenerate the committed eBPF objects
-GOOS=linux go vet ./... && gofmt -l internal cmd
+make lint                   # gofmt, go vet, revive and govibekill
+make lint-diff              # govibekill on changes since main, with hints; BASE=rev for another base
 uvx ruff format --line-length 100 skill/scripts/teletap_driver.py demo/sample.py
 uvx ruff check --line-length 100 --select E,W,F,I,UP,B,SIM skill/scripts/teletap_driver.py demo/sample.py
 ```

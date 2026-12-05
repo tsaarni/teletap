@@ -1,3 +1,4 @@
+// Command teletap is the per-node agent. It serves an HTTP API for inspecting pod traffic and injecting network faults.
 package main
 
 import (
@@ -11,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"teletap/internal/api"
-	"teletap/internal/fault"
-	"teletap/internal/pods"
-	"teletap/internal/trace"
+	"github.com/tsaarni/teletap/internal/api"
+	"github.com/tsaarni/teletap/internal/fault"
+	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/trace"
 )
 
 var version = "dev"

@@ -1,3 +1,4 @@
+// Package pcapng writes pcapng files: packets, interfaces, name resolution, TLS secrets and systemd journal entries.
 package pcapng
 
 import (
@@ -63,6 +64,7 @@ const (
 
 const LinkTypeEthernet = 1
 
+// Option is a pcapng block option.
 type Option struct {
 	Code  uint16
 	Value []byte
@@ -84,6 +86,7 @@ func Timestamp(code uint16, ts time.Time) Option {
 	return Option{code, appendTimestamp(nil, ts)}
 }
 
+// Writer writes pcapng blocks to an io.Writer. It is not safe for concurrent use.
 type Writer struct {
 	w      io.Writer
 	buf    []byte
@@ -92,6 +95,7 @@ type Writer struct {
 
 func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
 
+// SectionHeader starts the file. Write it before any other block.
 func (w *Writer) SectionHeader(opts ...Option) error {
 	b := w.start(blockSHB)
 	b = binary.LittleEndian.AppendUint32(b, 0x1A2B3C4D)
@@ -101,6 +105,7 @@ func (w *Writer) SectionHeader(opts ...Option) error {
 	return w.finish(b, opts)
 }
 
+// Interface writes an interface description block with nanosecond timestamps and returns the interface index for Packet.
 func (w *Writer) Interface(linkType uint16, snaplen uint32, opts ...Option) (int, error) {
 	b := w.start(blockIDB)
 	b = binary.LittleEndian.AppendUint16(b, linkType)
@@ -114,6 +119,7 @@ func (w *Writer) Interface(linkType uint16, snaplen uint32, opts ...Option) (int
 	return w.ifaces - 1, nil
 }
 
+// Packet writes an enhanced packet block for interface ifc. origLen is the length on the wire before truncation.
 func (w *Writer) Packet(ifc int, ts time.Time, data []byte, origLen int, opts ...Option) error {
 	b := w.start(blockEPB)
 	b = binary.LittleEndian.AppendUint32(b, uint32(ifc))
@@ -124,6 +130,7 @@ func (w *Writer) Packet(ifc int, ts time.Time, data []byte, origLen int, opts ..
 	return w.finish(b, opts)
 }
 
+// NameRecord maps an IP address to a host name.
 type NameRecord struct {
 	Addr netip.Addr
 	Name string
@@ -135,6 +142,7 @@ const (
 	nrbRecordIPv6 = 2
 )
 
+// Names writes a name resolution block. Addresses that are not IPv4 or IPv6 are skipped.
 func (w *Writer) Names(records ...NameRecord) error {
 	b := w.start(blockNRB)
 	for _, r := range records {
@@ -163,10 +171,12 @@ func (w *Writer) Stats(ifc int, ts time.Time, opts ...Option) error {
 	return w.finish(b, opts)
 }
 
+// Field is a name and value in a journal entry.
 type Field struct {
 	Name, Value string
 }
 
+// Journal writes a systemd journal export entry block.
 func (w *Writer) Journal(ts time.Time, fields ...Field) error {
 	b := w.start(blockSJE)
 	b = append(b, "__REALTIME_TIMESTAMP="...)
@@ -184,6 +194,7 @@ func (w *Writer) Journal(ts time.Time, fields ...Field) error {
 	return w.finish(pad(b), nil)
 }
 
+// Secrets writes a decryption secrets block of the given type, for example SecretsTLSKeyLog.
 func (w *Writer) Secrets(typ uint32, data []byte) error {
 	b := w.start(blockDSB)
 	b = binary.LittleEndian.AppendUint32(b, typ)

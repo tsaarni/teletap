@@ -4,7 +4,8 @@ Commands and setup: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Build and test
 
-- Build and test only with make: `make build`, `make test`, `make bpf`.
+- Build and test only with make: `make build`, `make test`, `make lint`, `make bpf`.
+- After a change, run `make lint-diff`. Fix its errors. Lines marked `hint:` may be false positives: judge each and change the code only where it makes it better.
 - On macOS: the code is Linux-only, so use `GOOS=linux` for `go build`/`go vet`.
 
 ## Try changes in the kind cluster
@@ -15,6 +16,15 @@ Commands and setup: [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Writing
 
 Write simple, direct technical English. No filler words, punchy marketing tone, em dashes in prose, or dramatic contrasts such as "not X, but Y". This covers code comments, commit messages and READMEs.
+
+## Code comments
+
+Write a comment only when it tells the reader something the code does not. Leave it out when a reader would miss nothing.
+
+- Give every package a package comment in one file: what the package is for.
+- Give exported types and long functions (8 lines or more) a doc comment of one or two short sentences, from the caller's view. Start with the name. Say what it is used for and what the caller must know: side effects, failure modes, defaults, units, what an empty or zero value means. Leave out how it works and the parameter list. For a long or complex function, explain what is not obvious.
+- Leave short exported functions and methods without a doc comment when name and signature say it all. A comment that rephrases the name (`// Close closes the client`) or an interface's documentation adds nothing.
+- Inside functions, comment the why, a kernel or protocol quirk, an invariant, or a required order, in one or two lines. Let the code and its names describe the steps.
 
 ## Commits
 

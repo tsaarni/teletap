@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 )
 
+// NRI tracks the pods and containers on this node through the container runtime's NRI plugin interface. It is the source of local pods.
 type NRI struct {
 	node       string
 	sock       string
@@ -24,6 +25,7 @@ type NRI struct {
 	containers map[string]map[string]string
 }
 
+// NewNRI returns an NRI for the runtime socket sock. onPodAdded runs when a pod starts and onChange when the pod set changes.
 func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
 	return &NRI{
 		node:       node,
@@ -35,6 +37,7 @@ func NewNRI(node, sock string, onPodAdded func(*Pod), onChange func()) *NRI {
 	}
 }
 
+// Run connects to the runtime and reconnects until ctx ends.
 func (n *NRI) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -74,6 +77,7 @@ func (n *NRI) Run(ctx context.Context) {
 	}
 }
 
+// List returns a copy of the current pods. It fails until the first synchronization after connecting.
 func (n *NRI) List() ([]*Pod, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -88,6 +92,7 @@ func (n *NRI) List() ([]*Pod, error) {
 	return out, nil
 }
 
+// Containers returns the containers of a pod sandbox by container ID. The sandbox itself is listed as "(pause)".
 func (n *NRI) Containers(sandbox string) ContainerSet {
 	set := ContainerSet{sandbox: "(pause)"}
 	n.mu.RLock()
@@ -98,6 +103,7 @@ func (n *NRI) Containers(sandbox string) ContainerSet {
 	return set
 }
 
+// Synchronize replaces the known pods and containers with the runtime's list after connecting.
 func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs []*api.Container) ([]*api.ContainerUpdate, error) {
 	nextPods := make(map[string]*Pod, len(sandboxes))
 	for _, sb := range sandboxes {
@@ -125,6 +131,7 @@ func (n *NRI) Synchronize(_ context.Context, sandboxes []*api.PodSandbox, ctrs [
 	return nil, nil
 }
 
+// RunPodSandbox records a started pod and calls onPodAdded for it unless it uses the host network.
 func (n *NRI) RunPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	p := n.sandboxToPod(sb)
 	if p == nil {
@@ -144,6 +151,7 @@ func (n *NRI) RunPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	return nil
 }
 
+// StopPodSandbox drops a stopped pod.
 func (n *NRI) StopPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	n.mu.Lock()
 	delete(n.pods, sb.GetId())
@@ -154,6 +162,7 @@ func (n *NRI) StopPodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	return nil
 }
 
+// RemovePodSandbox drops a removed pod and its containers.
 func (n *NRI) RemovePodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	n.mu.Lock()
 	delete(n.pods, sb.GetId())
@@ -165,6 +174,7 @@ func (n *NRI) RemovePodSandbox(_ context.Context, sb *api.PodSandbox) error {
 	return nil
 }
 
+// CreateContainer records a new container.
 func (n *NRI) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	sbID := pod.GetId()
 	n.mu.Lock()
@@ -176,6 +186,7 @@ func (n *NRI) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.C
 	return nil, nil, nil
 }
 
+// RemoveContainer drops a container.
 func (n *NRI) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	n.mu.Lock()
 	if m := n.containers[pod.GetId()]; m != nil {

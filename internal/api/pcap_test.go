@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"teletap/internal/fault"
-	"teletap/internal/inspect"
-	"teletap/internal/netinfo"
-	"teletap/internal/trace"
+	"github.com/tsaarni/teletap/internal/fault"
+	"github.com/tsaarni/teletap/internal/inspect"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/trace"
 )
 
 func testFaults() []*fault.Fault {

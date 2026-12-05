@@ -7,10 +7,11 @@ import (
 
 	"github.com/ti-mo/conntrack"
 
-	"teletap/internal/netinfo"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// ConntrackRow is a connection tracking entry. DNAT and SNAT are set when the reply tuple differs from the original.
 type ConntrackRow struct {
 	Pods     []string      `json:"pods"`
 	Proto    string        `json:"proto"`
@@ -24,6 +25,7 @@ type ConntrackRow struct {
 	Bytes    Directions    `json:"bytes"`
 }
 
+// Directions holds a counter for each direction.
 type Directions struct {
 	Original uint64 `json:"original"`
 	Reply    uint64 `json:"reply"`
@@ -32,6 +34,7 @@ type Directions struct {
 var conntrackTCPStates = []string{"NONE", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT",
 	"CLOSE_WAIT", "LAST_ACK", "TIME_WAIT", "CLOSE", "SYN_SENT2"}
 
+// Conntrack lists conntrack entries that match mt and, if onlyPods, involve one of the pods. With del it also deletes them.
 func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]ConntrackRow, error) {
 	podByIP := map[netip.Addr]string{}
 	for _, p := range ps {

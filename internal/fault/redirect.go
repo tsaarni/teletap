@@ -17,7 +17,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 const maxRedirects = 16

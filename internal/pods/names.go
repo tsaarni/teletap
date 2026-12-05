@@ -27,6 +27,7 @@ type nameCache struct {
 	pending chan struct{}
 }
 
+// NameOf returns the pod or Service name for an IP. The names are cached and refreshed at most every 30 seconds.
 func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	c := &r.names
 	ip = ip.Unmap()
@@ -50,6 +51,7 @@ func (r *Resolver) NameOf(ip netip.Addr) (string, bool) {
 	return name, ok
 }
 
+// IsClusterIP reports whether ip is the ClusterIP of a Service.
 func (r *Resolver) IsClusterIP(ip netip.Addr) bool {
 	name, ok := r.NameOf(ip)
 	return ok && strings.HasSuffix(name, ".svc")

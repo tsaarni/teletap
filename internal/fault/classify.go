@@ -1,3 +1,4 @@
+// Package fault injects network faults into pod traffic: delay, loss, rate limits, rejects, DNS answers, resets and redirects.
 package fault
 
 import (
@@ -86,6 +87,9 @@ func newClassifier(entries []tcEntry, peerIsSrc bool, st *classifyState) (*class
 	return objs, st, nil
 }
 
+// fillClassify writes the rules of the tc entries into the classifier BPF maps. Rule i is entry i.
+// Peer networks, ports and DNS names go to separate maps keyed by the rule index. The names map holds
+// a bit mask of rules per name, so several rules can match the same name.
 func fillClassify(objs *classifyObjects, entries []tcEntry, peerIsSrc bool) error {
 	names := map[classifyNameKey]uint32{}
 	for i, e := range entries {

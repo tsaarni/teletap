@@ -12,20 +12,23 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/netns"
 )
 
+// CounterGroup is a set of named kernel counters. Tracked groups are always reported in the deltas.
 type CounterGroup struct {
 	Name     string
 	Counters []Counter
 	Tracked  bool
 }
 
+// Counter is a counter value. Deltas are computed against the start of the capture.
 type Counter struct {
 	Name  string
 	Value uint64
 }
 
+// CounterDeltas returns one line per group with the counters that changed between start and end.
 func CounterDeltas(start, end []CounterGroup) []string {
 	var lines []string
 	before := map[string]CounterGroup{}

@@ -4,7 +4,7 @@
 
 demo:
 	mkdir -p demo/certs
-	go run github.com/tsaarni/certyaml/cmd/certyaml@v0.13.0 -d demo/certs demo/certs.yaml
+	go tool -modfile=tools/go.mod certyaml -d demo/certs demo/certs.yaml
 	kubectl --context kind-$(CLUSTER) create namespace demo --dry-run=client -o yaml | kubectl --context kind-$(CLUSTER) apply -f -
 	kubectl --context kind-$(CLUSTER) -n demo create secret tls echo-cert --cert=demo/certs/echo.pem \
 	  --key=demo/certs/echo-key.pem --dry-run=client -o yaml | kubectl --context kind-$(CLUSTER) apply -f -

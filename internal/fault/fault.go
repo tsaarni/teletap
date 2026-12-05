@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
 type install struct {
@@ -31,6 +31,8 @@ type faultEntry struct {
 	target  pods.Target
 }
 
+// Manager holds the active faults and keeps the kernel state (tc, nftables, redirects) in line with them.
+// Faults are re-applied on a timer, on Trigger, and whenever they change.
 type Manager struct {
 	r       *pods.Resolver
 	onPods  func([]*pods.Pod)
@@ -50,6 +52,7 @@ type Manager struct {
 	subs  map[chan Change]struct{}
 }
 
+// Change describes a fault that was installed, updated, removed or expired.
 type Change struct {
 	Time  time.Time
 	Kind  string
@@ -62,6 +65,7 @@ type pendingChange struct {
 	name string
 }
 
+// New returns a Manager. onPods, if not nil, receives the pod list on each reconcile.
 func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 	return &Manager{
 		r:       r,
@@ -142,6 +146,8 @@ func (m *Manager) Trigger() {
 	}
 }
 
+// InstallPod applies the faults that match a new pod right away, ahead of the next reconcile, so the first
+// packets of the pod are covered. Faults that act on whole connections (close=fin) are left to reconcile.
 func (m *Manager) InstallPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork {
 		return
@@ -233,6 +239,7 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 	}
 }
 
+// Run reconciles every interval and on Trigger. It does not return.
 func (m *Manager) Run(interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -247,6 +254,7 @@ func (m *Manager) Run(interval time.Duration) {
 	}
 }
 
+// Put creates or updates a fault by name and applies it. Putting an unchanged spec keeps its state.
 func (m *Manager) Put(spec Spec) (*Fault, error) {
 	if err := spec.validate(); err != nil {
 		return nil, err
@@ -261,6 +269,8 @@ func (m *Manager) Put(spec Spec) (*Fault, error) {
 	return m.view(m.faults[spec.Name]), nil
 }
 
+// Replace makes specs the complete set of faults and removes the others. On error, the specs before the
+// failing one stay in place.
 func (m *Manager) Replace(specs []Spec) ([]*Fault, error) {
 	names := map[string]bool{}
 	for i := range specs {
@@ -292,6 +302,7 @@ func (m *Manager) Replace(specs []Spec) ([]*Fault, error) {
 	return m.viewAll(), err
 }
 
+// Clear removes all faults and returns them.
 func (m *Manager) Clear() []*Fault {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -334,6 +345,7 @@ func (m *Manager) set(spec Spec) error {
 	return nil
 }
 
+// Delete removes a fault by name and returns it.
 func (m *Manager) Delete(name string) (*Fault, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -354,6 +366,7 @@ func (m *Manager) remove(name, kind string) {
 	m.order = slices.DeleteFunc(m.order, func(n string) bool { return n == name })
 }
 
+// Get returns the fault, or false if no fault has that name.
 func (m *Manager) Get(name string) (*Fault, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -417,6 +430,7 @@ func (m *Manager) view(e *faultEntry) *Fault {
 	return f
 }
 
+// Shutdown removes all faults and their kernel state.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -431,13 +445,7 @@ func (m *Manager) reconcile() {
 	defer cancel()
 	defer m.notify()
 
-	now := time.Now()
-	for _, name := range slices.Clone(m.order) {
-		if e := m.faults[name]; e.expires != nil && now.After(*e.expires) {
-			slog.Info("fault expired", "fault", name)
-			m.remove(name, "expired")
-		}
-	}
+	m.expire()
 	m.syncWatches(ctx)
 	local, err := m.r.List(ctx)
 	if err != nil {
@@ -456,75 +464,7 @@ func (m *Manager) reconcile() {
 		alive[p.Sandbox] = true
 	}
 
-	tcWant := map[string][]tcEntry{}
-	tcNew := map[string]*tcIface{}
-	nftWant := map[string][]nftEntry{}
-	nftNew := map[string]*nftNS{}
-	redirWant := map[string][]redirEntry{}
-	redirNew := map[string]*redirPod{}
-	for _, name := range m.order {
-		e := m.faults[name]
-		e.status.Node = m.r.Node
-		e.status.Pods = []string{}
-		if e.spec.Disabled {
-			e.status.Error = ""
-			continue
-		}
-		installs, err := m.resolve(ctx, e, local)
-		if err != nil {
-			if e.status.Error != err.Error() {
-				slog.Warn("resolving fault failed, keeping last state", "fault", name, "err", err)
-			}
-			e.status.Error = err.Error()
-			installs = nil
-			for _, in := range e.last {
-				if alive[in.pod.Sandbox] {
-					installs = append(installs, in)
-				}
-			}
-		} else {
-			e.status.Error = ""
-			e.last = installs
-		}
-		if e.spec.isFin() {
-			for _, in := range installs {
-				if !slices.Contains(e.status.Pods, in.pod.Ref()) {
-					e.status.Pods = append(e.status.Pods, in.pod.Ref())
-				}
-			}
-			m.syncFin(name, e, installs)
-			continue
-		}
-		for _, in := range installs {
-			if !slices.Contains(e.status.Pods, in.pod.Ref()) {
-				e.status.Pods = append(e.status.Pods, in.pod.Ref())
-			}
-			if e.spec.Action.Redirect != "" {
-				key := in.pod.Sandbox
-				redirWant[key] = append(redirWant[key], e.redirEntry(in))
-				redirNew[key] = &redirPod{pid: in.pod.PID, pod: in.pod.Ref()}
-				continue
-			}
-			if e.spec.Action.Reject {
-				key := in.pod.Sandbox
-				nftWant[key] = append(nftWant[key], nftEntry{Fault: name, Egress: in.egress, Match: in.mt})
-				nftNew[key] = &nftNS{pid: in.pod.PID, pod: in.pod.Ref()}
-				continue
-			}
-			t := &tcIface{pid: in.pod.PID, dev: "eth0", pod: in.pod.Ref(), direction: Egress}
-			if !in.egress {
-				t = &tcIface{pid: 0, dev: in.pod.HostVeth, pod: in.pod.Ref(), direction: Ingress}
-			}
-			key := in.pod.Sandbox + "/" + t.dev
-			var netem NetemSpec
-			if e.spec.Action.Netem != nil {
-				netem = *e.spec.Action.Netem
-			}
-			entry := e.tcEntry(in.mt, netem)
-			tcWant[key] = append(tcWant[key], entry)
-			tcNew[key] = t
-		}
-	}
+	w := m.collectWanted(ctx, local, alive)
 
 	errs := map[string][]string{}
 	note := func(faults []string, err error) {
@@ -532,67 +472,26 @@ func (m *Manager) reconcile() {
 			errs[f] = append(errs[f], err.Error())
 		}
 	}
-	for key, want := range tcWant {
-		t, ok := m.tc[key]
-		if !ok {
-			t = tcNew[key]
-			m.tc[key] = t
-		}
-		if err := t.apply(want); err != nil {
-			slog.Warn("applying tc faults failed", "pod", t.pod, "interface", t.dev, "err", err)
-			note(entryFaults(want), fmt.Errorf("%s %s: %w", t.pod, t.dev, err))
-		}
-	}
-	for key, t := range m.tc {
-		if _, ok := tcWant[key]; !ok {
-			t.apply(nil)
-			delete(m.tc, key)
-		}
-	}
-	for key, want := range nftWant {
-		n, ok := m.nft[key]
-		if !ok {
-			n = nftNew[key]
-			m.nft[key] = n
-		}
-		if err := n.apply(want); err != nil {
-			slog.Warn("applying reject faults failed", "pod", n.pod, "err", err)
-			var fs []string
-			for _, w := range want {
-				fs = append(fs, w.Fault)
-			}
-			note(fs, fmt.Errorf("%s: %w", n.pod, err))
-		}
-	}
-	for key, n := range m.nft {
-		if _, ok := nftWant[key]; !ok {
+	syncGroup(m.tc, w.tc, w.tcNew, note, groupOps[tcEntry, *tcIface]{
+		label:   func(t *tcIface) string { return t.pod + " " + t.dev },
+		faultOf: func(e tcEntry) string { return e.Fault },
+		stale:   func(_ string, t *tcIface) { t.apply(nil) },
+	})
+	syncGroup(m.nft, w.nft, w.nftNew, note, groupOps[nftEntry, *nftNS]{
+		label:   func(n *nftNS) string { return n.pod },
+		faultOf: func(e nftEntry) string { return e.Fault },
+		stale: func(key string, n *nftNS) {
 			if alive[key] {
 				n.apply(nil)
 			}
-			delete(m.nft, key)
-		}
-	}
-	for key, want := range redirWant {
-		rp, ok := m.redir[key]
-		if !ok {
-			rp = redirNew[key]
-			m.redir[key] = rp
-		}
-		if err := rp.apply(want); err != nil {
-			slog.Warn("applying redirect faults failed", "pod", rp.pod, "err", err)
-			var fs []string
-			for _, w := range want {
-				fs = append(fs, w.Fault)
-			}
-			note(fs, fmt.Errorf("%s: %w", rp.pod, err))
-		}
-	}
-	for key, rp := range m.redir {
-		if _, ok := redirWant[key]; !ok {
-			rp.apply(nil)
-			delete(m.redir, key)
-		}
-	}
+		},
+	})
+	syncGroup(m.redir, w.redir, w.redirNew, note, groupOps[redirEntry, *redirPod]{
+		label:   func(r *redirPod) string { return r.pod },
+		faultOf: func(e redirEntry) string { return e.Fault },
+		stale:   func(_ string, r *redirPod) { r.apply(nil) },
+	})
+
 	for name, st := range m.fin {
 		if e := m.faults[name]; e == nil || !e.spec.isFin() || e.spec.Disabled {
 			st.stop()
@@ -605,6 +504,144 @@ func (m *Manager) reconcile() {
 				es = append([]string{e.status.Error}, es...)
 			}
 			e.status.Error = strings.Join(es, ", ")
+		}
+	}
+}
+
+func (m *Manager) expire() {
+	now := time.Now()
+	for _, name := range slices.Clone(m.order) {
+		if e := m.faults[name]; e.expires != nil && now.After(*e.expires) {
+			slog.Info("fault expired", "fault", name)
+			m.remove(name, "expired")
+		}
+	}
+}
+
+// wanted is the desired kernel state per backend, keyed by sandbox (or
+// sandbox/device for tc), plus the objects to create for new keys.
+type wanted struct {
+	tc       map[string][]tcEntry
+	tcNew    map[string]*tcIface
+	nft      map[string][]nftEntry
+	nftNew   map[string]*nftNS
+	redir    map[string][]redirEntry
+	redirNew map[string]*redirPod
+}
+
+func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive map[string]bool) *wanted {
+	w := &wanted{
+		tc:       map[string][]tcEntry{},
+		tcNew:    map[string]*tcIface{},
+		nft:      map[string][]nftEntry{},
+		nftNew:   map[string]*nftNS{},
+		redir:    map[string][]redirEntry{},
+		redirNew: map[string]*redirPod{},
+	}
+	for _, name := range m.order {
+		e := m.faults[name]
+		e.status.Node = m.r.Node
+		e.status.Pods = []string{}
+		if e.spec.Disabled {
+			e.status.Error = ""
+			continue
+		}
+		installs := m.resolveOrKeep(ctx, name, e, local, alive)
+		for _, in := range installs {
+			if !slices.Contains(e.status.Pods, in.pod.Ref()) {
+				e.status.Pods = append(e.status.Pods, in.pod.Ref())
+			}
+		}
+		if e.spec.isFin() {
+			m.syncFin(name, e, installs)
+			continue
+		}
+		for _, in := range installs {
+			w.add(name, e, in)
+		}
+	}
+	return w
+}
+
+// resolveOrKeep resolves the fault. On failure it returns the last known
+// installs whose pods are still alive.
+func (m *Manager) resolveOrKeep(ctx context.Context, name string, e *faultEntry, local []*pods.Pod, alive map[string]bool) []install {
+	installs, err := m.resolve(ctx, e, local)
+	if err == nil {
+		e.status.Error = ""
+		e.last = installs
+		return installs
+	}
+	if e.status.Error != err.Error() {
+		slog.Warn("resolving fault failed, keeping last state", "fault", name, "err", err)
+	}
+	e.status.Error = err.Error()
+	var kept []install
+	for _, in := range e.last {
+		if alive[in.pod.Sandbox] {
+			kept = append(kept, in)
+		}
+	}
+	return kept
+}
+
+func (w *wanted) add(name string, e *faultEntry, in install) {
+	if e.spec.Action.Redirect != "" {
+		key := in.pod.Sandbox
+		w.redir[key] = append(w.redir[key], e.redirEntry(in))
+		w.redirNew[key] = &redirPod{pid: in.pod.PID, pod: in.pod.Ref()}
+		return
+	}
+	if e.spec.Action.Reject {
+		key := in.pod.Sandbox
+		w.nft[key] = append(w.nft[key], nftEntry{Fault: name, Egress: in.egress, Match: in.mt})
+		w.nftNew[key] = &nftNS{pid: in.pod.PID, pod: in.pod.Ref()}
+		return
+	}
+	t := &tcIface{pid: in.pod.PID, dev: "eth0", pod: in.pod.Ref(), direction: Egress}
+	if !in.egress {
+		t = &tcIface{pid: 0, dev: in.pod.HostVeth, pod: in.pod.Ref(), direction: Ingress}
+	}
+	key := in.pod.Sandbox + "/" + t.dev
+	var netem NetemSpec
+	if e.spec.Action.Netem != nil {
+		netem = *e.spec.Action.Netem
+	}
+	w.tc[key] = append(w.tc[key], e.tcEntry(in.mt, netem))
+	w.tcNew[key] = t
+}
+
+type groupOps[E any, T interface{ apply([]E) error }] struct {
+	label   func(T) string
+	faultOf func(E) string
+	stale   func(key string, t T)
+}
+
+// syncGroup applies the wanted entries to each backend object, creating
+// missing ones from fresh, and tears down objects with no entries left.
+func syncGroup[E any, T interface{ apply([]E) error }](
+	cur map[string]T, want map[string][]E, fresh map[string]T,
+	note func([]string, error), ops groupOps[E, T],
+) {
+	for key, entries := range want {
+		t, ok := cur[key]
+		if !ok {
+			t = fresh[key]
+			cur[key] = t
+		}
+		if err := t.apply(entries); err != nil {
+			slog.Warn("applying faults failed", "target", ops.label(t), "err", err)
+			var fs []string
+			for _, e := range entries {
+				fs = append(fs, ops.faultOf(e))
+			}
+			note(fs, fmt.Errorf("%s: %w", ops.label(t), err))
+		}
+	}
+	for key, t := range cur {
+		if _, ok := want[key]; !ok {
+			ops.stale(key, t)
+			delete(cur, key)
 		}
 	}
 }

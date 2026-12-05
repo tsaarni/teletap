@@ -1,3 +1,4 @@
+// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack and trace events.
 package api
 
 import (
@@ -17,17 +18,18 @@ import (
 	"strings"
 	"time"
 
-	"teletap/internal/fault"
-	"teletap/internal/inspect"
-	"teletap/internal/netinfo"
-	"teletap/internal/pcapng"
-	"teletap/internal/pods"
-	"teletap/internal/trace"
+	"github.com/tsaarni/teletap/internal/fault"
+	"github.com/tsaarni/teletap/internal/inspect"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/pcapng"
+	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/trace"
 )
 
 //go:embed openapi.yaml
 var openapi []byte
 
+// Server holds the agent components behind the HTTP API.
 type Server struct {
 	Pods         *pods.Resolver
 	Faults       *fault.Manager
@@ -36,6 +38,7 @@ type Server struct {
 	Version      string
 }
 
+// Handler returns the HTTP handler serving all API routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	for pattern, h := range s.routes() {
@@ -66,11 +69,12 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 	}
 }
 
-func serveOpenAPI(w http.ResponseWriter, r *http.Request) {
+func serveOpenAPI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/yaml")
 	w.Write(openapi)
 }
 
+// Info is the response of the root endpoint.
 type Info struct {
 	Node     string   `json:"node"`
 	Version  string   `json:"version"`
@@ -78,12 +82,13 @@ type Info struct {
 	Features Features `json:"features"`
 }
 
+// Features reports which optional features are available on this node.
 type Features struct {
 	Tracing      bool   `json:"tracing"`
 	TracingError string `json:"tracing_error,omitempty"`
 }
 
-func (s *Server) info(w http.ResponseWriter, r *http.Request) {
+func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, Info{
 		Node:     s.Pods.Node,
 		Version:  s.Version,
@@ -114,7 +119,7 @@ func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, svcs)
 }
 
-func (s *Server) listFaults(w http.ResponseWriter, r *http.Request) {
+func (s *Server) listFaults(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, s.Faults.List())
 }
 
@@ -168,7 +173,7 @@ func (s *Server) deleteFault(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, f)
 }
 
-func (s *Server) clearFaults(w http.ResponseWriter, r *http.Request) {
+func (s *Server) clearFaults(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, s.Faults.Clear())
 }
 

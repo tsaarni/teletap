@@ -10,12 +10,13 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
-	"teletap/internal/inspect"
-	"teletap/internal/netinfo"
-	"teletap/internal/netns"
-	"teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/inspect"
+	"github.com/tsaarni/teletap/internal/netinfo"
+	"github.com/tsaarni/teletap/internal/netns"
+	"github.com/tsaarni/teletap/internal/pods"
 )
 
+// KilledConn is a connection that Kill acted on. Error is set if it could not be closed.
 type KilledConn struct {
 	Pod    string        `json:"pod"`
 	Local  *netinfo.Addr `json:"local,omitempty"`
@@ -32,6 +33,8 @@ func killable(state uint8) bool {
 	return true
 }
 
+// KillRequest selects the connections to close. With Fin the owner process's socket is shut down for
+// writing, which sends FIN. Otherwise the socket is destroyed, which sends RST.
 type KillRequest struct {
 	pods.Selection
 	Fin bool `json:"fin,omitempty"`
@@ -43,6 +46,7 @@ type killTarget struct {
 	sock *netlink.Socket
 }
 
+// Kill closes the TCP connections that match req, in the pods on this node.
 func (m *Manager) Kill(ctx context.Context, req KillRequest) ([]KilledConn, error) {
 	sel := req.Selection
 	if len(sel.Pods) == 0 {
