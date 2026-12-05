@@ -237,15 +237,24 @@ func openPacketSocket(pid int, iface string) (int, Interface, error) {
 		return -1, Interface{}, err
 	}
 	// SO_RCVBUFFORCE (CAP_NET_ADMIN) is not capped by net.core.rmem_max.
-	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8<<20) != nil {
-		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 8<<20)
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, socketBuffer) != nil {
+		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, socketBuffer)
 	}
 	unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
 	unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1)
-	tv := unix.NsecToTimeval(int64(250 * time.Millisecond))
+	tv := unix.NsecToTimeval(int64(readTimeout))
 	unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
 	return fd, info, nil
 }
+
+const (
+	// socketBuffer is the capture socket's receive buffer: packets the
+	// kernel holds for the reader before dropping (kernel drops).
+	socketBuffer = 8 << 20
+	// readTimeout is how long a read waits for a packet, so the reader
+	// notices the capture ending without traffic.
+	readTimeout = 250 * time.Millisecond
+)
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 

@@ -24,10 +24,12 @@ import (
 //     the read timeout) and after a user drop. Drops not yet reported, kernel
 //     and user, go with the next queued packet (epb_dropcount).
 //   - The writer encodes and writes queued packets, notes from the
-//     annotators' Events goroutines as they arrive and interface statistics
-//     every isbEvery. It is the only writer to the client. A write error
-//     stops the reader. It also calls the other annotator functions, so their
-//     lookups never hold up reading.
+//     annotators' Events goroutines and interface statistics every isbEvery.
+//     It writes packets and notes in time order, each once hold old, so that
+//     the other, coming by a slower path, can still go before it. It is the
+//     only writer to the client. A write error stops the reader. It also
+//     calls the other annotator functions, so their lookups never hold up
+//     reading.
 //
 // When the reader stops (ctx done, count packets queued, a read error) it
 // closes the queue; the writer writes what is left and returns, and the final
@@ -35,15 +37,42 @@ import (
 // would not reach it, so then the reason only goes to the log. The Events
 // goroutines are stopped once the writer is done, then the annotators closed.
 
-// tuning are the stream's limits; tests shorten them.
+// The stream's limits and intervals.
+const (
+	// queueBytes is how much captured data may wait for the writer, e.g.
+	// for a slow client; more is dropped (user drops). Bytes, not packets:
+	// veth GSO frames are often 32-64 KB.
+	queueBytes = 16 << 20
+	// queuePackets is how many packets may wait for the writer.
+	queuePackets = 1 << 16
+	// notesBuffer is how many notes may wait for the writer before the
+	// annotators' Events goroutines block.
+	notesBuffer = 256
+	// orderHold is how long the writer holds each packet and note before
+	// writing them in time order. Notes come by a slower path than packets
+	// (eBPF ring buffer, tracer, annotator), up to a few milliseconds slower
+	// as measured; a note later than orderHold goes after newer packets. The
+	// stream to the client runs orderHold behind, and queueBytes fills in it
+	// only above 6 Gbps.
+	orderHold = 20 * time.Millisecond
+	// statsEvery is how often the reader reads the socket's
+	// PACKET_STATISTICS for drop counts.
+	statsEvery = 250 * time.Millisecond
+	// isbEvery is how often interface statistics are written.
+	isbEvery = 5 * time.Second
+)
+
+// tuning are the constants above for one stream; tests shorten them.
 type tuning struct {
-	queueBytes int64         // packets waiting for the client, in bytes
-	statsEvery time.Duration // PACKET_STATISTICS reads
-	isbEvery   time.Duration // periodic interface statistics
+	queueBytes int64
+	statsEvery time.Duration
+	isbEvery   time.Duration
+	hold       time.Duration
 }
 
-// Queue bytes, not packets: veth GSO frames are often 32-64 KB.
-var defaultTuning = tuning{queueBytes: 16 << 20, statsEvery: 250 * time.Millisecond, isbEvery: 5 * time.Second}
+var defaultTuning = tuning{
+	queueBytes: queueBytes, statsEvery: statsEvery, isbEvery: isbEvery, hold: orderHold,
+}
 
 // source is where packets come from: the socket, or a fake in tests.
 type source interface {
@@ -72,7 +101,7 @@ type queue struct {
 }
 
 func newQueue(maxBytes int64) *queue {
-	return &queue{ch: make(chan *packet, 1<<16), max: maxBytes}
+	return &queue{ch: make(chan *packet, queuePackets), max: maxBytes}
 }
 
 // push queues p without blocking: false if the queue is full.
@@ -129,7 +158,7 @@ func (c *Capture) stream(
 	q := newQueue(tn.queueBytes)
 	rctx, stop := context.WithCancel(ctx)
 	defer stop()
-	notes := make(chan Note, 256)
+	notes := make(chan Note, notesBuffer)
 	var events sync.WaitGroup
 	for _, a := range o.Annotators {
 		if a.Events != nil {
@@ -137,7 +166,7 @@ func (c *Capture) stream(
 		}
 	}
 	werr := make(chan error, 1)
-	go func() { werr <- writeLoop(q, notes, enc, flush, st, tn.isbEvery, stop) }()
+	go func() { werr <- writeLoop(q, notes, enc, flush, st, tn, stop) }()
 	reason, err := readLoop(rctx, src, q, f, o, st, tn.statsEvery)
 	close(q.ch)
 	wErr := <-werr // the writer has written what was queued
@@ -240,28 +269,80 @@ func readLoop(
 	}
 }
 
-// writeLoop writes queued packets, notes as they arrive and statistics every
-// isbEvery, until the queue is closed and empty. On a write error it stops
-// the reader and returns the error.
+// writeLoop writes queued packets, notes and statistics every isbEvery, until
+// the queue is closed and empty. Packets and notes are written in time order,
+// each once tn.hold old: a packet waits for notes arriving with earlier
+// times, a note for an earlier packet, or a later one, in the queue. The notes
+// left at the end go after the packets. On a write error it stops the reader
+// and returns the error.
 func writeLoop(
-	q *queue, notes <-chan Note, enc encoder, flush func(), st *streamStats, isbEvery time.Duration,
-	stop func(),
+	q *queue, notes <-chan Note, enc encoder, flush func(), st *streamStats, tn tuning, stop func(),
 ) error {
-	tick := time.NewTicker(isbEvery)
+	tick := time.NewTicker(tn.isbEvery)
 	defer tick.Stop()
+	hold := time.NewTimer(time.Hour)
+	hold.Stop()
+	var pending []Note // by Time
+	add := func(n Note) {
+		i := slices.IndexFunc(pending, func(m Note) bool { return m.Time.After(n.Time) })
+		if i < 0 {
+			i = len(pending)
+		}
+		pending = slices.Insert(pending, i, n)
+	}
+	// writeNotes writes the pending notes up to t.
+	writeNotes := func(t time.Time) error {
+		for len(pending) > 0 && !pending[0].Time.After(t) {
+			if err := enc.note(&pending[0]); err != nil {
+				return err
+			}
+			pending = pending[1:]
+		}
+		return nil
+	}
 	for {
+		var held <-chan time.Time
+		if len(pending) > 0 && len(q.ch) == 0 {
+			hold.Reset(time.Until(pending[0].Time.Add(tn.hold)))
+			held = hold.C
+		}
 		var err error
 		select {
 		case p, ok := <-q.ch:
-			if !ok {
-				return nil
+			if !ok { // the reader is done: write the notes left
+				if len(pending) == 0 {
+					return nil
+				}
+				if err = writeNotes(pending[len(pending)-1].Time); err == nil {
+					flush()
+				}
+				return err
 			}
 			q.bytes.Add(-int64(len(p.data)))
-			if err = enc.packet(p); err == nil {
-				st.written.Add(1)
+			if wait := time.Until(p.ts.Add(tn.hold)); wait > 0 {
+				hold.Reset(wait)
+				for waiting := true; waiting; {
+					select {
+					case n := <-notes:
+						add(n)
+					case <-hold.C:
+						waiting = false
+					}
+				}
+			}
+			for range len(notes) { // ones that arrived with p, for writeNotes
+				add(<-notes)
+			}
+			if err = writeNotes(p.ts); err == nil {
+				if err = enc.packet(p); err == nil {
+					st.written.Add(1)
+				}
 			}
 		case n := <-notes:
-			err = enc.note(&n)
+			add(n)
+			continue
+		case <-held:
+			err = writeNotes(time.Now().Add(-tn.hold))
 		case <-tick.C:
 			err = enc.stats(st)
 		}

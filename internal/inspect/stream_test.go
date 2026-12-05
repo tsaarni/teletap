@@ -213,7 +213,7 @@ func (w *testWriter) Write(b []byte) (int, error) {
 	return w.buf.Write(b)
 }
 
-var fast = tuning{queueBytes: 16 << 20, statsEvery: time.Millisecond, isbEvery: time.Hour}
+var fast = tuning{queueBytes: 16 << 20, statsEvery: time.Millisecond, isbEvery: time.Hour, hold: time.Millisecond}
 
 func runStream(t *testing.T, ctx context.Context, src source, w *testWriter, o StreamOptions, tn tuning) []ngBlock {
 	t.Helper()
@@ -675,4 +675,100 @@ func TestStreamEvents(t *testing.T) {
 	if err == nil || strings.Join(log, "|") != "a closed" {
 		t.Errorf("begin failed: err %v, log %q", err, log)
 	}
+}
+
+// recEncoder records what is written; the first packet waits for gate.
+type recEncoder struct {
+	mu      sync.Mutex
+	log     []string
+	entered chan struct{} // closed when the first packet is being written
+	gate    chan struct{}
+}
+
+func (e *recEncoder) add(s string) { e.mu.Lock(); e.log = append(e.log, s); e.mu.Unlock() }
+
+func (e *recEncoder) got() string { e.mu.Lock(); defer e.mu.Unlock(); return strings.Join(e.log, " ") }
+
+func (e *recEncoder) begin() error { return nil }
+
+func (e *recEncoder) packet(p *packet) error {
+	if e.entered != nil {
+		close(e.entered)
+		e.entered = nil
+		<-e.gate
+	}
+	e.add(fmt.Sprintf("p%d", p.ts.Nanosecond()))
+	return nil
+}
+
+func (e *recEncoder) note(n *Note) error             { e.add(n.Message); return nil }
+func (e *recEncoder) stats(*streamStats) error       { return nil }
+func (e *recEncoder) end(*streamStats, string) error { return nil }
+
+// TestWriteLoopNoteOrder: notes are written between the packets in time
+// order, even when they arrive after later packets were queued or written
+// late; with the queue empty they are held for the hold, and the ones left
+// are written when the queue closes.
+func TestWriteLoopNoteOrder(t *testing.T) {
+	at := func(ns int) time.Time { return time.Unix(1, int64(ns)) }
+	q := newQueue(1 << 20)
+	notes := make(chan Note, 8)
+	enc := &recEncoder{entered: make(chan struct{}), gate: make(chan struct{})}
+	entered := enc.entered
+	tn := fast
+	tn.hold = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- writeLoop(q, notes, enc, func() {}, &streamStats{}, tn, func() {}) }()
+	waitFor := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); enc.got() != want; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("written %q, want %q", enc.got(), want)
+			}
+		}
+	}
+
+	// The writer lags: packets 20 and 30 are queued, then notes for 15 and
+	// 40 arrive.
+	q.push(&packet{ts: at(10), data: []byte{1}})
+	<-entered
+	q.push(&packet{ts: at(20), data: []byte{1}})
+	q.push(&packet{ts: at(30), data: []byte{1}})
+	notes <- Note{Time: at(40), Message: "n40"}
+	notes <- Note{Time: at(15), Message: "n15"}
+	close(enc.gate)
+	waitFor("p10 n15 p20 p30 n40") // n40 is long past its hold
+
+	// A current note waits for packets captured before it, then is written
+	// with no more packets.
+	start := time.Now()
+	notes <- Note{Time: start, Message: "now"}
+	waitFor("p10 n15 p20 p30 n40 now")
+	if d := time.Since(start); d < tn.hold {
+		t.Errorf("written after %v, want a hold of %v", d, tn.hold)
+	}
+
+	// A current packet waits for a note before it that comes by a slower
+	// path.
+	start = time.Now()
+	q.push(&packet{ts: start, data: []byte{1}})
+	time.Sleep(5 * time.Millisecond)
+	notes <- Note{Time: start.Add(-time.Millisecond), Message: "slow"}
+	want := fmt.Sprintf("p10 n15 p20 p30 n40 now slow p%d", start.Nanosecond())
+	waitFor(want)
+	if d := time.Since(start); d < tn.hold {
+		t.Errorf("packet written after %v, want a hold of %v", d, tn.hold)
+	}
+
+	// At the end, held notes are written in time order.
+	notes <- Note{Time: time.Now().Add(time.Hour), Message: "late"}
+	notes <- Note{Time: time.Now().Add(time.Minute), Message: "soon"}
+	for len(notes) > 0 {
+		time.Sleep(time.Millisecond)
+	}
+	close(q.ch)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(want + " soon late")
 }
