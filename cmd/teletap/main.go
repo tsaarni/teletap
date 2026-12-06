@@ -15,6 +15,7 @@ import (
 	"github.com/tsaarni/teletap/internal/api"
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
+	"github.com/tsaarni/teletap/internal/gotls"
 	"github.com/tsaarni/teletap/internal/pods"
 	"github.com/tsaarni/teletap/internal/profile"
 	"github.com/tsaarni/teletap/internal/recording"
@@ -55,6 +56,14 @@ func main() {
 	} else {
 		s.Tracer, onPods = t, t.Watch
 		go t.Run()
+	}
+	if s.Tracer != nil {
+		if g, err := gotls.New(); err != nil {
+			slog.Warn("TLS keys of Go programs unavailable", "err", err)
+			s.GoTLSError = err.Error()
+		} else {
+			s.GoTLS = g
+		}
 	}
 	if p, err := profile.New(node); err != nil {
 		slog.Warn("CPU profiling unavailable", "err", err)

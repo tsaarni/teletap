@@ -5,9 +5,10 @@
 #   hog        a sidecar of tls-client that idles under a memory limit, with an
 #              emptyDir at /data; the demo scripts run memory, CPU and disk
 #              load in it.
-# Both TLS ends write their session keys to $SSLKEYLOGFILE, for decrypting
-# captures. The files grow without limit: demo only. The server certificate is
-# the Secret echo-cert, created by make demo.
+# echoserver writes its TLS session keys to $SSLKEYLOGFILE; the file grows
+# without limit: demo only. tls-client has none: teletap takes the keys of Go
+# programs from crypto/tls itself. The server certificate is the Secret
+# echo-cert, created by make demo.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -118,9 +119,10 @@ spec:
         image: teletap-demo-client:latest
         imagePullPolicy: Never
         args: ["-url", "https://echo/", "-rps", "2", "-keepalive=false"]
-        env:
-        - name: SSLKEYLOGFILE
-          value: /tmp/tls-keys.log
+        # Not needed for capture.py: teletap takes the keys from crypto/tls.
+        # env:
+        # - name: SSLKEYLOGFILE
+        #   value: /tmp/tls-keys.log
         ports:
         - name: metrics
           containerPort: 9090

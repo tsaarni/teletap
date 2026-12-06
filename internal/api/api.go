@@ -20,6 +20,7 @@ import (
 
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
+	"github.com/tsaarni/teletap/internal/gotls"
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/pcapng"
 	"github.com/tsaarni/teletap/internal/pods"
@@ -39,8 +40,10 @@ type Server struct {
 	Recordings   *recording.Manager
 	Tracer       *trace.Tracer
 	Profiler     *profile.Profiler
+	GoTLS        *gotls.Prober
 	Events       *event.Hub
 	TracingError string
+	GoTLSError   string
 	ProfileError string
 	Version      string
 }
@@ -305,18 +308,54 @@ func (s *Server) annotators(ctx context.Context, pod *pods.Pod, tlsKeys bool) []
 		as = append(as, processComments(owner))
 	}
 	if tlsKeys {
-		as = append(as, tlsKeysAnnotator(owner, why))
+		as = append(as, s.tlsKeysAnnotator(pod, owner, why))
 	}
 	return as
 }
 
-func tlsKeysAnnotator(owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), why string) inspect.Annotator {
-	if owner == nil {
+// tlsKeysAnnotator takes TLS keys from the pod's Go programs, probing those it starts during the
+// capture, and from the SSLKEYLOGFILE of the sockets' owners.
+func (s *Server) tlsKeysAnnotator(
+	pod *pods.Pod, owner func(proto uint8, local, remote netip.AddrPort) (inspect.Process, bool), why string,
+) inspect.Annotator {
+	if s.Tracer == nil {
 		return inspect.Annotator{Start: func() []string {
-			return []string{"TLS keys: none in this capture, the sockets' owning processes are unknown: " + why}
+			return []string{"TLS keys: none in this capture, tracing is unavailable: " + s.TracingError}
 		}}
 	}
-	return inspect.TLSKeys(owner)
+	src := inspect.TLSKeySources{Owner: owner, OwnerWhy: why, GoWhy: s.GoTLSError}
+	var sess *gotls.Session
+	if s.GoTLS != nil {
+		var err error
+		if sess, err = s.GoTLS.Start(pod.PID); err != nil {
+			src.GoWhy = err.Error()
+		} else {
+			src.Go = sess
+		}
+	}
+	a := inspect.TLSKeys(src)
+	if sess == nil {
+		return a
+	}
+	events, ref, closeKeys := s.Events.Subscribe(), pod.Ref(), a.Close
+	a.Events = func(ctx context.Context, _ chan<- inspect.Note) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case e := <-events:
+				if e.Pod == ref && e.EventName == event.ProcessExec {
+					sess.Probe(e.PID)
+				}
+			}
+		}
+	}
+	a.Close = func() {
+		s.Events.Unsubscribe(events)
+		sess.Close()
+		closeKeys()
+	}
+	return a
 }
 
 const faultChangesNote = "Injected faults are systemd journal entries (TELETAP_EVENT_NAME=fault.*): one per " +

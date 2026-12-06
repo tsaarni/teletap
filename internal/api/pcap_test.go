@@ -308,9 +308,8 @@ func TestPcapTLSKeysParam(t *testing.T) {
 func TestTLSKeysUnavailable(t *testing.T) {
 	s := &Server{TracingError: "no BTF"}
 	owner, why := s.flowOwner(context.Background(), nil)
-	a := tlsKeysAnnotator(owner, why)
-	if a.Secrets != nil || strings.Join(a.Start(), "|") !=
-		"TLS keys: none in this capture, the sockets' owning processes are unknown: tracing is unavailable: no BTF" {
+	a := s.tlsKeysAnnotator(nil, owner, why)
+	if a.Secrets != nil || strings.Join(a.Start(), "|") != "TLS keys: none in this capture, tracing is unavailable: no BTF" {
 		t.Errorf("%q", a.Start())
 	}
 }

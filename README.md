@@ -96,14 +96,14 @@ Besides the packets, the file records:
 | Between packets | TCP events (eBPF) | `TCP retransmit 10.244.1.5:40000 -> 10.96.0.20:80 (ESTABLISHED)` |
 | | kernel drops, with reason | `kernel drop TCP …: QDISC_DROP (netem loss or full queue)` |
 | | injected faults: active at start, changes, counters at the end, with the fault and its counters as JSON | `injected fault slow installed: …` |
-| Before the packets needing them (`tls_keys=true`) | TLS session keys of the handshakes in the capture, from the app's `SSLKEYLOGFILE`: Wireshark decrypts without setup | `SERVER_HANDSHAKE_TRAFFIC_SECRET …` |
+| Before the packets needing them (`tls_keys=true`) | TLS session keys of the handshakes in the capture, from Go programs' `crypto/tls` (no setup) or the app's `SSLKEYLOGFILE`: Wireshark decrypts without setup | `SERVER_HANDSHAKE_TRAFFIC_SECRET …` |
 | Final statistics, also as the `capture.stop` event | stop reason, packet counts and counter changes | `injected fault slow: matched 188, …, netem egress eth0 dropped 22` |
 
 Events are pcapng systemd journal entries; Wireshark shows them as rows in the packet list. The Wireshark plugin [skill/wireshark/teletap.lua](skill/wireshark/teletap.lua) turns the events and comments into `teletap.*` fields you can filter on; copy it to your Lua plugins folder (Help → About Wireshark → Folders). TCP events carry the connection's [Community ID](https://github.com/corelight/community-id-spec). Enable the `communityid` protocol in Wireshark (Analyze → Enabled Protocols) and filter with `communityid.hash == "1:…" or teletap.community_id == "1:…"` to see an event with its packets.
 
 ## Try it in kind
 
-This command creates a kind cluster, installs teletap and starts a demo application: an HTTP client and an HTTPS client of echoserver. The HTTPS ends log their TLS keys (`SSLKEYLOGFILE`), so their captures can be decrypted. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go tool`, so only Go is needed):
+This command creates a kind cluster, installs teletap and starts a demo application: an HTTP client and an HTTPS client of echoserver. Both are Go programs, so teletap takes their TLS keys from `crypto/tls` and their captures can be decrypted. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go tool`, so only Go is needed):
 
 ```bash
 make cluster deploy demo

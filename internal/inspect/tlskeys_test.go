@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -253,8 +254,9 @@ func TestTLSKeys(t *testing.T) {
 	}
 	check("flow 6, complete", a.Secrets(flow(443, 6), appData), "")
 
-	want := "tls keys: 5 handshakes seen, 3 with keys; 1 with the socket owner unknown; " +
-		"1 of processes without SSLKEYLOGFILE (or unreadable); 1 key log files read"
+	want := "tls keys: 5 handshakes seen, 3 with keys (0 from Go, 3 from SSLKEYLOGFILE); " +
+		"1 with the socket owner unknown; " +
+		"1 of processes neither probed as Go nor with SSLKEYLOGFILE (or unreadable); 1 key log files read"
 	if got := a.End(); strings.Join(got, "|") != want {
 		t.Errorf("End %q\nwant %q", got, want)
 	}
@@ -275,8 +277,89 @@ func TestTLSKeysLate(t *testing.T) {
 	}
 	appendFile(t, keys, keyLines(1, "CLIENT_RANDOM"))
 	a.Secrets(f, tlsRecord(23, nil))
-	if got := a.End()[0]; !strings.HasPrefix(got, "tls keys: 1 handshakes seen, 1 with keys (1 written after encrypted packets") {
+	if got := a.End()[0]; !strings.HasPrefix(got, "tls keys: 1 handshakes seen, 1 with keys (0 from Go, 1 from SSLKEYLOGFILE), 1 written after encrypted packets") {
 		t.Errorf("End %q", got)
+	}
+}
+
+type fakeGoKeys struct {
+	lines  chan []byte
+	probed map[int]bool
+}
+
+func (g *fakeGoKeys) Lines() <-chan []byte { return g.lines }
+func (g *fakeGoKeys) Probed(pid int) bool  { return g.probed[pid] }
+func (g *fakeGoKeys) Summary() []string    { return []string{"go summary"} }
+
+func (g *fakeGoKeys) send(s string) {
+	for l := range strings.Lines(s) {
+		g.lines <- []byte(l)
+	}
+}
+
+func TestTLSKeysFromGo(t *testing.T) {
+	proc, keys := fakeProc(t)
+	g := &fakeGoKeys{lines: make(chan []byte, 100), probed: map[int]bool{7: true, 8: true}}
+	pids := map[uint16]int{443: 7, 8443: 8, 9443: 9}
+	k := newTLSKeys(func(_ uint8, local, _ netip.AddrPort) (Process, bool) {
+		pid, ok := pids[local.Port()]
+		return Process{PID: pid}, ok
+	}, proc)
+	k.goKeys = g
+	a := k.annotator()
+	defer a.Close()
+	flow := func(port uint16, r byte) Flow {
+		return Flow{Proto: tcp, Src: ap(fmt.Sprintf("10.0.0.%d:40000", r)), Dst: ap(fmt.Sprintf("10.0.0.10:%d", port))}
+	}
+	check := func(name string, got []byte, want string) {
+		t.Helper()
+		if string(got) != want {
+			t.Errorf("%s: %q\nwant %q", name, got, want)
+		}
+	}
+	appData := tlsRecord(23, make([]byte, 20))
+	all := append(slices.Clone(tls13Handshakes), tls13Traffic...)
+
+	// Keys that come before the ClientHello wait for it.
+	g.send(keyLines(1, tls13Handshakes...))
+	check("hello 1", a.Secrets(flow(443, 1), clientHello(1)), keyLines(1, tls13Handshakes...))
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		g.send(keyLines(1, tls13Traffic...))
+	}()
+	check("flow 1, waited", a.Secrets(flow(443, 1), appData), keyLines(1, tls13Traffic...))
+
+	// Pid 7 is probed and has SSLKEYLOGFILE: a key from both is written once.
+	appendFile(t, keys, keyLines(2, all...))
+	g.send(keyLines(2, tls13Handshakes[0]))
+	check("hello 2, both", a.Secrets(flow(443, 2), clientHello(2)), keyLines(2, tls13Handshakes[0])+keyLines(2, all[1:]...))
+	g.send(keyLines(2, all...))
+	check("flow 2, duplicates", a.Secrets(flow(443, 2), appData), "")
+
+	// The owner is unknown, but Go keys come.
+	g.send(keyLines(3, "CLIENT_RANDOM"))
+	check("hello 3, no owner", a.Secrets(flow(80, 3), clientHello(3)), keyLines(3, "CLIENT_RANDOM"))
+	check("hello 4, probed, no key log", a.Secrets(flow(8443, 4), clientHello(4)), "")
+	check("hello 5, not probed, key log", a.Secrets(flow(9443, 5), clientHello(5)), "")
+	check("hello 6, no owner, no keys", a.Secrets(flow(80, 6), clientHello(6)), "")
+
+	want := "tls keys: 6 handshakes seen, 3 with keys (3 from Go, 1 from SSLKEYLOGFILE); " +
+		"1 with the socket owner unknown; 1 of probed Go programs without keys from crypto/tls; " +
+		"1 not in the key log; 1 key log files read|go summary"
+	if got := strings.Join(a.End(), "|"); got != want {
+		t.Errorf("End %q\nwant %q", got, want)
+	}
+}
+
+func TestTLSKeysSources(t *testing.T) {
+	a := TLSKeys(TLSKeySources{OwnerWhy: "no owners", GoWhy: "no uprobes"})
+	want := tlsKeysNote + "|TLS keys from Go programs: unavailable: no uprobes|" +
+		"TLS keys from SSLKEYLOGFILE: unavailable, the sockets' owning processes are unknown: no owners"
+	if got := strings.Join(a.Start(), "|"); got != want {
+		t.Errorf("Start %q", got)
+	}
+	if got := a.Secrets(Flow{Proto: tcp, Src: ap("10.0.0.1:40000"), Dst: ap("10.0.0.10:443")}, clientHello(1)); got != nil {
+		t.Errorf("secrets %q", got)
 	}
 }
 
