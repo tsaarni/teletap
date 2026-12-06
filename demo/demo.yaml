@@ -1,7 +1,8 @@
 # Demo for teletap: clients sending steady load to echoserver.
 #   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive)
 #   tls-client -> Service echo:443 -> echoserver:8443 (HTTPS, a new connection
-#                 per request)
+#                 per request, reset when closed: RSTs alone do not show that
+#                 a close="reset" fault acted)
 #   hog        a sidecar of tls-client that idles under a memory limit, with an
 #              emptyDir at /data; the demo scripts run memory, CPU and disk
 #              load in it.
