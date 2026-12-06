@@ -16,6 +16,7 @@ import (
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/fault"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/profile"
 	"github.com/tsaarni/teletap/internal/recording"
 	"github.com/tsaarni/teletap/internal/resource"
 	"github.com/tsaarni/teletap/internal/trace"
@@ -23,6 +24,8 @@ import (
 
 var version = "dev"
 
+// main serves the API until SIGTERM or SIGINT. Tracing and profiling are optional: when the kernel
+// lacks them, GET / says why and the rest works.
 func main() {
 	var level slog.Level
 	if v := os.Getenv("TELETAP_LOG_LEVEL"); v != "" {
@@ -51,6 +54,12 @@ func main() {
 	} else {
 		s.Tracer, onPods = t, t.Watch
 		go t.Run()
+	}
+	if p, err := profile.New(node); err != nil {
+		slog.Warn("CPU profiling unavailable", "err", err)
+		s.ProfileError = err.Error()
+	} else {
+		s.Profiler = p
 	}
 	s.Faults = fault.New(s.Pods, onPods)
 	s.Recordings = recording.New(s.Pods, s.Network, events)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cgroup: freeze a container and limit its CPU, disk I/O and memory.
+"""Cgroup: profile CPU, freeze a container and limit its CPU, disk I/O and memory.
 
 client sends HTTP to echo; hog is an idle sidecar of tls-client with a 64 MiB memory limit and an
 emptyDir at /data. Each fault is checked in the container's stats, and teletap restores the cgroup
@@ -39,6 +39,20 @@ def main() -> int:
             check("frozen client uses no CPU", frozen == 0, frozen)
         after = tt.stats("demo/app=client", window_s=2)[0]["cpu"]["usage_cores"]
         check("client runs again", after > 0, after)
+
+        step("profile a CPU burn in hog and the Go code of tls-client")
+        start_in("tls-client", "hog", "timeout", "5", "sh", "-c", "while :; do :; done")
+        time.sleep(1)
+        burn = tt.profile("demo/app=tls-client", "hog", duration_s=3, processes="sh")
+        print(burn)
+        cores = burn[0]["usage_cores"] if burn else 0
+        check("the shell loop uses one core", 0.8 <= cores <= 1.1, cores)
+        go = tt.profile("demo/app=tls-client", "tls-client", duration_s=3, frequency_hz=999)
+        print(go)
+        print(go[0]["functions"][:5] if go else "")
+        unresolved = go[0]["unresolved_pct"] if go else None
+        check("Go frames are named", unresolved is not None and unresolved < 5, f"{unresolved}%")
+        time.sleep(1)
 
         step("burn CPU in hog, then limit it to 0.2 cores")
         start_in("tls-client", "hog", "timeout", "12", "sh", "-c", "while :; do :; done")

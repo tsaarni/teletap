@@ -7,6 +7,8 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_endian.h>
 
+#include "../bpf/pidns.h"
+
 char LICENSE[] SEC("license") = "GPL";
 
 #define FAMILY_INET  2
@@ -94,44 +96,6 @@ struct {
 	__type(key, struct owner_key);
 	__type(value, struct owner);
 } owners SEC(".maps");
-
-const volatile __u32 pidns_inum = 0;
-__u32 pidns_level1 = 0;
-
-#define MAX_PIDNS_LEVEL 32
-
-static __always_inline __u32 ns_tgid(struct task_struct *task)
-{
-	struct pid *pid = BPF_CORE_READ(task, group_leader, thread_pid);
-	if (!pid)
-		return 0;
-	__u32 top = BPF_CORE_READ(pid, level), lo = 0, hi = top, known = pidns_level1;
-	if (known) {
-		lo = hi = known - 1;
-		if (top < lo)
-			return 0;
-	}
-	for (__u32 n = 0; n < MAX_PIDNS_LEVEL; n++) {
-		__u32 l = lo + n;
-		if (l > hi)
-			break;
-		l &= MAX_PIDNS_LEVEL - 1;
-		struct upid up;
-		if (bpf_core_read(&up, sizeof(up), &pid->numbers[l]))
-			return 0;
-		if (BPF_CORE_READ(up.ns, ns.inum) == pidns_inum) {
-			if (!known)
-				pidns_level1 = l + 1;
-			return up.nr;
-		}
-	}
-	return 0;
-}
-
-static __always_inline __u32 current_tgid(void)
-{
-	return ns_tgid((struct task_struct *)bpf_get_current_task());
-}
 
 static __always_inline int is_watched(__u32 ns)
 {

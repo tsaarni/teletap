@@ -20,7 +20,7 @@ info:
     - `pods`: the local pods acted on.
     - `containers`: container names in those pods, `*` as a wildcard. All
       containers if not given; the pod sandbox (pause) container never.
-      For stats, recordings, events and `cgroup` faults.
+      For stats, profiles, recordings, events and `cgroup` faults.
     - `peers`: the other end. Any peer if not given.
     - `ports`: a port on either end (TCP/UDP). Any port if not given. For a
       Service, its port and targetPort are both matched.
@@ -37,7 +37,8 @@ info:
 
     A selector matching no pods on this node is not an error: they may run on
     another node. Pods with `host_network` are skipped by network faults, kill
-    and network inspection, and included in stats, recordings and `cgroup` faults.
+    and network inspection, and included in stats, profiles, recordings and
+    `cgroup` faults.
 
     ## Names and units
 
@@ -55,7 +56,8 @@ info:
     - 400: invalid request.
     - 404: not found. For `/pcap`, the pod may be on another node.
     - 500: internal error.
-    - 501: not available on this node (no Kubernetes API for `/services`).
+    - 501: not available on this node (no Kubernetes API for `/services`, no
+      profiling for `/profile`).
   license:
     name: Apache-2.0
 externalDocs:
@@ -99,7 +101,7 @@ paths:
                 node: worker
                 version: v0.1.0
                 kernel: 6.8.0-117-generic
-                features: { tracing: true }
+                features: { tracing: true, profile: true }
 
   /openapi.yaml:
     get:
@@ -389,6 +391,81 @@ paths:
                       pressure: { cpu_some_pct: 4.1, memory_some_pct: 0, io_some_pct: 0.2 }
         "400": { $ref: "#/components/responses/Error" }
 
+  /profile:
+    get:
+      tags: [inspection]
+      summary: CPU profile of pods
+      description: |
+        Samples the stacks of the selected processes on CPU for `duration_s` at
+        `frequency_hz` per CPU (software CPU clock, so it works in VMs without a
+        PMU), then returns the hottest functions and stacks per process. Stacks
+        are aggregated in the kernel; the request returns when the profile ends.
+
+        User stacks are walked by frame pointers: Go binaries and code built with
+        frame pointers give full stacks, other code stops at the first frame
+        without one. Kernel frames are included and marked with ` [k]`.
+
+        Frames are named from the binary's ELF symbols, Go's `.gopclntab` and a
+        JIT's perf map (`/tmp/perf-<pid>.map` in the container, `<pid>` as seen
+        there), read through `/proc/<pid>/root`. A JVM needs
+        `-XX:+PreserveFramePointer` and a perf map agent; Node.js needs
+        `--perf-basic-prof`. A frame without a name is `<file>+0x<offset>`, such
+        as `libc.so.6+0x4a210`, or its address when it is not in a file.
+
+        Needs `features.profile`. See `GET /`.
+      operationId: getProfile
+      parameters:
+        - $ref: "#/components/parameters/pods"
+        - $ref: "#/components/parameters/containers"
+        - name: processes
+          in: query
+          description: Only the processes whose command (`comm`, 15 characters) matches. Default all.
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - name: duration_s
+          in: query
+          description: Seconds to sample.
+          schema: { type: number, exclusiveMinimum: 0, maximum: 60, default: 5 }
+        - name: frequency_hz
+          in: query
+          description: Samples per second per CPU.
+          schema: { type: integer, minimum: 1, maximum: 999, default: 99 }
+        - name: top
+          in: query
+          description: Functions and stacks kept per process, the hottest first.
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 20 }
+      responses:
+        "200":
+          description: Profiles, one row per pod. Processes with no samples are left out.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PodProfile" }
+              example:
+                - timestamp: "2026-12-06T10:00:05Z"
+                  duration_s: 5
+                  frequency_hz: 99
+                  pod: demo/echo-5c9d-x2k4p
+                  node: worker
+                  containers:
+                    - name: echo
+                      processes:
+                        - pid: 4120
+                          command: echoserver
+                          samples: 208
+                          usage_cores: 0.4202
+                          unresolved_pct: 0
+                          functions:
+                            - { name: crypto/sha256.block, self_pct: 31.25, total_pct: 31.25 }
+                            - { name: main.handle, self_pct: 2.4, total_pct: 64.9 }
+                          stacks:
+                            - pct: 30.77
+                              samples: 64
+                              frames: [crypto/sha256.block, crypto/sha256.(*digest).Write, main.handle, net/http.HandlerFunc.ServeHTTP]
+        "400": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
+
   /recordings:
     get:
       tags: [recordings]
@@ -630,7 +707,7 @@ paths:
           node's clock is synchronized. Interface also: MTU and offloads.
         - Interface statistics every 5 s: packets received by the socket, dropped by
           it, matched by the filter and written. The final block, written when the
-          capture ends by `duration`, `count` or server shutdown (not on client
+          capture ends by `duration_s`, `count` or server shutdown (not on client
           disconnect), has comments with the stop reason and the changes during the
           capture of the pod's injected-fault counters, traced kernel drop reasons and TCP
           events, and TCP and eth0 drop counters.
@@ -715,7 +792,7 @@ paths:
         - name: proto
           in: query
           schema: { type: string, enum: [tcp, udp, icmp, icmp6] }
-        - $ref: "#/components/parameters/duration"
+        - $ref: "#/components/parameters/duration_s"
         - name: count
           in: query
           description: Stop after this many packets.
@@ -758,7 +835,7 @@ paths:
       tags: [tracing]
       summary: Stream TCP, packet drop, container and threshold events
       description: |
-        One JSON object per line, as they happen, until `duration` or the client
+        One JSON object per line, as they happen, until `duration_s` or the client
         disconnects. `pods` includes `host_network` pods and pods that start
         during the stream. `peers` and `ports` filter the network events,
         `containers` the container and threshold events. Without tracing on the
@@ -775,7 +852,7 @@ paths:
             type: array
             items: { $ref: "#/components/schemas/EventName" }
           explode: true
-        - $ref: "#/components/parameters/duration"
+        - $ref: "#/components/parameters/duration_s"
       responses:
         "200":
           description: JSON lines of events.
@@ -807,8 +884,8 @@ components:
       description: A port on either end. Default any.
       schema: { type: array, items: { type: integer, minimum: 1, maximum: 65535 } }
       explode: true
-    duration:
-      name: duration
+    duration_s:
+      name: duration_s
       in: query
       description: Stop the stream after this many seconds. 0 = until the client disconnects.
       schema: { type: number, minimum: 0, default: 0 }
@@ -908,6 +985,12 @@ components:
             tracing_error:
               type: string
               description: Why tracing is unavailable.
+            profile:
+              type: boolean
+              description: CPU profiles from `GET /profile`.
+            profile_error:
+              type: string
+              description: Why profiling is unavailable.
 
     Pod:
       type: object
@@ -1607,6 +1690,69 @@ components:
         swap_bytes: { type: integer }
         swap_pss_bytes: { type: integer }
         locked_bytes: { type: integer }
+
+    PodProfile:
+      type: object
+      description: The CPU profile of one pod over [timestamp - duration_s, timestamp].
+      properties:
+        timestamp: { type: string, format: date-time }
+        duration_s: { type: number }
+        frequency_hz: { type: integer }
+        pod: { type: string }
+        node: { type: string }
+        lost:
+          type: integer
+          description: |
+            Samples of the pod whose stack could not be stored (a stack table
+            collision or a full table), so they are in no process.
+        containers:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              processes:
+                type: array
+                items: { $ref: "#/components/schemas/ProcessProfile" }
+
+    ProcessProfile:
+      type: object
+      description: |
+        Samples of one process, all its threads. Percentages are shares of the
+        process's samples.
+      properties:
+        pid: { type: integer, description: In the node's PID namespace. }
+        command: { type: string }
+        samples: { type: integer }
+        usage_cores:
+          type: number
+          description: CPU used over the profile, in cores, estimated from the samples.
+        unresolved_pct:
+          type: number
+          description: |
+            Samples whose leaf user frame has no name. High values mean stripped
+            binaries or JIT code without a perf map.
+        functions:
+          type: array
+          description: The `top` functions by `self_pct`.
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              self_pct: { type: number, description: Samples with this function as the leaf frame. }
+              total_pct: { type: number, description: Samples with this function anywhere in the stack. }
+        stacks:
+          type: array
+          description: The `top` stacks by samples.
+          items:
+            type: object
+            properties:
+              pct: { type: number }
+              samples: { type: integer }
+              frames:
+                type: array
+                description: Leaf first. Kernel frames come first and end in ` [k]`.
+                items: { type: string }
 
     PodSummary:
       type: object

@@ -18,7 +18,7 @@ pysess new -n tt <skill-dir>/scripts/teletap_driver.py
 pysess exec tt -t 30 <<'EOF'
 api()                                   # the driver API, one line per call; details: help(name)
 tt = Teletap("kind-teletap")            # kubectl context; port-forwards to every node's teletap
-tt.info()                               # nodes: version, kernel, tracing available
+tt.info()                               # nodes: version, kernel, tracing and profiling available
 tt.pods("demo")
 tt.services("demo")                     # ClusterIPs, endpoints, ports
 EOF
@@ -186,6 +186,20 @@ tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only
 - `network` is the pod's TCP event totals since teletap started (connects, retransmits, resets, drops by reason), from tracing; left out without it and for `host_network` pods. Stats include `host_network` pods.
 - `processes` and `threads` match `comm` (15 characters) with `*` patterns. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
 
+## CPU profiles
+
+```python
+p = tt.profile("demo/echo", duration_s=5)               # per process: CPU cores, samples, the hottest function
+print(p[0]["functions"])                                 # SELF% (leaf), TOTAL% (anywhere in the stack), FUNCTION
+print(p[0]["stacks"])                                    # the hottest stacks, leaf first
+tt.profile("demo/app=java", "app", processes="java", frequency_hz=999, top=50)
+```
+
+- Samples the stacks of the selected processes on CPU at `frequency_hz` per CPU (default 99, max 999) for `duration_s` (default 5, max 60), on every node at once. Rows are processes with samples, the busiest first; percentages are shares of the process's samples, and `usage_cores` is estimated from them.
+- Kernel frames come first and end in ` [k]`, so time in syscalls shows. A frame without a name is `<file>+0x<offset>`, or its address outside a file. `unresolved_pct` is the share of samples whose leaf user frame has no name; `lost` counts samples of the pod whose stack could not be stored.
+- User stacks are walked by frame pointers: full for Go and code built with frame pointers. A JVM needs `-XX:+PreserveFramePointer` and a perf map agent, Node.js `--perf-basic-prof`; teletap reads the map from `/tmp/perf-<pid>.map` in the container.
+- Needs profiling on the node: `tt.info()` shows PROFILE, and why when it is missing.
+
 ## Recordings: stats over time
 
 ```python
@@ -222,7 +236,7 @@ ev.where(event_name="skb.drop")      # rows: the fields below, as in captures, a
 ev.stop()
 tt.events("demo/app=client", containers="app", event_names=["container.exit", "container.oom_kill"])
 
-cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration=0)  # one pod, whichever node; 0 = until cap.stop()
+cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration_s=0)  # one pod, whichever node; 0 = until cap.stop()
 tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
 tt.pcap("demo/app=client", "/tmp/x.pcap", format="pcap")                 # legacy pcap: packets only
 tt.pcap("demo/app=tls-client", "/tmp/t.pcapng", tls_keys=True)          # with TLS keys: tshark decrypts, treat the file as secret
@@ -262,7 +276,7 @@ tshark -r x.pcapng --enable-protocol communityid -Y 'communityid.hash == "1:…"
 tshark -r x.pcapng -Y 'teletap.command == "curl"'                                                                # packets of curl's flows
 ```
 
-- `fault.counters` and `capture.stop` are written only when the capture ends by `duration`, `count` or server shutdown, not by `cap.stop()`.
+- `fault.counters` and `capture.stop` are written only when the capture ends by `duration_s`, `count` or server shutdown, not by `cap.stop()`.
 - Event times come from the kernel's monotonic clock and events are written as they arrive: expect small skew and reordering against the packets.
 - Without tracing on the node there are no TCP events or socket owners, and a section header comment says why.
 - Packets lost in the kernel or in teletap's 16 MB queue (client too slow) are counted in `frame.drop_count` of the packet after the gap.
@@ -285,8 +299,8 @@ For socket events the source is the pod's end. A socket that has not bound a por
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/profile`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration_s`, `frequency_hz`, `top`, each repeatable. All responses are JSON. Reference: `internal/api/api.go`.
 
 ## Application metrics (demo)
 
-The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. `tls-client` resets each connection when it closes it, so RSTs alone do not show that a `close="reset"` fault acted: check its `matched` and `connections`. The demo scripts in `demo/` are worked examples of the driver: `network.py` (inspection and network faults), `cgroup.py` (freeze, CPU, disk and memory faults), `capture.py [out.pcapng]` (a 20 s capture of `tls-client` with TLS keys and every event kind, summarized with tshark). The `hog` sidecar of `tls-client` idles under a 64 MiB memory limit with an emptyDir at `/data`, for load to run in with `kubectl exec`.
+The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. `tls-client` resets each connection when it closes it, so RSTs alone do not show that a `close="reset"` fault acted: check its `matched` and `connections`. The demo scripts in `demo/` are worked examples of the driver: `network.py` (inspection and network faults), `cgroup.py` (CPU profiles; freeze, CPU, disk and memory faults), `capture.py [out.pcapng]` (a 20 s capture of `tls-client` with TLS keys and every event kind, summarized with tshark). The `hog` sidecar of `tls-client` idles under a 64 MiB memory limit with an emptyDir at `/data`, for load to run in with `kubectl exec`.

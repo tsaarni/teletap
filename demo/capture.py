@@ -41,7 +41,7 @@ def main() -> int:
             tt.record("demo-hog", "demo/app=tls-client", "hog", interval_s=0.5, ttl_s=60,
                       thresholds=[MEM_THRESHOLD]),
         ):  # fmt: skip
-            cap = tt.pcap("demo/app=tls-client", path, duration=20, tls_keys=True)
+            cap = tt.pcap("demo/app=tls-client", path, duration_s=20, tls_keys=True)
 
             step("fill hog's memory until it is OOM-killed")
             start_in("tls-client", "hog", "awk", RAMP)

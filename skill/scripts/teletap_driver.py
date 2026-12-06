@@ -123,6 +123,8 @@ INFO_COLUMNS: tuple[Column, ...] = (
     ("NODE", "node"), ("VERSION", "version"), ("KERNEL", "kernel"),
     ("TRACING", lambda r: "yes" if r["features"]["tracing"]
      else f"no: {r['features'].get('tracing_error', '')}"),
+    ("PROFILE", lambda r: "yes" if r["features"]["profile"]
+     else f"no: {r['features'].get('profile_error', '')}"),
 )  # fmt: skip
 STATS_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("CONTAINER", "name"),
@@ -202,6 +204,19 @@ SUMMARY_COLUMNS: tuple[Column, ...] = (
     ("MEM_PSI%", lambda r: _get(r, "pressure", "memory_some_pct", "avg")),
     ("RETRANS", lambda r: _get(r, "network", "retransmits", "delta")),
     ("NODE", "node"),
+)  # fmt: skip
+PROFILE_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "container"), ("PID", "pid"), ("COMMAND", "command"),
+    ("CPU", "usage_cores"), ("SAMPLES", "samples"), ("UNRESOLVED%", "unresolved_pct"),
+    ("TOP", lambda r: r["functions"][0]["name"] if r["functions"] else None),
+    ("SELF%", lambda r: r["functions"][0]["self_pct"] if r["functions"] else None),
+    ("NODE", "node"),
+)  # fmt: skip
+FUNCTION_COLUMNS: tuple[Column, ...] = (
+    ("SELF%", "self_pct"), ("TOTAL%", "total_pct"), ("FUNCTION", "name"),
+)  # fmt: skip
+STACK_COLUMNS: tuple[Column, ...] = (
+    ("%", "pct"), ("SAMPLES", "samples"), ("STACK", lambda r: " < ".join(r["frames"])),
 )  # fmt: skip
 COMPARE_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("CONTAINER", "container"), ("FIELD", "field"), ("BEFORE", "before"),
@@ -549,8 +564,9 @@ class Node:
         except (_urlerror.URLError, ConnectionError) as e:
             raise _ConnectionLost(f"{self.name}: {e}") from None
 
-    def json(self, method: str, path: str, body: Any = None, params: Any = None) -> Any:
-        with self.open(method, path, body, params) as resp:
+    def json(self, method: str, path: str, body: Any = None, params: Any = None,
+             timeout: float = 30) -> Any:  # fmt: skip
+        with self.open(method, path, body, params, timeout) as resp:
             return _json.load(resp)
 
     def close(self) -> None:
@@ -626,12 +642,12 @@ class Teletap:
             _wait_port(n)
 
     def _each(self, method: str, path: str, body: Any = None, params: Any = None,
-              missing_ok: bool = False) -> list:  # fmt: skip
+              missing_ok: bool = False, timeout: float = 30) -> list:  # fmt: skip
         """Call every node. With missing_ok, skip nodes answering 404; raise if all do."""
 
         def call(n: Node) -> Any:
             try:
-                return n.json(method, path, body, params)
+                return n.json(method, path, body, params, timeout)
             except TeletapError as e:
                 if missing_ok and e.status == 404:
                     return None
@@ -659,8 +675,10 @@ class Teletap:
             self._connect()
             return self.nodes[0].json(method, path, body, params)
 
-    def _rows(self, method: str, path: str, body: Any = None, params: Any = None) -> list:
-        return [dict(r, node=n.name) for n, rs in self._each(method, path, body, params)
+    def _rows(self, method: str, path: str, body: Any = None, params: Any = None,
+              timeout: float = 30) -> list:  # fmt: skip
+        return [dict(r, node=n.name) for n, rs in self._each(method, path, body, params,
+                                                             timeout=timeout)
                 for r in rs]  # fmt: skip
 
     def _faults(self, per_node: Any) -> Faults:
@@ -851,19 +869,39 @@ class Teletap:
             cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
         return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), cols)
 
+    def profile(self, pods: Any = None, containers: Any = None, *, duration_s: float = 5,
+                processes: Any = None, frequency_hz: int | None = None,
+                top: int | None = None) -> Table:  # fmt: skip
+        """CPU profile per process over duration_s, all nodes at once.
+
+        Each row has functions and stacks, the hottest first, as Tables."""
+        params = _params(pods=pods, containers=containers, duration_s=duration_s,
+                         processes=processes, frequency_hz=frequency_hz, top=top)  # fmt: skip
+        rows = []
+        for p in self._rows("GET", "/profile", params=params, timeout=duration_s + 30):
+            for c in p["containers"]:
+                for proc in c.get("processes", []):
+                    rows.append({"pod": p["pod"], "node": p["node"], "container": c["name"],
+                                 "timestamp": p["timestamp"], "duration_s": p["duration_s"],
+                                 "lost": p["lost"], **proc,
+                                 "functions": Table(proc["functions"], FUNCTION_COLUMNS),
+                                 "stacks": Table(proc["stacks"], STACK_COLUMNS)})  # fmt: skip
+        rows.sort(key=lambda r: (r["pod"], r["container"], -r["samples"]))
+        return Table(rows, PROFILE_COLUMNS)
+
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
-               event_names: Any = None, duration: float = 0, containers: Any = None,
+               event_names: Any = None, duration_s: float = 0, containers: Any = None,
                resolve: bool = True) -> Events:  # fmt: skip
         params = _params(pods=pods, containers=containers, peers=peers, ports=ports,
-                         event_names=event_names, duration=duration)  # fmt: skip
+                         event_names=event_names, duration_s=duration_s)  # fmt: skip
         names = self.ip_names() if resolve else {}
         return Events(self.nodes, params, names)
 
     def pcap(self, pod: str, path: str, peers: Any = None, ports: Any = None,
-             proto: str | None = None, duration: float = 60, count: int | None = None,
+             proto: str | None = None, duration_s: float = 60, count: int | None = None,
              format: str = "pcapng", snaplen: int | None = None,
              tls_keys: bool = False) -> Capture:  # fmt: skip
-        params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration=duration,
+        params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration_s=duration_s,
                          count=count, format=format, snaplen=snaplen,
                          tls_keys="true" if tls_keys else None)  # fmt: skip
         return Capture(self.nodes, pod, path, params)

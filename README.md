@@ -82,7 +82,7 @@ To use all nodes at the same time, use the Python driver in [skill/](skill/SKILL
 `/pcap` streams a pod's eth0 as pcapng:
 
 ```bash
-curl -o client.pcapng 'localhost:9050/pcap?pod=demo/app=client&duration=10'
+curl -o client.pcapng 'localhost:9050/pcap?pod=demo/app=client&duration_s=10'
 ```
 
 Besides the packets, the file records:

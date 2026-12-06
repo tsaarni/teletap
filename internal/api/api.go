@@ -23,6 +23,7 @@ import (
 	"github.com/tsaarni/teletap/internal/inspect"
 	"github.com/tsaarni/teletap/internal/pcapng"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/profile"
 	"github.com/tsaarni/teletap/internal/recording"
 	"github.com/tsaarni/teletap/internal/resource"
 	"github.com/tsaarni/teletap/internal/trace"
@@ -37,8 +38,10 @@ type Server struct {
 	Faults       *fault.Manager
 	Recordings   *recording.Manager
 	Tracer       *trace.Tracer
+	Profiler     *profile.Profiler
 	Events       *event.Hub
 	TracingError string
+	ProfileError string
 	Version      string
 }
 
@@ -70,6 +73,7 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 		"DELETE /conntrack":     s.conntrack,
 		"GET /events":           s.events,
 		"GET /stats":            s.stats,
+		"GET /profile":          s.profile,
 
 		"GET /recordings":                s.listRecordings,
 		"DELETE /recordings":             s.clearRecordings,
@@ -98,14 +102,19 @@ type Info struct {
 type Features struct {
 	Tracing      bool   `json:"tracing"`
 	TracingError string `json:"tracing_error,omitempty"`
+	Profile      bool   `json:"profile"`
+	ProfileError string `json:"profile_error,omitempty"`
 }
 
 func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, Info{
-		Node:     s.Pods.Node,
-		Version:  s.Version,
-		Kernel:   inspect.KernelRelease(),
-		Features: Features{Tracing: s.Tracer != nil, TracingError: s.TracingError},
+		Node:    s.Pods.Node,
+		Version: s.Version,
+		Kernel:  inspect.KernelRelease(),
+		Features: Features{
+			Tracing: s.Tracer != nil, TracingError: s.TracingError,
+			Profile: s.Profiler != nil, ProfileError: s.ProfileError,
+		},
 	})
 }
 
@@ -242,7 +251,7 @@ func (s *Server) pcap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	opts.Count, _ = strconv.Atoi(q.Get("count"))
-	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
+	ctx, cancel, err := withDuration(r.Context(), q.Get("duration_s"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -890,7 +899,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	for _, n := range q["event_names"] {
 		f.names[n] = true
 	}
-	ctx, cancel, err := withDuration(r.Context(), q.Get("duration"))
+	ctx, cancel, err := withDuration(r.Context(), q.Get("duration_s"))
 	if err != nil {
 		writeErr(w, 400, err)
 		return
@@ -1007,7 +1016,7 @@ func withDuration(ctx context.Context, v string) (context.Context, context.Cance
 	if v != "" {
 		var err error
 		if d, err = strconv.ParseFloat(v, 64); err != nil || d < 0 {
-			return nil, nil, fmt.Errorf("invalid duration %q", v)
+			return nil, nil, fmt.Errorf("invalid duration_s %q", v)
 		}
 	}
 	if d == 0 {

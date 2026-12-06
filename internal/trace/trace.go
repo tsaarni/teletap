@@ -80,7 +80,7 @@ func New(events *event.Hub) (*Tracer, error) {
 	if err != nil {
 		return nil, err
 	}
-	pidns, err := pidNamespace()
+	pidns, err := PIDNamespace()
 	if err != nil {
 		return nil, fmt.Errorf("PID namespace: %w", err)
 	}
@@ -110,7 +110,8 @@ func New(events *event.Hub) (*Tracer, error) {
 	return t, nil
 }
 
-func pidNamespace() (uint32, error) {
+// PIDNamespace returns the inode number of teletap's PID namespace, for BPF programs that report PIDs.
+func PIDNamespace() (uint32, error) {
 	var st syscall.Stat_t
 	if err := syscall.Stat("/proc/self/ns/pid", &st); err != nil {
 		return 0, err
