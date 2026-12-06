@@ -3,7 +3,8 @@
 
 The capture has the TLS keys of tls-client's handshakes, so Wireshark decrypts it. During it:
 - its DNS queries are delayed by a fault for the whole capture,
-- the hog sidecar fills its memory: it crosses a recording's threshold, is OOM-killed and restarts,
+- the hog sidecar fills its memory with awk: it crosses a recording's threshold, is OOM-killed and
+  restarts, and the process events show awk's start and its end by SIGKILL,
 - half of its connections are reset after 1750 bytes, from 5 s to 10 s.
 The events in the file are printed with tshark and the teletap Wireshark plugin.
 """
@@ -24,7 +25,8 @@ RAMP = 'BEGIN { while (1) { s = s sprintf("%1048576s", ""); system("sleep 0.1") 
 
 MEM_THRESHOLD = dict(name="mem", metric="memory.limit_utilization_pct", above=30)
 EXPECTED = ("fault.active", "fault.installed", "fault.removed", "threshold.crossed",
-            "container.oom_kill", "container.exit", "container.start", "capture.stop")  # fmt: skip
+            "container.oom_kill", "container.exit", "container.start", "process.exec",
+            "process.exit", "capture.stop")  # fmt: skip
 
 
 def main() -> int:
@@ -62,11 +64,19 @@ def main() -> int:
     if events is not None:
         found = collections.Counter(name for name, _ in events)
         print("events:", dict(found.most_common()))
+        # awk runs sleep 10 times a second: print only its own process events.
         for name, msg in events:
-            if name.startswith(("fault.", "capture.", "container.", "threshold.")):
+            if (
+                name.startswith(("fault.", "capture.", "container.", "threshold."))
+                or " awk " in msg
+            ):
                 print(f"  {name}: {msg}")
         for name in EXPECTED:
             check(f"capture has {name}", found[name] > 0)
+        execs = [m for n, m in events if n == "process.exec" and m.startswith("process exec awk ")]
+        check("capture has awk's exec with its arguments", any("sprintf" in m for m in execs))
+        killed = [m for n, m in events if n == "process.exit" and m.startswith("process exit awk ")]
+        check("capture has awk killed by SIGKILL", any(m.endswith("by SIGKILL") for m in killed))
     return done()
 
 
