@@ -20,7 +20,10 @@ info:
     - `pods`: the local pods acted on.
     - `containers`: container names in those pods, `*` as a wildcard. All
       containers if not given; the pod sandbox (pause) container never.
-      For stats, profiles, recordings, events and `cgroup` faults.
+      For stats, profiles, recordings, events, `cgroup` and `syscall` faults.
+    - `processes`: commands (`comm`, 15 characters) of processes in those
+      containers, `*` as a wildcard. For profiles and `syscall` faults; stats
+      and recordings add a row per matching process.
     - `peers`: the other end. Any peer if not given.
     - `ports`: a port on either end (TCP/UDP). Any port if not given. For a
       Service, its port and targetPort are both matched.
@@ -37,8 +40,8 @@ info:
 
     A selector matching no pods on this node is not an error: they may run on
     another node. Pods with `host_network` are skipped by network faults, kill
-    and network inspection, and included in stats, profiles, recordings and
-    `cgroup` faults.
+    and network inspection, and included in stats, profiles, recordings,
+    `cgroup` and `syscall` faults.
 
     ## Names and units
 
@@ -262,6 +265,12 @@ paths:
                   peers: kube-system/kube-dns
                   match: { dns_names: [echo.demo.svc.cluster.local] }
                   action: { dns_answer: nxdomain }
+              fsync:
+                summary: Slow down and fail fsync of a database's files
+                value:
+                  pods: demo/app=db
+                  processes: postgres
+                  action: { syscall: { syscalls: [fsync, fdatasync], paths: "/var/lib/postgresql/**", delay_ms: 200, errno: EIO, calls_pct: 10 } }
       responses:
         "200":
           description: The fault, installed.
@@ -1083,6 +1092,10 @@ components:
         A `cgroup` fault acts on containers instead of traffic: it takes `pods`
         and `containers`, and no `peers`, `ports`, `direction` or `match`. Each
         setting of a container is set by the first fault in order that sets it.
+
+        A `syscall` fault acts on processes: it takes `pods`, `containers` and
+        `processes`, and no `peers`, `ports`, `direction` or `match`. Each call
+        gets at most one `syscall` fault, the first matching one in order.
       allOf:
         - $ref: "#/components/schemas/Selection"
         - type: object
@@ -1093,7 +1106,10 @@ components:
               description: Unique, without `/` or spaces. In PUT /faults/{name}, defaults to the path.
             containers:
               $ref: "#/components/schemas/Selectors"
-              description: Container names, `*` as a wildcard, for `cgroup` faults. Default all.
+              description: Container names, `*` as a wildcard, for `cgroup` and `syscall` faults. Default all.
+            processes:
+              $ref: "#/components/schemas/Selectors"
+              description: Process commands (`comm`, 15 characters), `*` as a wildcard, for `syscall` faults. Default all.
             direction:
               type: string
               enum: [egress, ingress, both]
@@ -1198,8 +1214,52 @@ components:
             `connections_pct` can narrow it, picked at random per connect. Faults
             on the original peer do not follow redirected connections.
         cgroup: { $ref: "#/components/schemas/Cgroup" }
+        syscall: { $ref: "#/components/schemas/Syscall" }
       minProperties: 1
       maxProperties: 1
+
+    Syscall:
+      type: object
+      description: |
+        Fail or delay syscalls of the processes, like `strace --inject`. teletap
+        traces each matching process (all its threads, new ones included) with
+        ptrace while the fault exists, and stops tracing when it is removed or
+        teletap stops. Every syscall of a traced process stops twice in teletap,
+        matching or not, so a process making many syscalls runs several times
+        slower: narrow with `processes`. A process already traced by someone
+        else (a debugger, strace) cannot be traced and is listed with an `error`.
+        Needs at least one of `errno` and `delay_ms`; with both, the call is
+        delayed, then failed.
+      required: [syscalls]
+      properties:
+        syscalls:
+          $ref: "#/components/schemas/Selectors"
+          description: |
+            Syscall names, such as `connect` or `fsync`. Names are those of the
+            node's architecture (arm64 has no `open`).
+        paths:
+          $ref: "#/components/schemas/Selectors"
+          description: |
+            Only calls on files matching these patterns in the container (`*`,
+            `**`, as `files` in `GET /stats`): the path argument of syscalls that
+            take one (`openat`, `stat`, ...), relative paths resolved against
+            the working directory or `dirfd`, and the descriptor's file for
+            syscalls that take one (`read`, `fsync`, ...). 400 with a syscall
+            that takes neither. Default all.
+        errno:
+          type: string
+          description: Do not run the call; it returns this error, by name.
+          examples: [EIO, ECONNREFUSED, ENOSPC]
+        delay_ms:
+          type: number
+          exclusiveMinimum: 0
+          description: Hold the thread this long before the call runs (or fails).
+        calls_pct:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 100
+          description: Only this share of the matching calls, picked at random per call.
 
     Cgroup:
       type: object
@@ -1295,8 +1355,8 @@ components:
       type: object
       description: |
         The fault on this node. A network fault has `network`, a `cgroup` fault
-        `cgroups`; every field of these is present, zero or empty when nothing
-        happened.
+        `cgroups`, a `syscall` fault `syscalls`; every field of these is
+        present, zero or empty when nothing happened.
       required: [node, pods]
       properties:
         node: { type: string }
@@ -1309,6 +1369,12 @@ components:
           type: array
           description: The settings of a `cgroup` fault, per container. Empty when no container on this node matches.
           items: { $ref: "#/components/schemas/CgroupInstall" }
+        syscalls:
+          type: array
+          description: |
+            The processes a `syscall` fault traces. Empty when no process on this
+            node matches. Processes that ended stay listed, the last 100.
+          items: { $ref: "#/components/schemas/SyscallInstall" }
         error:
           type: string
           description: Why the fault could not be resolved or installed. The last good state is kept.
@@ -1381,6 +1447,21 @@ components:
         overwritten:
           type: boolean
           description: Something else (kubelet, the runtime) changed the file after the fault wrote it. teletap writes it again.
+
+    SyscallInstall:
+      type: object
+      description: One process traced by a `syscall` fault, with its counters.
+      properties:
+        pod: { type: string }
+        container: { type: string }
+        pid: { type: integer, description: In the node's PID namespace. }
+        command: { type: string }
+        failed: { type: integer, description: Calls failed with `errno`. }
+        delayed: { type: integer, description: Calls delayed by `delay_ms`. }
+        ended: { type: boolean, description: The process has ended. }
+        error:
+          type: string
+          description: Why the process could not be traced, such as another tracer attached to it.
 
     KilledConn:
       type: object
@@ -1494,7 +1575,9 @@ components:
         - `process.exit`: a process of the pod ended, with `exit_code`, or `signal`
           when a signal ended it. Threads ending are not events.
         - `syscall.error`: a syscall of a process of the pod returned an error, with
-          `syscall` and `errno`. Only when asked for, see `GET /events`.
+          `syscall` and `errno`. Only when asked for, see `GET /events`. Calls
+          failed by a `syscall` fault are sent with `fault_name`, also without
+          tracing on the node.
         - `threshold.crossed`, `threshold.cleared`: a sample of a recording went
           over (or under) a threshold, or came back.
       properties:
@@ -1532,6 +1615,7 @@ components:
         signal: { type: string, description: The signal that ended the process., examples: [SIGKILL] }
         syscall: { type: string, examples: [connect] }
         errno: { type: string, description: The error name, or its number if it has none., examples: [ECONNREFUSED] }
+        fault_name: { type: string, description: "For `syscall.error`: the `syscall` fault that failed the call." }
         reason: { type: string, description: As in the Kubernetes container status. }
         recording_name: { type: string }
         threshold_name: { type: string }
