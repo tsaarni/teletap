@@ -27,6 +27,7 @@ type Event struct {
 	DropReason     string    `json:"drop_reason,omitempty"`
 	Container      string    `json:"container,omitempty"`
 	PID            int       `json:"pid,omitempty"`
+	TID            int       `json:"tid,omitempty"`
 	ParentPID      int       `json:"parent_pid,omitempty"`
 	Command        string    `json:"command,omitempty"`
 	Executable     string    `json:"executable,omitempty"`
@@ -35,6 +36,7 @@ type Event struct {
 	Signal         string    `json:"signal,omitempty"`
 	Syscall        string    `json:"syscall,omitempty"`
 	Errno          string    `json:"errno,omitempty"`
+	Path           string    `json:"path,omitempty"`
 	FaultName      string    `json:"fault_name,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
 	RecordingName  string    `json:"recording_name,omitempty"`
@@ -58,6 +60,8 @@ const (
 	ProcessExec      = "process.exec"
 	ProcessExit      = "process.exit"
 	SyscallError     = "syscall.error"
+	ThreadHeld       = "thread.held"
+	ThreadResumed    = "thread.resumed"
 	ThresholdCrossed = "threshold.crossed"
 	ThresholdCleared = "threshold.cleared"
 )

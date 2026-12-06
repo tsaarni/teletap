@@ -523,13 +523,16 @@ func eventNote(e *event.Event) inspect.Note {
 	add(inspect.FieldCommunityID, e.CommunityID)
 	add(inspect.FieldTCPState, e.TCPState)
 	add(inspect.FieldTCPOldState, e.TCPOldState)
-	if e.EventName == event.TCPConnect {
+	if e.EventName == event.TCPConnect || e.EventName == event.ThreadResumed {
 		add(inspect.FieldDurationMs, strconv.FormatFloat(e.DurationMs, 'f', 3, 64))
 	}
 	add(inspect.FieldDropReason, e.DropReason)
 	add(inspect.FieldContainer, e.Container)
 	if e.PID != 0 {
 		add(inspect.FieldPID, strconv.Itoa(e.PID))
+	}
+	if e.TID != 0 {
+		add(inspect.FieldTID, strconv.Itoa(e.TID))
 	}
 	if e.ParentPID != 0 {
 		add(inspect.FieldParentPID, strconv.Itoa(e.ParentPID))
@@ -544,6 +547,9 @@ func eventNote(e *event.Event) inspect.Note {
 		add(inspect.FieldExitCode, strconv.Itoa(*e.ExitCode))
 	}
 	add(inspect.FieldSignal, e.Signal)
+	add(inspect.FieldSyscall, e.Syscall)
+	add(inspect.FieldPath, e.Path)
+	add(inspect.FieldFaultName, e.FaultName)
 	add(inspect.FieldReason, e.Reason)
 	add(inspect.FieldRecordingName, e.RecordingName)
 	add(inspect.FieldThresholdName, e.ThresholdName)
@@ -613,6 +619,13 @@ func otherEventMessage(e *event.Event) string {
 		return msg
 	case event.SyscallError:
 		return "syscall " + e.Syscall + " failed: " + e.Errno + " (" + e.Command + " pid " + strconv.Itoa(e.PID) + ")"
+	case event.ThreadHeld, event.ThreadResumed:
+		msg := strings.Replace(e.EventName, ".", " ", 1) + " " + e.Command + " tid " + strconv.Itoa(e.TID) + " at " +
+			strings.TrimSpace(e.Syscall+" "+e.Path)
+		if e.EventName == event.ThreadResumed {
+			msg += " after " + strconv.FormatFloat(e.DurationMs, 'f', 1, 64) + " ms"
+		}
+		return msg + " (fault " + e.FaultName + ")"
 	case event.ContainerStart:
 		msg := "container " + e.Container + " started"
 		if e.PID != 0 {
@@ -707,14 +720,14 @@ type faultCountersJSON struct {
 type syscallCountersJSON struct {
 	Failed  uint64 `json:"failed"`
 	Delayed uint64 `json:"delayed"`
+	Held    uint64 `json:"held"`
 }
 
 // addFaultCounters adds the TELETAP_FAULT_COUNTERS field to a note of a network or syscall fault. Cgroup
 // faults have no counters.
 func addFaultCounters(n *inspect.Note, f *fault.Fault, ref string) {
 	if f.Action.Syscall != nil {
-		failed, delayed := syscallCounts(f, ref)
-		b, _ := json.Marshal(syscallCountersJSON{Failed: failed, Delayed: delayed})
+		b, _ := json.Marshal(syscallCounts(f, ref))
 		n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)})
 		return
 	}
@@ -732,15 +745,17 @@ func addFaultCounters(n *inspect.Note, f *fault.Fault, ref string) {
 	n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)})
 }
 
-// syscallCounts sums the calls a syscall fault failed and delayed in the processes of one pod.
-func syscallCounts(f *fault.Fault, ref string) (failed, delayed uint64) {
+// syscallCounts sums the calls a syscall fault failed, delayed and held in the processes of one pod.
+func syscallCounts(f *fault.Fault, ref string) syscallCountersJSON {
+	var c syscallCountersJSON
 	for _, p := range f.Status.Syscalls {
 		if p.Pod == ref {
-			failed += p.Failed
-			delayed += p.Delayed
+			c.Failed += p.Failed
+			c.Delayed += p.Delayed
+			c.Held += p.Held
 		}
 	}
-	return failed, delayed
+	return c
 }
 
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
@@ -810,9 +825,10 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, f := range podFaults(all, ref) {
 		if f.Action.Syscall != nil {
-			failed, delayed := syscallCounts(f, ref)
+			c := syscallCounts(f, ref)
 			gs = append(gs, inspect.CounterGroup{Name: "injected fault " + f.Name, Tracked: true, Counters: []inspect.Counter{
-				{Name: "calls failed", Value: failed}, {Name: "calls delayed", Value: delayed},
+				{Name: "calls failed", Value: c.Failed}, {Name: "calls delayed", Value: c.Delayed},
+				{Name: "calls held", Value: c.Held},
 			}})
 			continue
 		}

@@ -86,6 +86,30 @@ def main() -> int:
         check("4 fsyncs take 2 s more", secs >= 5, f"{secs:.1f} s")
         check("the fault counts 4 delayed calls", delayed == 4, delayed)
 
+        step("hold one fsync of hog's /data until the fault goes")
+        names = ["thread.held", "thread.resumed"]
+        events = tt.events("demo/app=tls-client", containers="hog", event_names=names)
+        with tt.set("demo-hold", "demo/app=tls-client", containers="hog",
+                    syscall=dict(syscalls=["fsync", "fdatasync"], paths="/data/**", hold=True,
+                                 count=1)):  # fmt: skip
+            held_dd = start_in("tls-client", "hog", "sh", "-c", f"sleep 3; {dd}")
+            held = events.wait(event_name="thread.held", timeout=15)
+            # count=1: a second dd is not held.
+            other = run_in("tls-client", "hog", "sh", "-c", f"sleep 3; {dd}")
+            traced = tt.get("demo-hold").syscalls()
+            still = held_dd.poll() is None
+        resumed = events.wait(event_name="thread.resumed")
+        events.stop()
+        print(traced)
+        print(events.items)
+        check("dd is held at fsync of /data/f", any(e.get("path") == "/data/f" for e in held))
+        holding = [tid for r in traced for tid in r["holding"]]
+        check("the fault lists the held thread", [e["tid"] for e in held] == holding, holding)
+        check("the held dd waits, a second dd does not", still and other.returncode == 0)
+        check("the held dd goes on when the fault goes", held_dd.wait(timeout=10) == 0)
+        ms = resumed[0].get("duration_ms", 0) if resumed else 0
+        check("it was held for over 3 s", ms > 3000, f"{ms:.0f} ms")
+
         step("freeze client: its processes stop, then go on")
         with tt.set("demo-freeze", "demo/app=client", freeze=True):
             frozen = tt.stats("demo/app=client", window_s=2)[0]["cpu"]["usage_cores"]

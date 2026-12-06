@@ -4,6 +4,7 @@ local names = {
 	"MESSAGE", "EVENT_NAME", "NETWORK_TRANSPORT", "SOURCE_ADDRESS", "DESTINATION_ADDRESS", "COMMUNITY_ID",
 	"TCP_STATE", "TCP_OLD_STATE", "DROP_REASON", "REASON", "RECORDING_NAME", "THRESHOLD_NAME", "METRIC",
 	"FAULT_NAME", "FAULT_SPEC", "FAULT_COUNTERS", "STOP_REASON", "STOP_SUMMARY", "EXECUTABLE", "ARGS", "SIGNAL",
+	"SYSCALL", "PATH",
 }
 local counts = {
 	"PACKETS_RECEIVED", "PACKETS_MATCHED", "PACKETS_WRITTEN", "PACKETS_KERNEL_DROPPED", "PACKETS_USER_DROPPED",
@@ -20,6 +21,7 @@ local journal = {
 	DURATION_MS = ProtoField.double("teletap.duration_ms", "DURATION_MS"),
 	EXIT_CODE = ProtoField.int32("teletap.exit_code", "EXIT_CODE"),
 	PARENT_PID = ProtoField.uint32("teletap.parent_pid", "PARENT_PID"),
+	TID = ProtoField.uint32("teletap.tid", "TID"),
 	METRIC_VALUE = ProtoField.double("teletap.metric_value", "METRIC_VALUE"),
 	THRESHOLD_VALUE = ProtoField.double("teletap.threshold_value", "THRESHOLD_VALUE"),
 	["CONTAINER"] = container,
@@ -28,7 +30,7 @@ local journal = {
 }
 local numeric = {
 	SOURCE_PORT = tonumber, DESTINATION_PORT = tonumber, DURATION_MS = tonumber, EXIT_CODE = tonumber,
-	METRIC_VALUE = tonumber, THRESHOLD_VALUE = tonumber, PID = tonumber, PARENT_PID = tonumber,
+	METRIC_VALUE = tonumber, THRESHOLD_VALUE = tonumber, PID = tonumber, PARENT_PID = tonumber, TID = tonumber,
 }
 for _, n in ipairs(counts) do
 	journal[n] = ProtoField.uint64("teletap." .. n:lower(), n)

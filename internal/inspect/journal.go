@@ -18,6 +18,7 @@ const (
 	FieldDropReason = "TELETAP_DROP_REASON"
 	FieldContainer  = "TELETAP_CONTAINER"
 	FieldPID        = "TELETAP_PID"
+	FieldTID        = "TELETAP_TID"
 	FieldParentPID  = "TELETAP_PARENT_PID"
 	FieldCommand    = "TELETAP_COMMAND"
 	FieldExecutable = "TELETAP_EXECUTABLE"
@@ -25,6 +26,9 @@ const (
 	FieldArgs     = "TELETAP_ARGS"
 	FieldExitCode = "TELETAP_EXIT_CODE"
 	FieldSignal   = "TELETAP_SIGNAL"
+	FieldSyscall  = "TELETAP_SYSCALL"
+	// FieldPath is the file of a syscall, in the container's filesystem.
+	FieldPath = "TELETAP_PATH"
 	// FieldReason is the reason of a container status in Kubernetes, such as OOMKilled.
 	FieldReason         = "TELETAP_REASON"
 	FieldRecordingName  = "TELETAP_RECORDING_NAME"

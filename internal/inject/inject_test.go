@@ -20,9 +20,9 @@ import (
 
 // tracer is shared by the tests: a second Tracer would take the stops of the first one's tracees.
 var (
-	tracer     *Tracer
-	injectMu   sync.Mutex
-	onInjected func(Injection)
+	tracer  *Tracer
+	eventMu sync.Mutex
+	onEvent func(Event)
 )
 
 func TestMain(m *testing.M) {
@@ -30,11 +30,11 @@ func TestMain(m *testing.M) {
 		child()
 		return
 	}
-	tracer = New(func(in Injection) {
-		injectMu.Lock()
-		defer injectMu.Unlock()
-		if onInjected != nil {
-			onInjected(in)
+	tracer = New(func(e Event) {
+		eventMu.Lock()
+		defer eventMu.Unlock()
+		if onEvent != nil {
+			onEvent(e)
 		}
 	})
 	code := m.Run()
@@ -131,10 +131,8 @@ func nr(t *testing.T, name string) uint32 {
 
 func TestTracer(t *testing.T) {
 	c := startChild(t)
-	var injected []Injection
-	injectMu.Lock()
-	onInjected = func(in Injection) { injected = append(injected, in) }
-	injectMu.Unlock()
+	var injected []Event
+	setOnEvent(func(e Event) { injected = append(injected, e) })
 	tr := tracer
 	defer tr.Set(nil, nil)
 
@@ -183,17 +181,78 @@ func TestTracer(t *testing.T) {
 	if main < 0 || st[main].Delayed == 0 || st[main].Pod != "ns/pod" {
 		t.Errorf("no delayed calls of the child in %+v", st)
 	}
-	injectMu.Lock()
-	if len(injected) == 0 || injected[0].Fault != "deny" || injected[0].Syscall != nr(t, "openat") ||
+	eventMu.Lock()
+	if len(injected) == 0 || injected[0].Kind != Failed || injected[0].Fault != "deny" || injected[0].Syscall != nr(t, "openat") ||
 		injected[0].Errno != uint32(unix.EACCES) || injected[0].PID != c.pid {
 		t.Errorf("injections = %+v", injected)
 	}
-	injectMu.Unlock()
+	eventMu.Unlock()
 
 	tr.Set(rules, nil)
 	c.until(t, "open hostname", "ok")
 	if got := c.ask(t, "read /etc/passwd"); got != "ok" {
 		t.Errorf("read /etc/passwd after detach = %s, want ok", got)
+	}
+}
+
+func setOnEvent(f func(Event)) {
+	eventMu.Lock()
+	onEvent = f
+	eventMu.Unlock()
+}
+
+func TestHoldAndCount(t *testing.T) {
+	c := startChild(t)
+	events := make(chan Event, 16)
+	setOnEvent(func(e Event) { events <- e })
+	defer setOnEvent(nil)
+	tr := tracer
+	defer tr.Set(nil, nil)
+
+	openat := map[uint32]bool{nr(t, "openat"): true}
+	deny := []*Rule{{ID: 20, Fault: "once", Syscalls: openat, Paths: []string{"/etc/hostname"}, Errno: uint32(unix.EACCES), Pct: 100, Count: 1}}
+	tr.Set(deny, map[int]Target{c.pid: {Rules: deny}})
+	if st := tr.Status(); len(st) > 0 && st[0].Error != "" {
+		t.Skip("cannot trace:", st[0].Error)
+	}
+	c.until(t, "open /etc/hostname", "EACCES")
+	if got := c.ask(t, "open /etc/hostname"); got != "ok" {
+		t.Errorf("second open /etc/hostname = %s, want ok after count 1", got)
+	}
+	<-events
+
+	hold := []*Rule{{ID: 21, Fault: "hold", Syscalls: openat, Paths: []string{"/etc/hostname"}, Hold: true, Pct: 100}}
+	tr.Set(hold, map[int]Target{c.pid: {Rules: hold}})
+	answer := make(chan string, 1)
+	go func() { answer <- c.ask(t, "open /etc/hostname") }()
+	var held Event
+	select {
+	case held = <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no held event")
+	}
+	if held.Kind != Held || held.Fault != "hold" || held.Path != "/etc/hostname" || held.PID != c.pid {
+		t.Errorf("held event = %+v", held)
+	}
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case got := <-answer:
+		t.Fatalf("held open returned %s", got)
+	default:
+	}
+	st := tr.Status()
+	if len(st) != 1 || st[0].Held != 1 || !slices.Equal(st[0].Holding, []int{held.TID}) {
+		t.Errorf("status = %+v, want one held call by tid %d", st, held.TID)
+	}
+
+	// The rule goes and the process stays traced: the held call runs.
+	tr.Set(nil, map[int]Target{c.pid: {}})
+	if got := <-answer; got != "ok" {
+		t.Errorf("released open = %s, want ok", got)
+	}
+	resumed := <-events
+	if resumed.Kind != Resumed || resumed.TID != held.TID || resumed.Duration < 200*time.Millisecond {
+		t.Errorf("resumed event = %+v", resumed)
 	}
 }
 

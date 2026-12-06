@@ -1,5 +1,5 @@
-// Package inject fails and delays syscalls of running processes, as syscall faults do, by tracing them
-// with ptrace.
+// Package inject fails, delays and holds syscalls of running processes, as syscall faults do, by tracing
+// them with ptrace.
 package inject
 
 import (
@@ -40,8 +40,12 @@ type Rule struct {
 	// Errno is the error the call fails with, 0 to let it run.
 	Errno uint32
 	Delay time.Duration
+	// Hold keeps the thread at the call's entry until the rule goes.
+	Hold bool
 	// Pct is the share of matching calls acted on, 1 to 100.
 	Pct int
+	// Count is how many calls the rule acts on, 0 for all.
+	Count uint64
 }
 
 // Target is a process to trace: its container and the rules of the container, in order.
@@ -50,12 +54,28 @@ type Target struct {
 	Rules          []*Rule
 }
 
-// Injection is a syscall that a rule failed.
-type Injection struct {
+// EventKind is what a rule did to a call.
+type EventKind int
+
+const (
+	// Failed is a call failed with the rule's Errno.
+	Failed EventKind = iota
+	// Held is a thread held at a call by a Hold rule.
+	Held
+	// Resumed is a held thread let go into its call, after Duration.
+	Resumed
+)
+
+// Event is something a rule did to a call of a traced thread.
+type Event struct {
+	Kind                    EventKind
 	Pod, Container, Command string
-	PID                     int
+	PID, TID                int
 	Syscall, Errno          uint32
-	Fault                   string
+	// Path is the file of the call, for Held and Resumed. Empty if the call names none.
+	Path     string
+	Fault    string
+	Duration time.Duration
 }
 
 // Process is a process a rule applies to, with the calls it failed and delayed there.
@@ -66,7 +86,10 @@ type Process struct {
 	Command        string
 	Failed         uint64
 	Delayed        uint64
-	Ended          bool
+	Held           uint64
+	// Holding are the threads held now.
+	Holding []int
+	Ended   bool
 	// Error says why the process could not be traced.
 	Error string
 }
@@ -74,18 +97,21 @@ type Process struct {
 // Tracer traces the processes given to Set from one locked OS thread, as ptrace needs. Use one per
 // process: it waits for any child, so it takes another's stops.
 type Tracer struct {
-	onInject func(Injection)
-	start    sync.Once
-	running  atomic.Bool
-	cmds     chan func()
-	waits    chan waitEvent
-	wake     chan struct{}
+	onEvent func(Event)
+	start   sync.Once
+	running atomic.Bool
+	cmds    chan func()
+	waits   chan waitEvent
+	wake    chan struct{}
 
 	// Used on the ptrace thread only.
 	self    int
 	procs   map[int]*process
 	threads map[int]*thread
-	held    map[int]*thread
+	// held are the threads held at a syscall entry for a delay or a hold.
+	held map[int]*thread
+	// used counts the calls each rule acted on, for Rule.Count.
+	used map[uint32]uint64
 	// orphans are stops of new processes that came before the fork event of their parent.
 	orphans map[int]unix.WaitStatus
 	ended   map[uint32][]Process
@@ -110,7 +136,7 @@ type process struct {
 	detaching bool
 }
 
-type counts struct{ failed, delayed uint64 }
+type counts struct{ failed, delayed, held uint64 }
 
 type thread struct {
 	tid  int
@@ -118,29 +144,34 @@ type thread struct {
 	// rule took the current syscall nr at its entry, until its exit.
 	rule *Rule
 	nr   uint32
-	// resumeAt is when a thread held for a delay goes on. Zero when not held.
+	// heldAt is when the thread was held at the entry, path the call's file. Zero when not held.
+	heldAt time.Time
+	path   string
+	// resumeAt is when a thread held for a delay goes on. Zero when not held or held by a Hold rule.
 	resumeAt  time.Time
 	detaching bool
 }
 
-// New returns a Tracer. onInject is called on each call failed by a rule; it must not block.
-func New(onInject func(Injection)) *Tracer {
+// New returns a Tracer. onEvent is called on each call failed, and each thread held and resumed, by a rule;
+// it must not block.
+func New(onEvent func(Event)) *Tracer {
 	return &Tracer{
-		onInject: onInject,
-		cmds:     make(chan func()),
-		waits:    make(chan waitEvent, 256),
-		wake:     make(chan struct{}, 1),
-		self:     os.Getpid(),
-		procs:    map[int]*process{},
-		threads:  map[int]*thread{},
-		held:     map[int]*thread{},
-		orphans:  map[int]unix.WaitStatus{},
-		ended:    map[uint32][]Process{},
+		onEvent: onEvent,
+		cmds:    make(chan func()),
+		waits:   make(chan waitEvent, 256),
+		wake:    make(chan struct{}, 1),
+		self:    os.Getpid(),
+		procs:   map[int]*process{},
+		threads: map[int]*thread{},
+		held:    map[int]*thread{},
+		used:    map[uint32]uint64{},
+		orphans: map[int]unix.WaitStatus{},
+		ended:   map[uint32][]Process{},
 	}
 }
 
 // Set traces procs, by PID, and detaches from the others but new children of traced processes whose
-// rules are in use. It forgets ended processes of other rules.
+// rules are in use. Threads held by other rules run their calls.
 func (t *Tracer) Set(rules []*Rule, procs map[int]Target) {
 	if len(procs) == 0 && len(rules) == 0 && !t.started() {
 		return
@@ -158,7 +189,7 @@ func (t *Tracer) Status() []Process {
 	return out
 }
 
-// Close detaches from all processes. A thread held for a delay runs its syscall at once.
+// Close detaches from all processes. A held thread runs its syscall at once.
 func (t *Tracer) Close() {
 	if !t.started() {
 		return
@@ -213,7 +244,9 @@ func (t *Tracer) run() {
 		}
 		next := time.Hour
 		for _, th := range t.held {
-			next = min(next, time.Until(th.resumeAt))
+			if !th.resumeAt.IsZero() {
+				next = min(next, time.Until(th.resumeAt))
+			}
 		}
 		timer.Reset(max(next, 0))
 	}
@@ -246,6 +279,16 @@ func (t *Tracer) set(rules []*Rule, procs map[int]Target) {
 	for id := range t.ended {
 		if live[id] == nil {
 			delete(t.ended, id)
+		}
+	}
+	for id := range t.used {
+		if live[id] == nil {
+			delete(t.used, id)
+		}
+	}
+	for _, th := range t.held {
+		if live[th.rule.ID] == nil {
+			t.release(th)
 		}
 	}
 	for pid, p := range t.procs {
@@ -456,7 +499,7 @@ func (t *Tracer) threadGone(th *thread) {
 	}
 	for _, r := range p.active {
 		row := p.row(r.ID)
-		if row.Failed == 0 && row.Delayed == 0 {
+		if row.Failed == 0 && row.Delayed == 0 && row.Held == 0 {
 			continue
 		}
 		row.Ended = true
@@ -530,19 +573,29 @@ func (t *Tracer) syscallStop(th *thread) {
 			return
 		}
 		nr := uint32(info.Data[0])
-		r := t.match(th, nr, info.Data[1:7])
+		r, file := t.match(th, nr, info.Data[1:7])
 		if r == nil || (r.Pct < 100 && rand.IntN(100) >= r.Pct) {
 			t.resume(th, 0)
 			return
 		}
+		t.used[r.ID]++
 		th.rule, th.nr = r, nr
-		if r.Delay > 0 {
-			th.proc.count(r.ID).delayed++
-			th.resumeAt = time.Now().Add(r.Delay)
+		switch {
+		case r.Hold:
+			if len(r.Paths) == 0 {
+				file = filePath(th.tid, th.proc.pid, nr, info.Data[1:7])
+			}
+			th.proc.count(r.ID).held++
+			th.heldAt, th.path = time.Now(), file
 			t.held[th.tid] = th
-			return
+			t.publish(Held, th, r, 0)
+		case r.Delay > 0:
+			th.proc.count(r.ID).delayed++
+			th.heldAt, th.resumeAt = time.Now(), time.Now().Add(r.Delay)
+			t.held[th.tid] = th
+		default:
+			t.release(th)
 		}
-		t.release(th)
 	case syscallExit:
 		r := th.rule
 		th.rule = nil
@@ -555,12 +608,13 @@ func (t *Tracer) syscallStop(th *thread) {
 	}
 }
 
-// match returns the first active rule of the thread's process that takes the syscall, or nil.
-func (t *Tracer) match(th *thread, nr uint32, args []uint64) *Rule {
+// match returns the first active rule of the thread's process that takes the syscall, or nil, and the
+// call's file if a rule's Paths needed it.
+func (t *Tracer) match(th *thread, nr uint32, args []uint64) (*Rule, string) {
 	var file string
 	resolved := false
 	for _, r := range th.proc.active {
-		if !r.Syscalls[nr] {
+		if !r.Syscalls[nr] || (r.Count > 0 && t.used[r.ID] >= r.Count) {
 			continue
 		}
 		if len(r.Paths) > 0 {
@@ -571,9 +625,9 @@ func (t *Tracer) match(th *thread, nr uint32, args []uint64) *Rule {
 				continue
 			}
 		}
-		return r
+		return r, file
 	}
-	return nil
+	return nil, ""
 }
 
 func matchPath(patterns []string, p string) bool {
@@ -582,8 +636,7 @@ func matchPath(patterns []string, p string) bool {
 
 // release lets a thread at a syscall entry go on: into the syscall, or past it if its rule fails it.
 func (t *Tracer) release(th *thread) {
-	delete(t.held, th.tid)
-	th.resumeAt = time.Time{}
+	t.unhold(th)
 	if th.rule.Errno != 0 {
 		if err := skipSyscall(th.tid); err != nil {
 			slog.Warn("syscall faults: skip syscall", "tid", th.tid, "err", err)
@@ -596,10 +649,33 @@ func (t *Tracer) release(th *thread) {
 func (t *Tracer) releaseDue() {
 	now := time.Now()
 	for _, th := range t.held {
-		if !th.resumeAt.After(now) {
+		if !th.resumeAt.IsZero() && !th.resumeAt.After(now) {
 			t.release(th)
 		}
 	}
+}
+
+// unhold forgets that the thread is held. A thread held by a Hold rule is reported resumed.
+func (t *Tracer) unhold(th *thread) {
+	if t.held[th.tid] == nil {
+		return
+	}
+	delete(t.held, th.tid)
+	if th.rule.Hold {
+		t.publish(Resumed, th, th.rule, time.Since(th.heldAt))
+	}
+	th.heldAt, th.resumeAt, th.path = time.Time{}, time.Time{}, ""
+}
+
+func (t *Tracer) publish(kind EventKind, th *thread, r *Rule, d time.Duration) {
+	if t.onEvent == nil {
+		return
+	}
+	p := th.proc
+	t.onEvent(Event{
+		Kind: kind, Pod: p.target.Pod, Container: p.target.Container, Command: p.command, PID: p.pid, TID: th.tid,
+		Syscall: th.nr, Errno: r.Errno, Path: th.path, Fault: r.Fault, Duration: d,
+	})
 }
 
 // fail sets the return value of a skipped syscall to its rule's error.
@@ -608,14 +684,8 @@ func (t *Tracer) fail(th *thread, r *Rule) {
 		slog.Warn("syscall faults: set return value", "tid", th.tid, "err", err)
 		return
 	}
-	p := th.proc
-	p.count(r.ID).failed++
-	if t.onInject != nil {
-		t.onInject(Injection{
-			Pod: p.target.Pod, Container: p.target.Container, Command: p.command, PID: p.pid,
-			Syscall: th.nr, Errno: r.Errno, Fault: r.Fault,
-		})
-	}
+	th.proc.count(r.ID).failed++
+	t.publish(Failed, th, r, 0)
 }
 
 // detachProcess detaches every thread of p. A held thread is detached at once and runs its syscall;
@@ -624,7 +694,8 @@ func (t *Tracer) detachProcess(p *process) {
 	p.detaching = true
 	for _, th := range p.threads {
 		th.detaching = true
-		if !th.resumeAt.IsZero() {
+		if t.held[th.tid] != nil {
+			t.unhold(th)
 			th.rule = nil
 			t.detach(th, 0)
 			continue
@@ -655,8 +726,14 @@ func (p *process) count(id uint32) *counts {
 func (p *process) row(id uint32) Process {
 	row := Process{Rule: id, Pod: p.target.Pod, Container: p.target.Container, PID: p.pid, Command: p.command, Error: p.err}
 	if c := p.counts[id]; c != nil {
-		row.Failed, row.Delayed = c.failed, c.delayed
+		row.Failed, row.Delayed, row.Held = c.failed, c.delayed, c.held
 	}
+	for _, th := range p.threads {
+		if !th.heldAt.IsZero() && th.rule.Hold && th.rule.ID == id {
+			row.Holding = append(row.Holding, th.tid)
+		}
+	}
+	slices.Sort(row.Holding)
 	return row
 }
 

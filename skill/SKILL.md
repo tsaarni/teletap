@@ -164,13 +164,15 @@ With `mountpoints`, `tt.stats` adds a FILESYSTEMS column: `path=device use%`, `-
 
 ### Syscall faults
 
-A syscall fault fails or delays syscalls of the processes in the pods' containers, like `strace --inject`. It takes `pods`, `containers` and `processes` (command patterns, `comm`, 15 characters; default all), no peers, ports, direction or match. `host_network` pods are included. `syscall=dict(...)`:
+A syscall fault fails, delays or holds syscalls of the processes in the pods' containers, like `strace --inject`. It takes `pods`, `containers` and `processes` (command patterns, `comm`, 15 characters; default all), no peers, ports, direction or match. `host_network` pods are included. `syscall=dict(...)`:
 
 | Key | Effect |
 |---|---|
 | `syscalls=` | Syscall names of the node's architecture (arm64 has `openat`, no `open`). Required. |
 | `errno=` | The call does not run and returns this error, such as `"EIO"`, `"ENOSPC"`, `"ECONNREFUSED"`. |
 | `delay_ms=` | Hold the thread this long before the call runs. With `errno` too: delay, then fail. |
+| `hold=True` | Hold the thread before the call until the fault is removed, disabled or expires, then run the call. Not with `errno` or `delay_ms`. |
+| `count=` | Only the first this many matching calls on the node; later ones run normally. A spec change starts again. |
 | `paths=` | Only calls on files matching these patterns (`*`, `**`): the path argument (`openat`, `stat`, ...; relative to the working directory or dirfd) or the file of the fd argument (`read`, `write`, `fsync`, ...). Rejected with syscalls that take neither, such as `connect`. |
 | `calls_pct=` | Only this share of the matching calls, at random per call. |
 
@@ -178,7 +180,18 @@ A syscall fault fails or delays syscalls of the processes in the pods' container
 tt.set("eio",   "demo/app=db", processes="postgres", syscall=dict(syscalls="openat", paths="/var/lib/postgresql/**", errno="EIO"))
 tt.set("fsync", "demo/app=db", syscall=dict(syscalls=["fsync", "fdatasync"], delay_ms=200, calls_pct=10))
 tt.set("conn",  "demo/app=client", syscall=dict(syscalls="connect", errno="ECONNREFUSED"))
-tt.get("eio").syscalls()      # traced processes: FAILED, DELAYED, ENDED, ERROR, per node
+tt.get("eio").syscalls()      # traced processes: FAILED, DELAYED, HELD, HOLDING (tids now), ENDED, ERROR, per node
+```
+
+To stop one thread at a known point and act while it waits, hold one call and remove the fault to let it go:
+
+```python
+ev = tt.events("demo/app=db", event_names=["thread.held", "thread.resumed"])
+with tt.set("wal", "demo/app=db", processes="postgres",
+            syscall=dict(syscalls="fdatasync", paths="/var/lib/postgresql/**/pg_wal/*", hold=True, count=1)):
+    ev.wait(event_name="thread.held")   # tid, syscall, path
+    ...                                 # the commit waits: kill the pod, cut the network, read state
+ev.wait(event_name="thread.resumed")    # duration_ms held
 ```
 
 - teletap traces the matching processes with ptrace while the fault exists. Every syscall of a traced process stops in teletap twice, matching or not: a process making many syscalls runs several times slower. Narrow with `processes`.
@@ -186,6 +199,8 @@ tt.get("eio").syscalls()      # traced processes: FAILED, DELAYED, ENDED, ERROR,
 - Each call gets at most one syscall fault, the first matching one in order.
 - A process another tracer has (a debugger, strace) is listed with an `error`, and `set()` raises.
 - Every failed call is a `syscall.error` event with `fault_name` in `tt.events(..., event_names="syscall.error")`, also without tracing on the node; the kernel's own errors come there too. Processes that ended stay in `syscalls()` with `ENDED` if the fault acted on them (the last 100).
+- Delayed and held threads stop before the call. Go and Java runtimes do not wait for a thread in a syscall: garbage collection and other threads go on, and threads waiting on a lock the held thread owns wait too. Do not delay or hold the runtime's own calls (`futex`, `mmap`, `nanosleep`): pick the application's I/O and narrow with `paths`.
+- A held thread handles no signals until it goes on: SIGTERM waits, SIGKILL ends it (no `thread.resumed`, the `process.exit` shows it).
 - When the fault goes, or teletap stops or crashes, the processes run on untraced; a held call runs at once.
 
 ## Inspection
@@ -286,13 +301,14 @@ Plugin fields are `teletap.` and the journal field name in lower case without `T
 
 | Field | Value |
 |---|---|
-| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`, `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `threshold.crossed`, `threshold.cleared`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
+| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`, `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `thread.held`, `thread.resumed`, `threshold.crossed`, `threshold.cleared`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
 | `teletap.message` | one-line summary, also the Info column |
 | `teletap.source_address`, `.source_port`, `.destination_address`, `.destination_port`, `.network_transport` | the source of socket events is the pod's end; ports are numbers |
 | `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
 | `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
 | `teletap.container`, `.pid`, `.command`, `.exit_code`, `.reason` | container events; `reason` as in the Kubernetes container status (`Completed`, `Error`, `OOMKilled`) |
 | `teletap.parent_pid`, `.executable`, `.args`, `.signal` | process events; `args` repeated, one per argument |
+| `teletap.tid`, `.syscall`, `.path` | held thread events, with `.fault_name` and, on `thread.resumed`, `.duration_ms` held |
 | `teletap.recording_name`, `.threshold_name`, `.metric`, `.metric_value`, `.threshold_value` | threshold events; values are numbers |
 | `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
 | `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop` |
@@ -327,9 +343,11 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 | `process.exec` | A process ran a program: `pid`, `parent_pid`, `command`, `executable`, `args` (the first 4 KB). `kubectl exec` shows as `runc init` first |
 | `process.exit` | A process ended (threads do not count): `exit_code`, or `signal` such as `SIGKILL` |
 | `syscall.error` | A syscall failed: `syscall`, `errno`, `pid`, `command`, and `fault_name` when a syscall fault failed it. Only when in `event_names`, never in captures |
+| `thread.held` | A syscall fault with `hold` stopped thread `tid` of `pid` before a call: `syscall`, `path` (the call's file, if any), `fault_name` |
+| `thread.resumed` | The held thread went on into its call, `duration_ms` held. Not sent when it died while held |
 | `threshold.crossed`, `threshold.cleared` | A sample of recording `recording_name` went over (or under) `threshold_name`, or came back: `metric`, `metric_value`, `threshold_value` |
 
-For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container, process, syscall and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only, and the `syscall.error` events of syscall faults.
+For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the others. Without tracing on the node, `tt.events()` gets container, thread and threshold events only, and the `syscall.error` events of syscall faults.
 
 `syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
 

@@ -249,8 +249,9 @@ CGROUP_COLUMNS: tuple[Column, ...] = (
 )  # fmt: skip
 SYSCALL_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("CONTAINER", "container"), ("PID", "pid"), ("COMMAND", "command"),
-    ("FAILED", "failed"), ("DELAYED", "delayed"), ("ENDED", "ended"), ("ERROR", "error"),
-    ("NODE", "node"),
+    ("FAILED", "failed"), ("DELAYED", "delayed"), ("HELD", "held"),
+    ("HOLDING", lambda r: " ".join(map(str, r.get("holding", [])))), ("ENDED", "ended"),
+    ("ERROR", "error"), ("NODE", "node"),
 )  # fmt: skip
 KILL_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("LOCAL", lambda r: _addr(r.get("local"))),
@@ -298,6 +299,11 @@ def _event_detail(e: dict) -> str:
         by = f" (fault {e['fault_name']})" if "fault_name" in e else ""
         return (f"{e.get('container', '')} {e.get('command', '')} pid {e.get('pid', '')}: "
                 f"{e.get('syscall', '')} {e.get('errno', '')}{by}")  # fmt: skip
+    if e["event_name"].startswith("thread."):
+        at = " ".join(e[k] for k in ("syscall", "path") if k in e)
+        held = f" after {e['duration_ms']:.1f} ms" if "duration_ms" in e else ""
+        return (f"{e.get('container', '')} {e.get('command', '')} tid {e.get('tid', '')}: "
+                f"{at}{held} (fault {e.get('fault_name', '')})")  # fmt: skip
     if e["event_name"].startswith("threshold."):
         value, limit = e.get("metric_value", "-"), e.get("threshold_value", "")
         rec = e.get("recording_name", "")
