@@ -103,14 +103,14 @@ Events are pcapng systemd journal entries; Wireshark shows them as rows in the p
 
 ## Try it in kind
 
-This command creates a kind cluster, installs teletap and starts a demo application: an HTTP client and an HTTPS client of echoserver. Both are Go programs, so teletap takes their TLS keys from `crypto/tls` and their captures can be decrypted. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go tool`, so only Go is needed):
+This command creates a kind cluster, installs teletap and starts a demo application in namespace `demo`: `client` (HTTP) and `tls-client` (HTTPS) send requests to `echoserver`, and `hog`, an idle sidecar of `tls-client`, is where the scripts run CPU, memory and disk load. The HTTPS ends, `tls-client` and `echoserver`, are Go programs, so teletap takes their TLS keys from `crypto/tls` and decrypts their captures. The certificates are generated with [certyaml](https://github.com/tsaarni/certyaml) (`go tool`, so only Go is needed):
 
 ```bash
 make cluster deploy demo
 ```
 
-To get a sample capture to open in Wireshark, run `demo/capture.py`: it captures the HTTPS client for 20 s with its TLS keys while injected faults delay its DNS and reset half of its connections for 5 s, and writes `sample.pcapng`:
+The demo scripts in [demo/](demo/) show teletap's features as a sequence of steps, and check each result (PASS/FAIL, exit code). Run one with `python3 demo/<script>.py`, or all with `make demo-test`:
 
-```bash
-python3 demo/capture.py
-```
+- [network.py](demo/network.py): sockets, conntrack and kill on `client`, then reject, `dns_answer`, SYN loss, redirect and `close="fin"` faults tried with curl, and its TCP events.
+- [cgroup.py](demo/cgroup.py): process events and failed syscalls of a command in `hog`, and syscall faults on its `/data`; freeze `client`; limit CPU, disk writes to `/data` and memory of the `hog` sidecar.
+- [capture.py](demo/capture.py): 20 s pcapng of `tls-client` with its TLS keys (from Go's `crypto/tls`, no `SSLKEYLOGFILE`), its DNS delayed for the whole capture, half of its connections reset from 5 s to 10 s, and `hog` crossing a memory threshold, OOM-killed and restarted. It writes `sample.pcapng`, or the file given as its argument, to open in Wireshark, and prints the events with tshark and the plugin [skill/wireshark/teletap.lua](skill/wireshark/teletap.lua).
