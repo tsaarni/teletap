@@ -794,12 +794,23 @@ paths:
 
         - With `tls_keys=true`: TLS session keys as Decryption Secrets Blocks (TLS key
           log), each before the first packet that needs it, so Wireshark decrypts
-          without setup. Only the key log lines of the TLS handshakes (ClientHello)
-          in the capture, read from the `SSLKEYLOGFILE` (absolute path) of the pod's
-          process owning the socket, found by BPF tracing. Not decrypted: connections
-          whose handshake is not in the capture, processes without `SSLKEYLOGFILE`,
-          sockets whose owner is unknown. The final statistics block says how many
-          handshakes got keys (`tls keys: N handshakes seen, M with keys; …`).
+          without setup. Only the keys of the TLS handshakes (ClientHello) in the
+          capture, from two sources:
+          - Go programs (`crypto/tls`, Go 1.18 or newer, stripped binaries too) need
+            no setup. When the capture starts, teletap probes (uprobe) the Go
+            binaries the pod's processes run, and the binary of each process the pod
+            starts during the capture, shortly after its exec. A handshake made
+            before a probe is in place has no keys from it.
+          - Other programs: the `SSLKEYLOGFILE` (absolute path) of the pod's process
+            owning the socket, found by BPF tracing.
+
+          A key given by both is written once. Not decrypted: connections whose
+          handshake is not in the capture, programs that are not Go and have no
+          `SSLKEYLOGFILE`, sockets of such programs whose owner is unknown. The
+          final statistics block says how many handshakes got keys, from where,
+          and why the others did not (`tls keys: N handshakes seen, M with keys (G
+          from Go, F from SSLKEYLOGFILE); …`), and lists the Go binaries that could
+          not be probed, with the reason.
 
         `format=pcap` writes legacy pcap (microsecond timestamps, no metadata).
       operationId: capture
@@ -833,8 +844,9 @@ paths:
           in: query
           description: |
             pcapng only (400 with `format=pcap`): add the TLS session keys of the
-            handshakes in the capture, from the applications' `SSLKEYLOGFILE`. The
-            capture then decrypts the TLS traffic in it: treat it as secret. Without
+            handshakes in the capture, from Go programs' `crypto/tls` and from other
+            programs' `SSLKEYLOGFILE`. The capture then decrypts the TLS traffic in
+            it: treat it as secret. Without
             tracing on the node a section header comment says there are none and why.
           schema: { type: boolean, default: false }
       responses:
@@ -1034,7 +1046,7 @@ components:
           properties:
             tracing:
               type: boolean
-              description: Network and process events in /events and captures, syscall errors in /events, and the `network` stats.
+              description: Network and process events in /events and captures, syscall errors in /events, TLS keys in captures, and the `network` stats.
             tracing_error:
               type: string
               description: Why tracing is unavailable.
