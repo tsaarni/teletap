@@ -2,8 +2,9 @@
 #   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive)
 #   tls-client -> Service echo:443 -> echoserver:8443 (HTTPS, a new connection
 #                 per request)
-#   hog        a sidecar of tls-client that idles under a memory limit; sample.py
-#              runs a memory ramp in it to show thresholds and an OOM kill.
+#   hog        a sidecar of tls-client that idles under a memory limit, with an
+#              emptyDir at /data; the demo scripts run memory, CPU and disk
+#              load in it.
 # Both TLS ends write their session keys to $SSLKEYLOGFILE, for decrypting
 # captures. The files grow without limit: demo only. The server certificate is
 # the Secret echo-cert, created by make demo.
@@ -130,3 +131,9 @@ spec:
         resources:
           limits:
             memory: 64Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        emptyDir: {}

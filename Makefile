@@ -32,7 +32,7 @@ endif
 
 # Tools have their own module in tools/, so their dependencies stay out of
 # go.mod. Revive and govibekill parse the code and need no Linux.
-PY := skill/scripts/teletap_driver.py demo/sample.py
+PY := skill/scripts/teletap_driver.py demo/*.py
 lint:
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
 	GOOS=linux go vet ./...

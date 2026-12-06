@@ -1,6 +1,6 @@
 # The demo app, included by the top Makefile: run from the repo root.
 
-.PHONY: demo
+.PHONY: demo demo-test
 
 demo:
 	mkdir -p demo/certs
@@ -13,3 +13,7 @@ demo:
 	kubectl --context kind-$(CLUSTER) apply -f demo/demo.yaml
 	kubectl --context kind-$(CLUSTER) -n demo rollout restart deploy/client deploy/tls-client
 	kubectl --context kind-$(CLUSTER) -n demo rollout status deploy/echoserver deploy/client deploy/tls-client
+
+# Runs the demo scripts, each checking what it shows. Stops at the first that fails.
+demo-test:
+	for s in network cgroup capture; do python3 demo/$$s.py || exit 1; done

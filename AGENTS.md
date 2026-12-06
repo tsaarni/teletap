@@ -15,7 +15,7 @@ Prefer clean design over compatibility: break the API freely. Keep no aliases, d
 ## Try changes in the kind cluster
 
 - Use the Python driver (`skill/SKILL.md`), in a [pysess](https://github.com/tsaarni/pysess) session or with `PYTHONPATH=skill/scripts python3`.
-- When working on pcaps, check captures with `python3 demo/sample.py`.
+- When working on pcaps, check captures with `python3 demo/capture.py`. After a change, `make demo-test` runs all the demo scripts.
 
 ## Writing
 

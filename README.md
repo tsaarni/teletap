@@ -108,8 +108,8 @@ This command creates a kind cluster, installs teletap and starts a demo applicat
 make cluster deploy demo
 ```
 
-To get a sample capture to open in Wireshark, run `demo/sample.py`: it captures the HTTPS client for 15 s with its TLS keys while an injected fault resets half of its connections for 5 s, and writes `sample.pcapng`:
+To get a sample capture to open in Wireshark, run `demo/capture.py`: it captures the HTTPS client for 20 s with its TLS keys while injected faults delay its DNS and reset half of its connections for 5 s, and writes `sample.pcapng`:
 
 ```bash
-python3 demo/sample.py
+python3 demo/capture.py
 ```
