@@ -2,6 +2,8 @@
 #   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive)
 #   tls-client -> Service echo:443 -> echoserver:8443 (HTTPS, a new connection
 #                 per request)
+#   hog        a sidecar of tls-client that idles under a memory limit; sample.py
+#              runs a memory ramp in it to show thresholds and an OOM kill.
 # Both TLS ends write their session keys to $SSLKEYLOGFILE, for decrypting
 # captures. The files grow without limit: demo only. The server certificate is
 # the Secret echo-cert, created by make demo.
@@ -121,3 +123,10 @@ spec:
         ports:
         - name: metrics
           containerPort: 9090
+      - name: hog
+        image: teletap-demo-client:latest
+        imagePullPolicy: Never
+        command: ["sh", "-c", "trap 'exit 0' TERM; sleep 2147483647 & wait"]
+        resources:
+          limits:
+            memory: 64Mi

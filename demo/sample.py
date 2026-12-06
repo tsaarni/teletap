@@ -14,7 +14,9 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "skill", "scripts"))
 from teletap_driver import Teletap  # noqa: E402
 
-SLOW, RESET = "sample-slow-dns", "sample-reset"
+SLOW, RESET, HOG = "sample-slow-dns", "sample-reset", "sample-hog"
+# Grows a string by 1 MiB every 0.1 s until the OOM killer stops it.
+RAMP = 'BEGIN { while (1) { s = s sprintf("%1048576s", ""); system("sleep 0.1") } }'
 
 
 def main() -> int:
@@ -27,8 +29,14 @@ def main() -> int:
     with Teletap(args.context) as tt:
         # Separate peers: each packet gets only the first matching fault.
         tt.set(SLOW, "demo/app=tls-client", "kube-system/kube-dns", delay_ms=5)
+        mem = dict(name="mem", metric="memory.limit_utilization_pct", above=30)
+        tt.record(HOG, "demo/app=tls-client", "hog", interval_s=0.5, ttl_s=60, thresholds=[mem])
         try:
-            cap = tt.pcap("demo/app=tls-client", path, duration=15, tls_keys=True)
+            cap = tt.pcap("demo/app=tls-client", path, duration=20, tls_keys=True)
+            # The hog sidecar crosses the threshold, is OOM-killed and restarts; traffic goes on.
+            kubectl = ["kubectl", "--context", args.context, "-n", "demo"]
+            hog = ["exec", "deploy/tls-client", "-c", "hog", "--", "awk", RAMP]
+            subprocess.Popen(kubectl + hog, stderr=subprocess.DEVNULL)
             time.sleep(5)
             print(tt.set(RESET, "demo/app=tls-client", "demo/echo",
                          connections_pct=50, after_bytes=1750, close="reset"))  # fmt: skip
@@ -39,6 +47,8 @@ def main() -> int:
             for name in (RESET, SLOW):
                 with contextlib.suppress(Exception):
                     tt.delete(name)
+            with contextlib.suppress(Exception):
+                tt.delete_recording(HOG)
         print(cap)
     print(f"wrote {path}")
     summary(path)
@@ -64,7 +74,7 @@ def summary(path: str) -> None:
     events = [line.split("\t", 1) for line in out.splitlines() if "\t" in line]
     print("events:", dict(collections.Counter(name for name, _ in events).most_common()))
     for name, msg in events:
-        if name.startswith(("fault.", "capture.")):
+        if name.startswith(("fault.", "capture.", "container.", "threshold.")):
             print(f"  {name}: {msg}")
 
 

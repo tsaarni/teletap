@@ -177,9 +177,7 @@ def _mib(v: Any) -> Any:
     return None if v is None else round(v / 2**20, 1)
 
 
-SAMPLE_COLUMNS: tuple[Column, ...] = (
-    ("TIME", lambda r: r["timestamp"][11:23]),
-) + STATS_COLUMNS
+SAMPLE_COLUMNS: tuple[Column, ...] = (("TIME", lambda r: r["timestamp"][11:23]),) + STATS_COLUMNS
 SUMMARY_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("CONTAINER", "name"), ("SAMPLES", "samples"),
     ("CPU_AVG", lambda r: _get(r, "cpu", "usage_cores", "avg")),
@@ -244,13 +242,16 @@ def _event_detail(e: dict) -> str:
     if e["event_name"] == "container.start":
         return f"{e.get('container', '')} pid {e.get('pid', '')}"
     if e["event_name"] == "container.exit":
-        return f"{e.get('container', '')} code {e.get('exit_code', '')} {e.get('reason', '')}".rstrip()
+        return (
+            f"{e.get('container', '')} code {e.get('exit_code', '')} {e.get('reason', '')}".rstrip()
+        )
     if e["event_name"] == "container.oom_kill":
         return " ".join(str(e[k]) for k in ("container", "command", "pid") if k in e)
     if e["event_name"].startswith("threshold."):
         value, limit = e.get("metric_value", "-"), e.get("threshold_value", "")
+        rec = e.get("recording_name", "")
         return (f"{e.get('container', '')} {e.get('threshold_name', '')}: {e.get('metric', '')} "
-                f"{value} (threshold {limit}, recording {e.get('recording_name', '')})")  # fmt: skip
+                f"{value} (threshold {limit}, recording {rec})")  # fmt: skip
     return e.get("tcp_state", "")
 
 
@@ -296,7 +297,7 @@ class Fault(dict):
 
 
 class Recording(dict):
-    """A recording on all nodes: its spec and per node its status. Deleted on exit as a context manager."""
+    """A recording on all nodes: its spec and per node its status. Deleted on exit from a with."""
 
     _tt: Teletap | None = None
 
@@ -308,7 +309,7 @@ class Recording(dict):
         )
         lines = [f"recording {self['name']}: {spec}"]
         for node, st in sorted(self.get("status", {}).items()):
-            if not st.get("pods") and not st.get("error"):
+            if not st.get("pods") and not st.get("error") and not st.get("crossed"):
                 continue
             parts = [f"pods {_cell(st.get('pods'))}", f"samples {st.get('samples', 0)}"]
             if st.get("late"):
@@ -338,13 +339,17 @@ class Recording(dict):
 
     def samples(self, last_s: float | None = None, from_: Any = None, to: Any = None,
                 pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
-        """Samples per container in time order, as stats() rows; window by last_s or from_/to (datetime or RFC 3339)."""
+        """Samples per container in time order, as stats() rows.
+
+        The window is last_s or from_/to (datetime or RFC 3339)."""
         rows = self._query("/samples", last_s, from_, to, pods, containers, fields)
-        return Table(sorted(rows, key=lambda r: (r["timestamp"], r["pod"], r["name"])), SAMPLE_COLUMNS)
+        return Table(
+            sorted(rows, key=lambda r: (r["timestamp"], r["pod"], r["name"])), SAMPLE_COLUMNS
+        )
 
     def summary(self, last_s: float | None = None, from_: Any = None, to: Any = None,
                 pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
-        """Per container over the window: gauges as {min, avg, max, p95, last}, cumulative fields as {delta}."""
+        """Per container over the window: gauges as {min, avg, max, p95, last}, counters {delta}."""
         rows = self._query("/summary", last_s, from_, to, pods, containers, fields)
         return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), SUMMARY_COLUMNS)
 
@@ -367,7 +372,8 @@ class Recording(dict):
 
 
 def compare(before: Table, after: Table, fields: Any = None) -> Table:
-    """Compare two summaries per container: gauges by avg, cumulative fields as a rate per second."""
+    """Compare two summaries per container: gauges by avg, cumulative fields as a rate per s."""
+
     def leaves(row: dict) -> dict[str, float]:
         secs = max(_seconds(row["to"]) - _seconds(row["from"]), 1e-9)
         out: dict[str, float] = {}
@@ -393,7 +399,7 @@ def compare(before: Table, after: Table, fields: Any = None) -> Table:
         if a is None:
             continue
         b = leaves(r)
-        # A counter missing on one side, such as a drop reason first seen during a fault, was 0 there.
+        # A counter missing on one side, such as a drop reason first seen in a fault, was 0 there.
         for field in set(a) ^ set(b):
             if field.endswith("_per_s"):
                 a.setdefault(field, 0)
@@ -568,7 +574,7 @@ class Teletap:
 
     def _each(self, method: str, path: str, body: Any = None, params: Any = None,
               missing_ok: bool = False) -> list:  # fmt: skip
-        """Call every node. With missing_ok, nodes answering 404 are left out, and all of them is an error."""
+        """Call every node. With missing_ok, skip nodes answering 404; raise if all do."""
 
         def call(n: Node) -> Any:
             try:
@@ -709,7 +715,9 @@ class Teletap:
                ttl_s: float | None = None, processes: Any = None, smaps: str | None = None,
                threads: Any = None, mountpoints: Any = None, files: Any = None,
                thresholds: list[dict] | None = None) -> Recording:  # fmt: skip
-        """Start (or replace) sampling stats every interval_s on every node; thresholds: [dict(name, metric, above|below)]."""
+        """Start (or replace) sampling stats every interval_s on every node.
+
+        thresholds: [dict(name, metric, above|below)]."""
         spec = {"name": name, "pods": _as_list(pods), "containers": _as_list(containers),
                 "interval_s": interval_s, "ttl_s": ttl_s, "processes": _as_list(processes),
                 "smaps": smaps, "threads": _as_list(threads), "mountpoints": _as_list(mountpoints),
@@ -771,7 +779,9 @@ class Teletap:
     def stats(self, pods: Any = None, containers: Any = None, *, window_s: float = 1,
               processes: Any = None, smaps: str | None = None, threads: Any = None,
               mountpoints: Any = None, files: Any = None, fields: Any = None) -> Table:  # fmt: skip
-        """Resource stats per container over window_s (0 = one read, no rates): cpu, memory, pressure, pids, disk, network."""
+        """Resource stats per container over window_s (0 = one read, no rates).
+
+        cpu, memory, pressure, pids, disk, network."""
         params = _params(pods=pods, containers=containers, window_s=window_s, processes=processes,
                          smaps=smaps, threads=threads, mountpoints=mountpoints, files=files,
                          fields=fields)  # fmt: skip

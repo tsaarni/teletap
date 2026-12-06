@@ -49,7 +49,7 @@ image: build
 	printf 'FROM scratch\nCOPY teletap /teletap\nENTRYPOINT ["/teletap"]\n' | docker build -q -t $(IMAGE) -f - bin
 
 cluster:
-	kind get clusters | grep -qx $(CLUSTER) || printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n- role: worker\n' | kind create cluster --name $(CLUSTER) --config -
+	kind get clusters | grep -qx $(CLUSTER) || kind create cluster --name $(CLUSTER) --config deploy/kind.yaml
 
 deploy: image
 	kind load docker-image $(IMAGE) --name $(CLUSTER)

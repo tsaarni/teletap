@@ -32,4 +32,4 @@ kubectl --context kind-teletap -n teletap port-forward ds/teletap 9050   # then:
 PYTHONPATH=skill/scripts python3 -c 'from teletap_driver import Teletap; print(Teletap("kind-teletap").pods())'
 ```
 
-`python3 demo/sample.py [out.pcapng]` checks captures end to end: 15 s of `tls-client` with its TLS keys, its DNS delayed for the whole capture, half of its connections reset from 5 s to 10 s. It prints a summary with tshark and the plugin `skill/wireshark/teletap.lua`.
+`python3 demo/sample.py [out.pcapng]` checks captures end to end: 20 s of `tls-client` with its TLS keys, its DNS delayed for the whole capture, half of its connections reset from 5 s to 10 s, and its `hog` sidecar crossing a memory threshold, OOM-killed and restarted. It prints a summary with tshark and the plugin `skill/wireshark/teletap.lua`.

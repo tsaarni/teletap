@@ -1,0 +1,13 @@
+# The kind cluster for development and the demo (make cluster).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+kubeadmConfigPatches:
+# Restart crashed containers within a second, without the growing back-off (10 s up to 5 min), so
+# demo/sample.py can OOM-kill its hog sidecar on every run.
+- |
+  kind: KubeletConfiguration
+  crashLoopBackOff:
+    maxContainerRestartPeriod: 1s
