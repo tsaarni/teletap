@@ -52,6 +52,8 @@ var (
 	ErrSymlinkMode = errors.New("a symlink has no mode")
 	// ErrRoot is returned when the root directory is removed, moved or replaced.
 	ErrRoot = errors.New("the root directory cannot be removed, moved or replaced")
+	// ErrGone is returned by Open when the container's process is no longer running.
+	ErrGone = errors.New("the process is not running")
 )
 
 const (
@@ -59,25 +61,51 @@ const (
 	resolveBeneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS
 )
 
-// Open opens the root filesystem of process pid. The caller must Close it.
-func Open(pid int) (*Root, error) {
-	return open(fmt.Sprintf("/proc/%d", pid))
+// Open opens the root filesystem of process pid in cgroup v2 path cgroup. It fails with ErrGone
+// if the process has exited or its PID is reused.
+func Open(pid int, cgroup string) (*Root, error) {
+	name := fmt.Sprintf("/proc/%d", pid)
+	proc, err := unix.Open(name, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("process %d: %w", pid, ErrGone)
+	}
+	defer unix.Close(proc)
+	// Reads through the fd of /proc/<pid> fail once the process exits, so a new process with the
+	// same PID cannot pass the check.
+	b, err := readAt(proc, "cgroup")
+	if err != nil || !slices.Contains(strings.Split(string(b), "\n"), "0::"+cgroup) {
+		return nil, fmt.Errorf("process %d: %w", pid, ErrGone)
+	}
+	return open(proc)
 }
 
-func open(proc string) (*Root, error) {
-	uid, err := readIDMap(proc + "/uid_map")
+// open opens the root filesystem and ID maps of the process whose /proc directory is open at
+// proc.
+func open(proc int) (*Root, error) {
+	uid, err := readIDMap(proc, "uid_map")
 	if err != nil {
 		return nil, err
 	}
-	gid, err := readIDMap(proc + "/gid_map")
+	gid, err := readIDMap(proc, "gid_map")
 	if err != nil {
 		return nil, err
 	}
-	fd, err := unix.Open(proc+"/root", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(proc, "root", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: proc + "/root", Err: err}
+		return nil, &os.PathError{Op: "open", Path: "root", Err: err}
 	}
 	return &Root{fd: fd, uid: uid, gid: gid}, nil
+}
+
+// readAt reads file name in directory dir.
+func readAt(dir int, name string) ([]byte, error) {
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 func (r *Root) Close() error {
@@ -235,21 +263,37 @@ func readlinkat(dir int, name string) (string, error) {
 	return string(buf[:n]), nil
 }
 
-// OpenFile opens regular file name for reading. It returns ErrNotRegular for other files, so that
-// reading a FIFO or a device does not block or never end.
+// OpenFile opens regular file name for reading. It returns ErrNotRegular for other files.
 func (r *Root) OpenFile(name string) (*os.File, error) {
-	f, err := r.openat(name, unix.O_RDONLY|unix.O_NONBLOCK)
+	return openRegular(r.fd, name, unix.O_RDONLY, resolveInRoot)
+}
+
+// openRegular opens regular file name under dir with flags, or returns ErrNotRegular. Opening a
+// FIFO blocks and opening a device can act, so the type is checked first.
+func openRegular(dir int, name string, flags int, resolve uint64) (*os.File, error) {
+	p, err := openat(dir, name, unix.O_PATH|flags&unix.O_NOFOLLOW, 0, resolve)
 	if err != nil {
 		return nil, err
 	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		if err == nil {
-			err = &os.PathError{Op: "read", Path: name, Err: ErrNotRegular}
-		}
-		return nil, err
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: name, Err: err}
 	}
-	return f, nil
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: name, Err: ErrNotRegular}
+	}
+	return reopen(p, flags&^unix.O_NOFOLLOW)
+}
+
+// reopen opens the file open at O_PATH fd f again with flags. Its /proc/self/fd link is the same
+// file even if its name has changed.
+func reopen(f *os.File, flags int) (*os.File, error) {
+	fd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), flags|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: f.Name(), Err: err}
+	}
+	return os.NewFile(uintptr(fd), f.Name()), nil
 }
 
 // WriteFile writes src to file name, in place if it exists, following symlinks. Missing
@@ -270,18 +314,12 @@ func (r *Root) writeFile(dir int, name string, resolve uint64, src io.Reader, a 
 	f, err := openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600, resolve)
 	created := err == nil
 	if errors.Is(err, unix.EEXIST) {
-		f, err = openat(dir, name, unix.O_WRONLY|unix.O_NONBLOCK, 0, resolve)
+		f, err = openRegular(dir, name, unix.O_WRONLY, resolve)
 	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		if err == nil {
-			err = &os.PathError{Op: "write", Path: name, Err: ErrNotRegular}
-		}
-		return err
-	}
 	if created {
 		a = a.orDefault(0o644)
 	} else if err := f.Truncate(0); err != nil {

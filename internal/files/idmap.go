@@ -1,9 +1,8 @@
 package files
 
 import (
-	"bufio"
 	"fmt"
-	"os"
+	"strings"
 )
 
 // idMap maps user or group IDs between a user namespace and the node, from /proc/<pid>/uid_map.
@@ -16,22 +15,20 @@ type idRange struct {
 // overflowID is the kernel's ID for an ID that has no mapping.
 const overflowID = 65534
 
-func readIDMap(file string) (idMap, error) {
-	f, err := os.Open(file)
+func readIDMap(proc int, name string) (idMap, error) {
+	b, err := readAt(proc, name)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var m idMap
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
+	for line := range strings.Lines(strings.TrimSpace(string(b))) {
 		var r idRange
-		if _, err := fmt.Sscan(sc.Text(), &r.inside, &r.outside, &r.count); err != nil {
-			return nil, fmt.Errorf("%s: %q: %w", file, sc.Text(), err)
+		if _, err := fmt.Sscan(line, &r.inside, &r.outside, &r.count); err != nil {
+			return nil, fmt.Errorf("%s: %q: %w", name, line, err)
 		}
 		m = append(m, r)
 	}
-	return m, sc.Err()
+	return m, nil
 }
 
 // inside returns the ID in the namespace of node ID id.

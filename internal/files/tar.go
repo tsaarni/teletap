@@ -20,7 +20,7 @@ var ErrUnsupportedEntry = errors.New("unsupported tar entry type")
 // WriteTar writes file or directory name to w as a tar archive, entries relative to the
 // directory. Symlinks below name are not followed. FIFOs, sockets and devices are left out.
 func (r *Root) WriteTar(w io.Writer, name string) error {
-	f, err := r.openat(name, unix.O_RDONLY|unix.O_NONBLOCK)
+	f, err := r.openat(name, unix.O_PATH)
 	if err != nil {
 		return err
 	}
@@ -33,7 +33,11 @@ func (r *Root) WriteTar(w io.Writer, name string) error {
 	case fi.IsDir():
 		err = r.tarDir(tw, int(f.Fd()), "")
 	case fi.Mode().IsRegular():
-		err = r.tarFile(tw, f, path.Base(name))
+		var rf *os.File
+		if rf, err = reopen(f, unix.O_RDONLY); err == nil {
+			err = r.tarFile(tw, rf, path.Base(name))
+			rf.Close()
+		}
 	default:
 		err = &os.PathError{Op: "read", Path: name, Err: ErrNotRegular}
 	}
@@ -74,9 +78,9 @@ func (r *Root) tarDir(tw *tar.Writer, dir int, prefix string) error {
 				return err
 			}
 		case "file":
-			f, err := openat(dir, n, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0, resolveBeneath)
-			// A file removed since the directory was read is left out, as in readDir.
-			if errors.Is(err, unix.ENOENT) {
+			f, err := openRegular(dir, n, unix.O_RDONLY|unix.O_NOFOLLOW, resolveBeneath)
+			// A file removed or replaced since the directory was read is left out, as in readDir.
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, ErrNotRegular) {
 				continue
 			}
 			if err != nil {
@@ -144,7 +148,7 @@ func (r *Root) ExtractTar(name string, src io.Reader, a Attrs) error {
 			return err
 		}
 		if err := r.extract(int(d.Fd()), h, tr, owner); err != nil {
-			return fmt.Errorf("%s: %w", h.Name, err)
+			return fmt.Errorf("%.100s: %w", h.Name, err)
 		}
 		if h.Typeflag == tar.TypeDir {
 			dirs = append(dirs, h)
@@ -184,6 +188,15 @@ func times(mtime time.Time) []unix.Timespec {
 }
 
 func (r *Root) extract(dir int, h *tar.Header, src io.Reader, owner Attrs) error {
+	if len(h.Name) > unix.PathMax {
+		return unix.ENAMETOOLONG
+	}
+	// The reader expands a sparse file, so a small archive could write terabytes.
+	for k := range h.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return fmt.Errorf("%w: sparse file", ErrUnsupportedEntry)
+		}
+	}
 	parts := splitPath(h.Name)
 	if len(parts) == 0 {
 		return nil

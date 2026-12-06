@@ -66,8 +66,12 @@ func (s *Server) fileRoot(w http.ResponseWriter, r *http.Request) (*files.Root, 
 		writeErr(w, 409, fmt.Errorf("container %s of pod %s is not running", cname, pod.Ref()))
 		return nil, "", false
 	}
-	root, err := files.Open(c.PID)
-	if err != nil {
+	root, err := files.Open(c.PID, c.Cgroup)
+	switch {
+	case errors.Is(err, files.ErrGone):
+		writeErr(w, 409, fmt.Errorf("container %s of pod %s is not running: %w", cname, pod.Ref(), err))
+		return nil, "", false
+	case err != nil:
 		writeErr(w, 500, fmt.Errorf("container %s: %w", cname, err))
 		return nil, "", false
 	}
@@ -385,7 +389,7 @@ func fileErrStatus(err error) int {
 		errors.Is(err, files.ErrUnmapped), errors.Is(err, files.ErrSymlinkMode), errors.Is(err, files.ErrRoot),
 		errors.Is(err, fs.ErrPermission), errors.Is(err, unix.EROFS), errors.Is(err, unix.EXDEV),
 		errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT),
-		errors.Is(err, unix.EINVAL):
+		errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENAMETOOLONG):
 		return 400
 	}
 	return 500

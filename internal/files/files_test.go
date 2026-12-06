@@ -30,7 +30,10 @@ func testRoot(t *testing.T) (*Root, string) {
 	must(t, os.WriteFile(filepath.Join(proc, "uid_map"), []byte("         0          0 4294967295\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(proc, "gid_map"), []byte("         0          0 4294967295\n"), 0o644))
 	must(t, os.Symlink(root, filepath.Join(proc, "root")))
-	r, err := open(proc)
+	pfd, err := unix.Open(proc, unix.O_PATH|unix.O_DIRECTORY, 0)
+	must(t, err)
+	defer unix.Close(pfd)
+	r, err := open(pfd)
 	must(t, err)
 	t.Cleanup(func() { r.Close() })
 	return r, root
