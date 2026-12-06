@@ -8,7 +8,7 @@ Prefer clean design over compatibility: break the API freely. Keep no aliases, d
 
 ## Build and test
 
-- Build and test only with make: `make build`, `make test`, `make lint`, `make bpf`.
+- Build and test only with make: `make build`, `make test`, `make lint`, `make fmt`, `make bpf`.
 - After a change, run `make lint-diff`. Fix its errors. Lines marked `hint:` may be false positives: judge each and change the code only where it makes it better.
 - On macOS: the code is Linux-only, so use `GOOS=linux` for `go build`/`go vet`.
 

@@ -1,7 +1,7 @@
 CLUSTER ?= teletap
 IMAGE   ?= ghcr.io/tsaarni/teletap:latest
 
-.PHONY: bpf build test lint lint-diff image cluster deploy logs clean
+.PHONY: bpf build test lint lint-diff fmt image cluster deploy logs clean
 
 GO_IMAGE := $(shell sed -n 's/^ARG GO_IMAGE=//p' Dockerfile)
 
@@ -32,11 +32,19 @@ endif
 
 # Tools have their own module in tools/, so their dependencies stay out of
 # go.mod. Revive and govibekill parse the code and need no Linux.
+PY := skill/scripts/teletap_driver.py demo/sample.py
 lint:
 	@test -z "$$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
 	GOOS=linux go vet ./...
 	go tool -modfile=tools/go.mod revive -config tools/revive.toml ./...
 	go tool -modfile=tools/go.mod govibekill ./...
+	uvx ruff format --line-length 100 --check $(PY)
+	uvx ruff check --line-length 100 --select E,W,F,I,UP,B,SIM $(PY)
+
+# Formats the Go and Python code; lint only checks it.
+fmt:
+	gofmt -w cmd internal
+	uvx ruff format --line-length 100 $(PY)
 
 # Checks only what changed since BASE, and also shows hints.
 BASE ?= main
