@@ -271,6 +271,12 @@ paths:
                   pods: demo/app=db
                   processes: postgres
                   action: { syscall: { syscalls: [fsync, fdatasync], paths: "/var/lib/postgresql/**", delay_ms: 200, errno: EIO, calls_pct: 10 } }
+              hold:
+                summary: Hold the next connect of a client until the fault is removed
+                value:
+                  pods: demo/app=client
+                  processes: curl
+                  action: { syscall: { syscalls: connect, hold: true, count: 1 } }
       responses:
         "200":
           description: The fault, installed.
@@ -725,6 +731,7 @@ paths:
           `ports` and `proto` filter, its container and process events, the threshold events of
           recordings on it, the injected faults affecting the pod: active
           at the start, changes during the capture, and counters at the end, and
+          the `thread.held` and `thread.resumed` events of `syscall` faults on it,
           `capture.stop` with the stop reason, packet counts and counter changes. Wireshark shows them as frames
           in the packet list with the event as info (display filter
           `systemd_journal`; Wireshark 5.0.0 lacks that dissector, use
@@ -734,19 +741,21 @@ paths:
           10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms`, `kernel drop TCP
           10.244.2.7:8080 -> 10.244.1.5: NO_SOCKET (no socket for the port)` or
           `injected fault slow installed: netem delay 50ms; egress` or `process
-          exec curl pid 4120: /usr/bin/curl -s http://echo`, and fields
+          exec curl pid 4120: /usr/bin/curl -s http://echo` or `thread held postgres
+          tid 4133 at fsync /var/lib/postgresql/data/pg_wal/...`, and fields
           `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.state`, `tcp.retransmit`,
           `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`,
-          `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `threshold.crossed`,
+          `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `thread.held`,
+          `thread.resumed`, `threshold.crossed`,
           `threshold.cleared`, `fault.active`,
           `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`,
           `fault.counters`, `capture.stop`), `TELETAP_NETWORK_TRANSPORT`, `TELETAP_SOURCE_ADDRESS`,
           `TELETAP_SOURCE_PORT`, `TELETAP_DESTINATION_ADDRESS`, `TELETAP_DESTINATION_PORT`,
           `TELETAP_COMMUNITY_ID` (Community ID flow hash), `TELETAP_TCP_STATE`,
           `TELETAP_TCP_OLD_STATE`, `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
-          `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_PARENT_PID`, `TELETAP_COMMAND`,
+          `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_TID`, `TELETAP_PARENT_PID`, `TELETAP_COMMAND`,
           `TELETAP_EXECUTABLE`, `TELETAP_ARGS` (repeated, one per argument), `TELETAP_EXIT_CODE`,
-          `TELETAP_SIGNAL`,
+          `TELETAP_SIGNAL`, `TELETAP_SYSCALL`, `TELETAP_PATH`,
           `TELETAP_REASON`, `TELETAP_RECORDING_NAME`, `TELETAP_THRESHOLD_NAME`,
           `TELETAP_METRIC`, `TELETAP_METRIC_VALUE`, `TELETAP_THRESHOLD_VALUE`,
           `TELETAP_FAULT_NAME`, `TELETAP_FAULT_SPEC` (the fault as JSON) and
@@ -845,13 +854,13 @@ paths:
   /events:
     get:
       tags: [tracing]
-      summary: Stream TCP, packet drop, process, syscall error, container and threshold events
+      summary: Stream TCP, packet drop, process, syscall error, held thread, container and threshold events
       description: |
         One JSON object per line, as they happen, until `duration_s` or the client
         disconnects. `pods` includes `host_network` pods and pods that start
         during the stream. `peers` and `ports` filter the network events,
-        `containers` the container, process, syscall and threshold events. Without
-        tracing on the node, only `container.*` and `threshold.*` events, and the
+        `containers` the others. Without tracing on the node, only
+        `container.*`, `thread.*` and `threshold.*` events, and the
         `syscall.error` events of `syscall` faults.
 
         `syscall.error` is sent only when listed in `event_names`. While a stream
@@ -1232,8 +1241,15 @@ components:
         Processes that start in the containers are traced within 2 s; children
         of a traced process from their start, so a shell's commands are, until
         they run a program whose command `processes` does not match.
-        Needs at least one of `errno` and `delay_ms`; with both, the call is
-        delayed, then failed.
+        Needs one of `errno`, `delay_ms` and `hold`; `errno` and `delay_ms`
+        together delay the call, then fail it.
+
+        Delayed and held threads stop at the syscall's entry. Go and Java
+        runtimes do not wait for a thread in a syscall, so garbage collection
+        and the other threads go on; threads waiting for a lock the held thread
+        owns wait too. Delaying or holding a call the runtime makes itself
+        (`futex`, `mmap`, `nanosleep`) can stall the whole process: pick the
+        application's I/O calls and narrow them with `paths`.
       required: [syscalls]
       properties:
         syscalls:
@@ -1258,6 +1274,21 @@ components:
           type: number
           exclusiveMinimum: 0
           description: Hold the thread this long before the call runs (or fails).
+        hold:
+          type: boolean
+          description: |
+            Hold the thread before the call runs until the fault is removed,
+            disabled or expires, then let the call run. Sends `thread.held` and
+            `thread.resumed` events. Use it to stop a thread at a known point,
+            such as a database's `fsync` of its log or a client's `connect`, and
+            act while it waits. Not with `errno` or `delay_ms`.
+        count:
+          type: integer
+          minimum: 1
+          description: |
+            Act on only the first this many matching calls on this node; later
+            calls run normally. With `hold`, `count: 1` holds one thread and lets
+            the others go on. A spec change starts the count again. Default all.
         calls_pct:
           type: integer
           minimum: 1
@@ -1377,8 +1408,8 @@ components:
           type: array
           description: |
             The processes a `syscall` fault traces. Empty when no process on this
-            node matches. Processes that ended stay listed if the fault failed or
-            delayed a call of theirs, the last 100.
+            node matches. Processes that ended stay listed if the fault failed,
+            delayed or held a call of theirs, the last 100.
           items: { $ref: "#/components/schemas/SyscallInstall" }
         error:
           type: string
@@ -1463,6 +1494,11 @@ components:
         command: { type: string }
         failed: { type: integer, description: Calls failed with `errno`. }
         delayed: { type: integer, description: Calls delayed by `delay_ms`. }
+        held: { type: integer, description: Calls held by `hold`. }
+        holding:
+          type: array
+          description: Threads held now, by thread ID in the node's PID namespace.
+          items: { type: integer }
         ended: { type: boolean, description: The process has ended. }
         error:
           type: string
@@ -1560,6 +1596,8 @@ components:
         - process.exec
         - process.exit
         - syscall.error
+        - thread.held
+        - thread.resumed
         - threshold.crossed
         - threshold.cleared
 
@@ -1567,7 +1605,7 @@ components:
       type: object
       description: |
         Field names are those of the capture journal entries without `TELETAP_`, in
-        lower case (`syscall` and `errno` only in `/events`). Fields without a
+        lower case (`errno` only in `/events`). Fields without a
         value are left out.
 
         - `container.start`, `container.exit`: a container of the pod started or
@@ -1583,6 +1621,10 @@ components:
           `syscall` and `errno`. Only when asked for, see `GET /events`. Calls
           failed by a `syscall` fault are sent with `fault_name`, also without
           tracing on the node.
+        - `thread.held`: a `syscall` fault with `hold` stopped a thread before a
+          call, with `tid`, `syscall`, `path` and `fault_name`.
+        - `thread.resumed`: the held thread went on, with `duration_ms` held. Not
+          sent when the thread ends while held (`process.exit` shows that).
         - `threshold.crossed`, `threshold.cleared`: a sample of a recording went
           over (or under) a threshold, or came back.
       properties:
@@ -1597,12 +1639,13 @@ components:
         community_id: { type: string, description: Community ID flow hash of TCP and UDP connections. }
         tcp_state: { type: string, description: TCP state, for state, retransmit and reset events. }
         tcp_old_state: { type: string }
-        duration_ms: { type: number, description: SYN to established, for tcp.connect. }
+        duration_ms: { type: number, description: SYN to established for `tcp.connect`, time held for `thread.resumed`. }
         drop_reason:
           type: string
           description: Kernel drop reason, such as QDISC_DROP, NETFILTER_DROP or NO_SOCKET.
         container: { type: string }
         pid: { type: integer, description: In the node's PID namespace. }
+        tid: { type: integer, description: Thread ID, in the node's PID namespace. }
         parent_pid: { type: integer, description: In the node's PID namespace. }
         command: { type: string }
         executable:
@@ -1619,8 +1662,12 @@ components:
         exit_code: { type: integer, description: "For `process.exit`, left out when a signal ended the process." }
         signal: { type: string, description: The signal that ended the process., examples: [SIGKILL] }
         syscall: { type: string, examples: [connect] }
+        path:
+          type: string
+          description: The file of the call, in the container's filesystem, when the syscall takes a path or a file descriptor.
+          examples: [/var/lib/postgresql/data/pg_wal/000000010000000000000001]
         errno: { type: string, description: The error name, or its number if it has none., examples: [ECONNREFUSED] }
-        fault_name: { type: string, description: "For `syscall.error`: the `syscall` fault that failed the call." }
+        fault_name: { type: string, description: "For `syscall.error` and `thread.*`: the `syscall` fault that acted on the call." }
         reason: { type: string, description: As in the Kubernetes container status. }
         recording_name: { type: string }
         threshold_name: { type: string }
