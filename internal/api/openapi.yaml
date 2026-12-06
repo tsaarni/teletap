@@ -1255,7 +1255,8 @@ components:
         of a traced process from their start, so a shell's commands are, until
         they run a program whose command `processes` does not match.
         Needs one of `errno`, `delay_ms` and `hold`; `errno` and `delay_ms`
-        together delay the call, then fail it.
+        together delay the call, then fail it. A call being delayed when the
+        fault is removed, disabled or expires runs at once, without the error.
 
         Delayed and held threads stop at the syscall's entry. Go and Java
         runtimes do not wait for a thread in a syscall, so garbage collection

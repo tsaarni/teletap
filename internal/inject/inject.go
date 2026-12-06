@@ -288,7 +288,7 @@ func (t *Tracer) set(rules []*Rule, procs map[int]Target) {
 	}
 	for _, th := range t.held {
 		if live[th.rule.ID] == nil {
-			t.release(th)
+			t.letRun(th)
 		}
 	}
 	for pid, p := range t.procs {
@@ -643,6 +643,14 @@ func (t *Tracer) release(th *thread) {
 			th.rule = nil
 		}
 	}
+	t.resume(th, 0)
+}
+
+// letRun lets a held thread whose rule is gone run its syscall as if no rule matched: neither delayed
+// nor failed.
+func (t *Tracer) letRun(th *thread) {
+	t.unhold(th)
+	th.rule = nil
 	t.resume(th, 0)
 }
 

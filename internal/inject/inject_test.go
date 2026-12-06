@@ -261,3 +261,55 @@ func TestHasFileArg(t *testing.T) {
 		t.Error("HasFileArg is wrong")
 	}
 }
+
+// TestRemoveDelayedFailure checks that a call delayed by a rule that also fails it runs normally when
+// the rule goes during the delay.
+func TestRemoveDelayedFailure(t *testing.T) {
+	c := startChild(t)
+	tr := tracer
+	defer tr.Set(nil, nil)
+
+	openat := map[uint32]bool{nr(t, "openat"): true}
+	slowFail := func(id uint32) []*Rule {
+		return []*Rule{{
+			ID: id, Fault: "slow-eio", Syscalls: openat, Paths: []string{"/etc/hostname"},
+			Delay: time.Hour, Errno: uint32(unix.EIO), Pct: 100,
+		}}
+	}
+	delayed := func(id uint32) {
+		t.Helper()
+		for range 250 {
+			if st := tr.Status(); len(st) > 0 && st[0].Error != "" {
+				t.Skip("cannot trace:", st[0].Error)
+			} else if slices.ContainsFunc(st, func(p Process) bool { return p.Rule == id && p.Delayed == 1 }) {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("open not delayed by rule %d", id)
+	}
+
+	for i, tc := range []struct {
+		name  string
+		procs map[int]Target
+	}{
+		{"process still traced", map[int]Target{c.pid: {}}},
+		{"process detached", nil},
+	} {
+		id := uint32(30 + i)
+		rules := slowFail(id)
+		tr.Set(rules, map[int]Target{c.pid: {Rules: rules}})
+		answer := make(chan string, 1)
+		go func() { answer <- c.ask(t, "open /etc/hostname") }()
+		delayed(id)
+		tr.Set(nil, tc.procs)
+		select {
+		case got := <-answer:
+			if got != "ok" {
+				t.Errorf("%s: open = %s, want ok", tc.name, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: open still delayed", tc.name)
+		}
+	}
+}
