@@ -10,6 +10,7 @@ teletap can:
 - send DNS errors (eBPF program on tc that answers the queries)
 - reset connections after some bytes or seconds, or only some of them (eBPF program on tc), or close them cleanly after some seconds
 - send some of the new connections to another Service or address (eBPF program on the pod's cgroup, `connect()`)
+- freeze containers, or limit their CPU, memory and disk I/O (cgroup v2 files, restored afterwards)
 - close open connections, with a reset (sock_diag socket destroy, like `ss -K`) or cleanly (`shutdown()` through `pidfd_getfd`)
 - show sockets and the processes that own them (sock_diag and `/proc`)
 - show connection tracking entries (netfilter conntrack)

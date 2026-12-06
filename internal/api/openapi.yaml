@@ -1099,8 +1099,10 @@ components:
             answered, timers do not run. Use with `ttl_s` for a pause of a set length.
         cpu_max_cores:
           type: number
-          exclusiveMinimum: 0
-          description: CPU limit in cores (`cpu.max`), as a Kubernetes limit. The container is throttled above it.
+          minimum: 0.01
+          description: |
+            CPU limit in cores (`cpu.max`, period 100 ms), as a Kubernetes limit.
+            The container is throttled above it.
         memory_high_bytes:
           type: integer
           minimum: 1
@@ -1115,7 +1117,7 @@ components:
             below the current usage, it kills a process of the container at once.
         io_max:
           type: object
-          description: Disk I/O limits (`io.max`), on every disk of the node.
+          description: Disk I/O limits (`io.max`), on every disk of the node (not loop, ram or zram devices).
           minProperties: 1
           properties:
             read_bytes_per_s: { type: integer, minimum: 1 }

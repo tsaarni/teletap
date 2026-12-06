@@ -31,8 +31,8 @@ type faultEntry struct {
 	target  pods.Target
 }
 
-// Manager holds the active faults and keeps the kernel state (tc, nftables, redirects) in line with them.
-// Faults are re-applied on a timer, on Trigger, and whenever they change.
+// Manager holds the faults and keeps the kernel state (tc, nftables, redirects, cgroup files) in line
+// with them. Faults are applied on a timer, on Trigger, and when they change.
 type Manager struct {
 	r       *pods.Resolver
 	onPods  func([]*pods.Pod)
@@ -42,6 +42,7 @@ type Manager struct {
 	tc      map[string]*tcIface
 	nft     map[string]*nftNS
 	redir   map[string]*redirPod
+	cgroups map[string]*cgroupFile
 	nextID  uint32
 	fin     map[string]*finState
 	trigger chan struct{}
@@ -74,6 +75,7 @@ func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 		tc:      map[string]*tcIface{},
 		nft:     map[string]*nftNS{},
 		redir:   map[string]*redirPod{},
+		cgroups: map[string]*cgroupFile{},
 		fin:     map[string]*finState{},
 		trigger: make(chan struct{}, 1),
 		subs:    map[chan Change]struct{}{},
@@ -147,7 +149,8 @@ func (m *Manager) Trigger() {
 }
 
 // InstallPod applies the faults that match a new pod right away, ahead of the next reconcile, so the first
-// packets of the pod are covered. Faults that act on whole connections (close=fin) are left to reconcile.
+// packets of the pod are covered. Faults that act on whole connections (close=fin) or on containers
+// (cgroup) are left to reconcile.
 func (m *Manager) InstallPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork {
 		return
@@ -176,7 +179,7 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 			slog.Warn("nri fast-path resolve failed", "fault", name, "pod", p.Ref(), "err", err)
 			continue
 		}
-		if e.spec.isFin() {
+		if e.spec.isFin() || e.spec.Action.Cgroup != nil {
 			continue
 		}
 		for _, in := range installs {
@@ -430,7 +433,7 @@ func (m *Manager) view(e *faultEntry) *Fault {
 	return f
 }
 
-// Shutdown removes all faults and their kernel state.
+// Shutdown removes all faults and their kernel state, and restores the cgroup files they changed.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -438,6 +441,8 @@ func (m *Manager) Shutdown() {
 		m.remove(name, "removed")
 	}
 	m.reconcile()
+	// reconcile keeps the current state when it cannot list the pods. Cgroup files need no pods to restore.
+	m.syncCgroups(nil)
 }
 
 func (m *Manager) reconcile() {
@@ -486,6 +491,13 @@ func (m *Manager) reconcile() {
 			}
 		},
 	})
+	cgInstalls, cgErrs := m.syncCgroups(w.cgroup)
+	for name, e := range m.faults {
+		e.status.Cgroups = cgInstalls[name]
+	}
+	for name, es := range cgErrs {
+		errs[name] = append(errs[name], es...)
+	}
 	syncGroup(m.redir, w.redir, w.redirNew, note, groupOps[redirEntry, *redirPod]{
 		label:   func(r *redirPod) string { return r.pod },
 		faultOf: func(e redirEntry) string { return e.Fault },
@@ -527,6 +539,7 @@ type wanted struct {
 	nftNew   map[string]*nftNS
 	redir    map[string][]redirEntry
 	redirNew map[string]*redirPod
+	cgroup   []cgroupWant
 }
 
 func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive map[string]bool) *wanted {
@@ -537,6 +550,10 @@ func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive ma
 		nftNew:   map[string]*nftNS{},
 		redir:    map[string][]redirEntry{},
 		redirNew: map[string]*redirPod{},
+	}
+	bySandbox := map[string]*pods.Pod{}
+	for _, p := range local {
+		bySandbox[p.Sandbox] = p
 	}
 	for _, name := range m.order {
 		e := m.faults[name]
@@ -554,6 +571,14 @@ func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive ma
 		}
 		if e.spec.isFin() {
 			m.syncFin(name, e, installs)
+			continue
+		}
+		if e.spec.Action.Cgroup != nil {
+			cw, err := cgroupWants(e, installs, bySandbox)
+			if err != nil {
+				e.status.Error = err.Error()
+			}
+			w.cgroup = append(w.cgroup, cw...)
 			continue
 		}
 		for _, in := range installs {
@@ -682,6 +707,13 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 		e.status.PeerNets = append(e.status.PeerNets, n.String())
 	}
 	e.status.Ports = mt.Ports
+	if e.spec.Action.Cgroup != nil {
+		out := make([]install, len(targets))
+		for i, p := range targets {
+			out[i] = install{pod: p}
+		}
+		return out, nil
+	}
 	if t := e.spec.Action.Redirect; t != "" {
 		if e.target, err = m.r.Target(ctx, t); err != nil {
 			return nil, err

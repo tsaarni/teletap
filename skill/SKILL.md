@@ -1,11 +1,11 @@
 ---
 name: teletap
-description: "Fault injection, inspection, resource stats and tracing of Kubernetes pods with teletap: netem delay/loss/rate, reject, TCP-state and DNS faults, connection resets, container CPU/memory/pressure/disk stats per container and process, lsof-style sockets, conntrack, live TCP events and drop reasons, pcap. Python driver for pysess."
+description: "Fault injection, inspection, resource stats and tracing of Kubernetes pods with teletap: netem delay/loss/rate, reject, TCP-state and DNS faults, connection resets, container freeze and CPU/memory/disk limits, container CPU/memory/pressure/disk stats per container and process, lsof-style sockets, conntrack, live TCP events and drop reasons, pcap. Python driver for pysess."
 ---
 
 # teletap
 
-teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods and containers through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection, cgroup v2 and /proc for resource stats. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
+teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods and containers through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, cgroup v2 files for container faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection, cgroup v2 and /proc for resource stats. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
 
 Source: the teletap repository (`cmd/`, `internal/`, `deploy/teletap.yaml`, `demo/`). In kind: `make cluster deploy demo` (cluster `teletap`, context `kind-teletap`).
 
@@ -66,10 +66,10 @@ with tt.scenario(dict(name="a", pods="demo/app=client", peers="demo/echo", loss_
 tt.apply([...])                          # replace all faults with an ordered list (same dicts)
 ```
 
-An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s, disabled)`:
+An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s, disabled)`, or for a cgroup fault `set(name, pods, *, containers, <cgroup settings>, ttl_s, disabled)`:
 
 - `direction`: `"egress"` (default) for packets from the pods to the peers, `"ingress"` for packets from the peers to the pods, `"both"`.
-- Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, or `redirect=...`.
+- Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, `redirect=...`, or cgroup settings (below).
 - Match: optional conditions narrowing the packets, checked by BPF; the status then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`.
 - Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them. A later fault on the same traffic gets nothing: its `matched` stays 0.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
@@ -122,7 +122,31 @@ Faults are declarative: they are kept and reconciled, so they apply to pods and 
 - The install counters (`packets`, `drops`) are netem's; `close` faults have no netem, see `matched` and `connections`. For `redirect`, `matched` counts connects to the peers and `connections` those redirected.
 - `redirect` acts on new connections: `kill` existing ones to move them. Redirected connections no longer go to the original peer, so faults and `kill` with that peer miss them; select them by the target (or by `ports`).
 - DNS names are matched in the question, case-insensitively, at most 128 bytes in wire format. DNS over TCP is not matched. Pods resolve through search domains (`echo` is tried as `echo.demo.svc.cluster.local` first), so name the full name.
-- `fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `direction`, `match`, `action`); `apply` also takes that nested form.
+- `fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `containers`, `direction`, `match`, `action`); `apply` also takes that nested form.
+
+### Cgroup faults
+
+A cgroup fault writes cgroup v2 files of the pods' running containers, and of containers that start later. It takes `pods` and `containers` (name patterns, default all; never the pause container), no peers, ports, direction or match. `host_network` pods are included. Settings can be combined in one fault:
+
+| Setting | File | Effect |
+|---|---|---|
+| `freeze=True` | `cgroup.freeze` | Stop all processes: sockets stay open, nothing is read or answered, timers do not run. Like a long GC pause or a hung process. Add `ttl_s` for a pause of a set length. |
+| `cpu_max_cores=` | `cpu.max` | CPU limit in cores, as a Kubernetes limit (period 100 ms); at least 0.01. |
+| `memory_high_bytes=` | `memory.high` | Reclaim and slow allocations above it; no kill. |
+| `memory_max_bytes=` | `memory.max` | Hard limit: the OOM killer runs above it. Below the current usage it kills at once. |
+| `io_max=dict(...)` | `io.max` | `read_bytes_per_s`, `write_bytes_per_s`, `read_operations_per_s`, `write_operations_per_s`, on every disk of the node. |
+
+```python
+tt.set("hang",  "demo/app=client", freeze=True, ttl_s=10)                  # 10 s pause
+tt.set("slow",  "demo/echo", containers="echo", cpu_max_cores=0.1)         # CPU starved, see cpu.throttled_pct
+tt.set("tight", "demo/app=tls-client", containers="hog", memory_max_bytes=64 << 20)
+tt.set("disk",  "demo/echo", io_max=dict(write_bytes_per_s=1 << 20))
+```
+
+- teletap records each file's value before the first write and restores it when the last fault on that file goes, or when teletap stops. A teletap crash leaves the values in place.
+- Each file of a container is set by the first fault in order that sets it; later ones show `held by <fault>` in the status.
+- The status lists each file per container with `value` and `original`. If kubelet or the runtime changes a file, teletap writes it again and marks it `overwritten`.
+- A restarted container gets a new cgroup: teletap sets it again shortly after the start.
 
 ## Inspection
 

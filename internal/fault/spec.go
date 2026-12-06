@@ -8,18 +8,20 @@ import (
 	"time"
 
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/resource"
 )
 
-// Spec is the definition of a fault: which pods and traffic it applies to, and the Action. Direction
-// defaults to egress.
+// Spec is a fault: which pods and traffic it applies to, and the Action. Direction defaults to egress.
+// Containers are name patterns for cgroup faults, all if empty.
 type Spec struct {
 	Name string `json:"name"`
 	pods.Selection
-	Direction string       `json:"direction,omitempty"`
-	Match     *PacketMatch `json:"match,omitempty"`
-	Action    Action       `json:"action"`
-	Disabled  bool         `json:"disabled,omitempty"`
-	TTLSec    float64      `json:"ttl_s,omitempty"`
+	Containers pods.StrList `json:"containers,omitempty"`
+	Direction  string       `json:"direction,omitempty"`
+	Match      *PacketMatch `json:"match,omitempty"`
+	Action     Action       `json:"action"`
+	Disabled   bool         `json:"disabled,omitempty"`
+	TTLSec     float64      `json:"ttl_s,omitempty"`
 }
 
 // PacketMatch narrows a fault to some TCP or DNS traffic. TCP conditions and DNS names cannot be combined.
@@ -38,6 +40,24 @@ type Action struct {
 	DNSAnswer string     `json:"dns_answer,omitempty"`
 	Close     string     `json:"close,omitempty"`
 	Redirect  string     `json:"redirect,omitempty"`
+	Cgroup    *Cgroup    `json:"cgroup,omitempty"`
+}
+
+// Cgroup is the cgroup v2 settings a cgroup fault writes to each container. Zero values are not set.
+type Cgroup struct {
+	Freeze          bool    `json:"freeze,omitempty"`
+	CPUMaxCores     float64 `json:"cpu_max_cores,omitempty"`
+	MemoryHighBytes uint64  `json:"memory_high_bytes,omitempty"`
+	MemoryMaxBytes  uint64  `json:"memory_max_bytes,omitempty"`
+	IOMax           *IOMax  `json:"io_max,omitempty"`
+}
+
+// IOMax is the io.max limits per disk. Zero values are not set.
+type IOMax struct {
+	ReadBytesPerS       uint64 `json:"read_bytes_per_s,omitempty"`
+	WriteBytesPerS      uint64 `json:"write_bytes_per_s,omitempty"`
+	ReadOperationsPerS  uint64 `json:"read_operations_per_s,omitempty"`
+	WriteOperationsPerS uint64 `json:"write_operations_per_s,omitempty"`
 }
 
 const (
@@ -72,13 +92,19 @@ func (s *Spec) validate() error {
 	}
 	a := s.Action
 	n := 0
-	for _, set := range []bool{a.Netem != nil, a.Reject, a.DNSAnswer != "", a.Close != "", a.Redirect != ""} {
+	for _, set := range []bool{a.Netem != nil, a.Reject, a.DNSAnswer != "", a.Close != "", a.Redirect != "", a.Cgroup != nil} {
 		if set {
 			n++
 		}
 	}
 	if n != 1 {
-		return errors.New("action needs exactly one of netem, reject, dns_answer, close or redirect")
+		return errors.New("action needs exactly one of netem, reject, dns_answer, close, redirect or cgroup")
+	}
+	if a.Cgroup != nil {
+		return s.validateCgroup()
+	}
+	if len(s.Containers) > 0 {
+		return errors.New("containers is only for cgroup faults")
 	}
 	if a.Netem != nil {
 		if err := a.Netem.validate(); err != nil {
@@ -137,6 +163,19 @@ func (s *Spec) validate() error {
 	return nil
 }
 
+func (s *Spec) validateCgroup() error {
+	if len(s.Peers) > 0 || len(s.Ports) > 0 || s.Direction != "" || s.Match != nil {
+		return errors.New("a cgroup fault acts on containers: it takes no peers, ports, direction or match")
+	}
+	if err := resource.ValidatePatterns(s.Containers); err != nil {
+		return fmt.Errorf("containers: %w", err)
+	}
+	if err := s.Action.Cgroup.validate(); err != nil {
+		return fmt.Errorf("cgroup: %w", err)
+	}
+	return nil
+}
+
 func (m *PacketMatch) validate() error {
 	if m.AfterS < 0 {
 		return errors.New("after_s must not be negative")
@@ -187,15 +226,16 @@ type Fault struct {
 
 // Status is the current state of a fault on this node. Error is set if it could not be applied or resolved.
 type Status struct {
-	Node        string    `json:"node"`
-	Pods        []string  `json:"pods"`
-	PeerNets    []string  `json:"peer_nets"`
-	Ports       []uint16  `json:"ports"`
-	Installs    []Install `json:"installs"`
-	Matched     uint64    `json:"matched,omitempty"`
-	Connections uint64    `json:"connections,omitempty"`
-	Answered    uint64    `json:"answered,omitempty"`
-	Error       string    `json:"error,omitempty"`
+	Node        string          `json:"node"`
+	Pods        []string        `json:"pods"`
+	PeerNets    []string        `json:"peer_nets"`
+	Ports       []uint16        `json:"ports"`
+	Installs    []Install       `json:"installs"`
+	Matched     uint64          `json:"matched,omitempty"`
+	Connections uint64          `json:"connections,omitempty"`
+	Answered    uint64          `json:"answered,omitempty"`
+	Cgroups     []CgroupInstall `json:"cgroups,omitempty"`
+	Error       string          `json:"error,omitempty"`
 }
 
 // Install is the kernel hook a fault uses on one pod, with its packet counts.
@@ -209,8 +249,30 @@ type Install struct {
 	Queued    uint32 `json:"queued,omitempty"`
 }
 
+// CgroupInstall is one cgroup file of one container that a cgroup fault sets, or would set if an earlier
+// fault (HeldBy) did not. Value and Original are the file's contents.
+type CgroupInstall struct {
+	Pod         string `json:"pod"`
+	Container   string `json:"container"`
+	File        string `json:"file"`
+	Value       string `json:"value,omitempty"`
+	Original    string `json:"original,omitempty"`
+	HeldBy      string `json:"held_by,omitempty"`
+	Overwritten bool   `json:"overwritten,omitempty"`
+}
+
 // Summary returns a one-line description of the fault.
 func (s *Spec) Summary() string {
+	if c := s.Action.Cgroup; c != nil {
+		parts := []string{"cgroup" + c.summary()}
+		if len(s.Containers) > 0 {
+			parts = append(parts, "containers "+strings.Join(s.Containers, ","))
+		}
+		if s.Disabled {
+			parts = append(parts, "disabled")
+		}
+		return strings.Join(parts, "; ")
+	}
 	var act string
 	switch a := s.Action; {
 	case a.Netem != nil:

@@ -68,7 +68,7 @@ func main() {
 		}
 		s.Faults.InstallPod(p)
 	}
-	nri := pods.NewNRI(node, nriSock, onPodAdded, s.Faults.Trigger, containerEvents(events))
+	nri := pods.NewNRI(node, nriSock, onPodAdded, s.Faults.Trigger, onContainer(events, s.Faults))
 	s.Pods.SetNRI(nri)
 	go nri.Run(nriCtx)
 
@@ -103,8 +103,9 @@ func main() {
 
 var errShutdown = errors.New("server shutdown")
 
-// containerEvents returns an NRI callback that publishes container start, exit and OOM kill events.
-func containerEvents(events *event.Hub) func(pods.ContainerChange) {
+// onContainer returns an NRI callback that publishes container start, exit and OOM kill events, and
+// applies the cgroup faults to started containers.
+func onContainer(events *event.Hub, faults *fault.Manager) func(pods.ContainerChange) {
 	oom, err := resource.NewOOMWatcher(func(pod, container string) {
 		events.Publish(&event.Event{Time: time.Now().UTC(), Pod: pod, EventName: event.ContainerOOMKill, Container: container})
 	})
@@ -132,6 +133,7 @@ func containerEvents(events *event.Hub) func(pods.ContainerChange) {
 				slog.Warn("cannot watch OOM kills", "pod", c.Pod, "container", ctr.Name, "err", err)
 			}
 		}
+		faults.Trigger()
 		if !c.Existing {
 			events.Publish(&event.Event{Time: time.Now().UTC(), Pod: c.Pod, EventName: event.ContainerStart, Container: ctr.Name, PID: ctr.PID})
 		}

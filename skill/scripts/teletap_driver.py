@@ -21,6 +21,7 @@ NETEM_KEYS = (
     "corrupt_pct", "reorder_pct", "rate_kbit", "limit",
 )  # fmt: skip
 MATCH_KEYS = ("tcp_flags", "after_bytes", "after_s", "connections_pct", "dns_names")
+CGROUP_KEYS = ("freeze", "cpu_max_cores", "memory_high_bytes", "memory_max_bytes", "io_max")
 DIRECTIONS = ("egress", "ingress", "both")
 
 
@@ -275,6 +276,13 @@ class Fault(dict):
             for i in st.get("installs", []):
                 drops = f" {i['drops']} drops" if i.get("drops") else ""
                 parts.append(f"{i['direction']} {i['interface']}: {i['packets']} pkts{drops}")
+            for c in st.get("cgroups", []):
+                at = f"{c['pod']}/{c['container']} {c['file']}"
+                if c.get("held_by"):
+                    parts.append(f"{at} held by {c['held_by']}")
+                    continue
+                over = " (overwritten)" if c.get("overwritten") else ""
+                parts.append(f"{at}={c.get('value', '')!r} was {c.get('original', '')!r}{over}")
             if st.get("error"):
                 parts.append(f"ERROR {st['error']}")
             lines.append(f"  {node}: " + " | ".join(parts))
@@ -437,12 +445,13 @@ class Faults(list):
 
 
 def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = None,
-               direction: str | None = None, ttl_s: float | None = None,
+               containers: Any = None, direction: str | None = None, ttl_s: float | None = None,
                disabled: bool = False, reject: bool = False, dns_answer: str | None = None,
                close: str | None = None, redirect: str | None = None,
                **params: Any) -> dict:  # fmt: skip
     netem = {k: params.pop(k) for k in NETEM_KEYS if k in params}
     match = {k: params.pop(k) for k in MATCH_KEYS if k in params}
+    cgroup = {k: params.pop(k) for k in CGROUP_KEYS if k in params}
     if params:
         raise TeletapError(f"unknown fault parameters: {sorted(params)}")
     for k in ("tcp_flags", "dns_names"):
@@ -459,8 +468,11 @@ def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = N
         action["close"] = close
     if redirect:
         action["redirect"] = redirect
+    if cgroup:
+        action["cgroup"] = cgroup
     spec = {"name": name, "pods": _as_list(pods), "peers": _as_list(peers),
-            "ports": _as_list(ports), "direction": direction, "match": match or None,
+            "ports": _as_list(ports), "containers": _as_list(containers),
+            "direction": direction, "match": match or None,
             "action": action, "disabled": disabled, "ttl_s": ttl_s}  # fmt: skip
     return {k: v for k, v in spec.items() if v not in (None, False, [])}
 

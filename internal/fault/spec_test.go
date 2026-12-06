@@ -57,6 +57,45 @@ func TestSpecValidate(t *testing.T) {
 	}
 }
 
+func TestCgroupSpecValidate(t *testing.T) {
+	cg := &Cgroup{Freeze: true}
+	tests := []struct {
+		name string
+		spec Spec
+		err  string
+	}{
+		{"freeze", Spec{Action: Action{Cgroup: cg}}, ""},
+		{"containers", Spec{Containers: pods.StrList{"app", "side*"}, Action: Action{Cgroup: cg}}, ""},
+		{"bad pattern", Spec{Containers: pods.StrList{"["}, Action: Action{Cgroup: cg}}, "invalid pattern"},
+		{"empty", Spec{Action: Action{Cgroup: &Cgroup{}}}, "at least one"},
+		{"cpu", Spec{Action: Action{Cgroup: &Cgroup{CPUMaxCores: 0.5}}}, ""},
+		{"cpu too small", Spec{Action: Action{Cgroup: &Cgroup{CPUMaxCores: 0.001}}}, "cpu_max_cores"},
+		{"cpu negative", Spec{Action: Action{Cgroup: &Cgroup{CPUMaxCores: -1}}}, "cpu_max_cores"},
+		{"io_max empty", Spec{Action: Action{Cgroup: &Cgroup{IOMax: &IOMax{}}}}, "io_max"},
+		{"with peers", Spec{Selection: pods.Selection{Peers: pods.StrList{"demo/echo"}}, Action: Action{Cgroup: cg}}, "no peers"},
+		{"with direction", Spec{Direction: Ingress, Action: Action{Cgroup: cg}}, "no peers"},
+		{"with match", Spec{Match: &PacketMatch{AfterS: 1}, Action: Action{Cgroup: cg}}, "no peers"},
+		{"and netem", Spec{Action: Action{Cgroup: cg, Netem: &NetemSpec{DelayMs: 1}}}, "exactly one"},
+		{"containers with netem", Spec{Containers: pods.StrList{"app"}, Action: Action{Netem: &NetemSpec{DelayMs: 1}}}, "only for cgroup"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := tt.spec
+			s.Name = "f"
+			s.Pods = pods.StrList{"demo/app=client"}
+			err := s.validate()
+			switch {
+			case tt.err == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tt.err != "" && err == nil:
+				t.Fatalf("want error containing %q, got none", tt.err)
+			case tt.err != "" && !strings.Contains(err.Error(), tt.err):
+				t.Fatalf("want error containing %q, got %v", tt.err, err)
+			}
+		})
+	}
+}
+
 func TestDiagReqSerialize(t *testing.T) {
 	if n := len((&diagReq{fam: 10}).Serialize()); n != 56 {
 		t.Fatalf("inet_diag_req_v2 serialized to %d bytes, want 56", n)
@@ -77,6 +116,9 @@ func TestSpecSummary(t *testing.T) {
 			"close fin; egress; match after 30s 10% of connections"},
 		{Spec{Match: &PacketMatch{DNSNames: []string{"a.example"}}, Action: Action{DNSAnswer: "nxdomain"}, Disabled: true},
 			"dns_answer nxdomain; egress; match dns_names a.example; disabled"},
+		{Spec{Containers: pods.StrList{"app"}, Action: Action{Cgroup: &Cgroup{
+			Freeze: true, CPUMaxCores: 0.5, MemoryMaxBytes: 1000, IOMax: &IOMax{ReadBytesPerS: 10, WriteOperationsPerS: 5},
+		}}}, "cgroup freeze cpu_max_cores 0.5 memory_max_bytes 1000 io_max rbps=10 wiops=5; containers app"},
 	} {
 		if got := tc.spec.Summary(); got != tc.want {
 			t.Errorf("%q, want %q", got, tc.want)
