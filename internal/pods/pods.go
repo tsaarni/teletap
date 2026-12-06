@@ -180,13 +180,16 @@ func (r *Resolver) MatchQuery(ctx context.Context, peers, ports []string) (Match
 // Containers returns the container names of a pod sandbox by container ID.
 func (r *Resolver) Containers(_ context.Context, sandbox string) ContainerSet {
 	if r.nri == nil {
-		return ContainerSet{sandbox: "(pause)"}
+		return ContainerSet{sandbox: PauseContainer}
 	}
 	return r.nri.Containers(sandbox)
 }
 
 // ContainerSet maps container IDs to container names.
 type ContainerSet map[string]string
+
+// PauseContainer is the name of the pod sandbox in a ContainerSet.
+const PauseContainer = "(pause)"
 
 // Lookup returns the name of the container that process pid belongs to, or "-" if unknown.
 func (cs ContainerSet) Lookup(pid int) string {

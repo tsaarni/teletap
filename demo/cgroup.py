@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cgroup: profile CPU, freeze a container and limit its CPU, disk I/O and memory.
+"""Cgroup: process events, CPU profiles, and freezing a container and limiting its resources.
 
 client sends HTTP to echo; hog is an idle sidecar of tls-client with a 64 MiB memory limit and an
 emptyDir at /data. Each fault is checked in the container's stats, and teletap restores the cgroup
@@ -32,6 +32,25 @@ def main() -> int:
         row = tt.stats("demo/app=tls-client", "hog", window_s=0, mountpoints="/data")[0]
         device = row.get("filesystems", [{}])[0].get("device")
         check("/data is on a disk", device is not None, device)
+
+        step("trace a command in hog: its exec, exit and failed syscalls")
+        names = ["process.exec", "process.exit", "syscall.error"]
+        events = tt.events(
+            "demo/app=tls-client", containers="hog", event_names=names, syscalls="openat"
+        )
+        time.sleep(1)
+        run_in("tls-client", "hog", "cat", "/no/such/file")
+        exits = events.wait(event_name="process.exit", command="cat")
+        failed = events.wait(event_name="syscall.error", command="cat")
+        events.stop()
+        print(events.items)
+        execs = events.where(event_name="process.exec")
+        check(
+            "cat's exec has its arguments",
+            any(e.get("args") == ["cat", "/no/such/file"] for e in execs),
+        )
+        check("cat exits with code 1", any(e.get("exit_code") == 1 for e in exits))
+        check("cat's openat fails with ENOENT", any(e.get("errno") == "ENOENT" for e in failed))
 
         step("freeze client: its processes stop, then go on")
         with tt.set("demo-freeze", "demo/app=client", freeze=True):
@@ -96,6 +115,8 @@ def main() -> int:
         print(events.items)
         check("hog is OOM-killed", len(killed) > 0)
         check("hog exits OOMKilled", any(e.get("reason") == "OOMKilled" for e in exited))
+        sigkill = events.where(event_name="process.exit", signal="SIGKILL")
+        check("hog's process ends by SIGKILL", len(sigkill) > 0)
     wait_ready()
     return done()
 

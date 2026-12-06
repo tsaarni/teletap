@@ -34,5 +34,5 @@ PYTHONPATH=skill/scripts python3 -c 'from teletap_driver import Teletap; print(T
 The demo scripts in `demo/` show teletap's features as a sequence of steps, and check each result (PASS/FAIL, exit code). Run one, or all with `make demo-test`:
 
 - `python3 demo/network.py`: sockets, conntrack and kill on `client`, then reject, `dns_answer`, SYN loss, redirect and `close="fin"` faults tried with curl, and its TCP events.
-- `python3 demo/cgroup.py`: freeze `client`; limit CPU, disk writes to `/data` and memory of the `hog` sidecar.
+- `python3 demo/cgroup.py`: process events and failed syscalls of a command in `hog`; freeze `client`; limit CPU, disk writes to `/data` and memory of the `hog` sidecar.
 - `python3 demo/capture.py [out.pcapng]`: 20 s pcapng of `tls-client` with its TLS keys, its DNS delayed for the whole capture, half of its connections reset from 5 s to 10 s, and `hog` crossing a memory threshold, OOM-killed and restarted. It prints the events with tshark and the plugin `skill/wireshark/teletap.lua`.

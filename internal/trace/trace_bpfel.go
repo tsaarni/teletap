@@ -31,6 +31,15 @@ type traceEvent struct {
 	Daddr      [16]uint8
 }
 
+type traceExecRecord struct {
+	_        structs.HostLayout
+	H        traceProcRecord
+	ArgsSize uint32
+	Filename [256]int8
+	Args     [4096]int8
+	_        [4]byte
+}
+
 type traceOwner struct {
 	_        structs.HostLayout
 	CgroupId uint64
@@ -50,32 +59,57 @@ type traceOwnerKey struct {
 	Raddr [16]uint8
 }
 
+type traceProcRecord struct {
+	_           structs.HostLayout
+	Ts          uint64
+	CgroupId    uint64
+	PodCgroupId uint64
+	Pid         uint32
+	ParentPid   uint32
+	Code        uint32
+	Syscall     uint32
+	Type        uint8
+	Pad         [3]uint8
+	Comm        [16]int8
+	_           [4]byte
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	traceMapConnectStart    = "connect_start"
+	traceMapErrnoFilter     = "errno_filter"
 	traceMapEvents          = "events"
 	traceMapOwners          = "owners"
+	traceMapPodCgroups      = "pod_cgroups"
+	traceMapProcEvents      = "proc_events"
+	traceMapSyscallFilter   = "syscall_filter"
 	traceMapWatched         = "watched"
 	traceProgOnAccept       = "on_accept"
 	traceProgOnBind         = "on_bind"
 	traceProgOnBind6        = "on_bind6"
 	traceProgOnConnect      = "on_connect"
 	traceProgOnDrop         = "on_drop"
+	traceProgOnExec         = "on_exec"
+	traceProgOnExit         = "on_exit"
 	traceProgOnListen       = "on_listen"
 	traceProgOnReceiveReset = "on_receive_reset"
 	traceProgOnRetransmit   = "on_retransmit"
 	traceProgOnSendReset    = "on_send_reset"
 	traceProgOnState        = "on_state"
+	traceProgOnSysExit      = "on_sys_exit"
 	traceProgOnTaskFile     = "on_task_file"
 	traceProgOnUdp6Send     = "on_udp6_send"
 	traceProgOnUdpSend      = "on_udp_send"
 	traceVarPidnsInum       = "pidns_inum"
 	traceVarPidnsLevel1     = "pidns_level1"
+	traceVarSkipFutexNr     = "skip_futex_nr"
 	traceVarUnusedEvent     = "unused_event"
+	traceVarUnusedExecEvent = "unused_exec_event"
 	traceVarUnusedOwner     = "unused_owner"
 	traceVarUnusedOwnerKey  = "unused_owner_key"
+	traceVarUnusedProcEvent = "unused_proc_event"
 )
 
 // loadTrace returns the embedded CollectionSpec for trace.
@@ -125,11 +159,14 @@ type traceProgramSpecs struct {
 	OnBind6        *ebpf.ProgramSpec `ebpf:"on_bind6"`
 	OnConnect      *ebpf.ProgramSpec `ebpf:"on_connect"`
 	OnDrop         *ebpf.ProgramSpec `ebpf:"on_drop"`
+	OnExec         *ebpf.ProgramSpec `ebpf:"on_exec"`
+	OnExit         *ebpf.ProgramSpec `ebpf:"on_exit"`
 	OnListen       *ebpf.ProgramSpec `ebpf:"on_listen"`
 	OnReceiveReset *ebpf.ProgramSpec `ebpf:"on_receive_reset"`
 	OnRetransmit   *ebpf.ProgramSpec `ebpf:"on_retransmit"`
 	OnSendReset    *ebpf.ProgramSpec `ebpf:"on_send_reset"`
 	OnState        *ebpf.ProgramSpec `ebpf:"on_state"`
+	OnSysExit      *ebpf.ProgramSpec `ebpf:"on_sys_exit"`
 	OnTaskFile     *ebpf.ProgramSpec `ebpf:"on_task_file"`
 	OnUdp6Send     *ebpf.ProgramSpec `ebpf:"on_udp6_send"`
 	OnUdpSend      *ebpf.ProgramSpec `ebpf:"on_udp_send"`
@@ -139,21 +176,28 @@ type traceProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type traceMapSpecs struct {
-	ConnectStart *ebpf.MapSpec `ebpf:"connect_start"`
-	Events       *ebpf.MapSpec `ebpf:"events"`
-	Owners       *ebpf.MapSpec `ebpf:"owners"`
-	Watched      *ebpf.MapSpec `ebpf:"watched"`
+	ConnectStart  *ebpf.MapSpec `ebpf:"connect_start"`
+	ErrnoFilter   *ebpf.MapSpec `ebpf:"errno_filter"`
+	Events        *ebpf.MapSpec `ebpf:"events"`
+	Owners        *ebpf.MapSpec `ebpf:"owners"`
+	PodCgroups    *ebpf.MapSpec `ebpf:"pod_cgroups"`
+	ProcEvents    *ebpf.MapSpec `ebpf:"proc_events"`
+	SyscallFilter *ebpf.MapSpec `ebpf:"syscall_filter"`
+	Watched       *ebpf.MapSpec `ebpf:"watched"`
 }
 
 // traceVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type traceVariableSpecs struct {
-	PidnsInum      *ebpf.VariableSpec `ebpf:"pidns_inum"`
-	PidnsLevel1    *ebpf.VariableSpec `ebpf:"pidns_level1"`
-	UnusedEvent    *ebpf.VariableSpec `ebpf:"unused_event"`
-	UnusedOwner    *ebpf.VariableSpec `ebpf:"unused_owner"`
-	UnusedOwnerKey *ebpf.VariableSpec `ebpf:"unused_owner_key"`
+	PidnsInum       *ebpf.VariableSpec `ebpf:"pidns_inum"`
+	PidnsLevel1     *ebpf.VariableSpec `ebpf:"pidns_level1"`
+	SkipFutexNr     *ebpf.VariableSpec `ebpf:"skip_futex_nr"`
+	UnusedEvent     *ebpf.VariableSpec `ebpf:"unused_event"`
+	UnusedExecEvent *ebpf.VariableSpec `ebpf:"unused_exec_event"`
+	UnusedOwner     *ebpf.VariableSpec `ebpf:"unused_owner"`
+	UnusedOwnerKey  *ebpf.VariableSpec `ebpf:"unused_owner_key"`
+	UnusedProcEvent *ebpf.VariableSpec `ebpf:"unused_proc_event"`
 }
 
 // traceObjects contains all objects after they have been loaded into the kernel.
@@ -176,17 +220,25 @@ func (o *traceObjects) Close() error {
 //
 // It can be passed to loadTraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type traceMaps struct {
-	ConnectStart *ebpf.Map `ebpf:"connect_start"`
-	Events       *ebpf.Map `ebpf:"events"`
-	Owners       *ebpf.Map `ebpf:"owners"`
-	Watched      *ebpf.Map `ebpf:"watched"`
+	ConnectStart  *ebpf.Map `ebpf:"connect_start"`
+	ErrnoFilter   *ebpf.Map `ebpf:"errno_filter"`
+	Events        *ebpf.Map `ebpf:"events"`
+	Owners        *ebpf.Map `ebpf:"owners"`
+	PodCgroups    *ebpf.Map `ebpf:"pod_cgroups"`
+	ProcEvents    *ebpf.Map `ebpf:"proc_events"`
+	SyscallFilter *ebpf.Map `ebpf:"syscall_filter"`
+	Watched       *ebpf.Map `ebpf:"watched"`
 }
 
 func (m *traceMaps) Close() error {
 	return _TraceClose(
 		m.ConnectStart,
+		m.ErrnoFilter,
 		m.Events,
 		m.Owners,
+		m.PodCgroups,
+		m.ProcEvents,
+		m.SyscallFilter,
 		m.Watched,
 	)
 }
@@ -195,11 +247,14 @@ func (m *traceMaps) Close() error {
 //
 // It can be passed to loadTraceObjects or ebpf.CollectionSpec.LoadAndAssign.
 type traceVariables struct {
-	PidnsInum      *ebpf.Variable `ebpf:"pidns_inum"`
-	PidnsLevel1    *ebpf.Variable `ebpf:"pidns_level1"`
-	UnusedEvent    *ebpf.Variable `ebpf:"unused_event"`
-	UnusedOwner    *ebpf.Variable `ebpf:"unused_owner"`
-	UnusedOwnerKey *ebpf.Variable `ebpf:"unused_owner_key"`
+	PidnsInum       *ebpf.Variable `ebpf:"pidns_inum"`
+	PidnsLevel1     *ebpf.Variable `ebpf:"pidns_level1"`
+	SkipFutexNr     *ebpf.Variable `ebpf:"skip_futex_nr"`
+	UnusedEvent     *ebpf.Variable `ebpf:"unused_event"`
+	UnusedExecEvent *ebpf.Variable `ebpf:"unused_exec_event"`
+	UnusedOwner     *ebpf.Variable `ebpf:"unused_owner"`
+	UnusedOwnerKey  *ebpf.Variable `ebpf:"unused_owner_key"`
+	UnusedProcEvent *ebpf.Variable `ebpf:"unused_proc_event"`
 }
 
 // tracePrograms contains all programs after they have been loaded into the kernel.
@@ -211,11 +266,14 @@ type tracePrograms struct {
 	OnBind6        *ebpf.Program `ebpf:"on_bind6"`
 	OnConnect      *ebpf.Program `ebpf:"on_connect"`
 	OnDrop         *ebpf.Program `ebpf:"on_drop"`
+	OnExec         *ebpf.Program `ebpf:"on_exec"`
+	OnExit         *ebpf.Program `ebpf:"on_exit"`
 	OnListen       *ebpf.Program `ebpf:"on_listen"`
 	OnReceiveReset *ebpf.Program `ebpf:"on_receive_reset"`
 	OnRetransmit   *ebpf.Program `ebpf:"on_retransmit"`
 	OnSendReset    *ebpf.Program `ebpf:"on_send_reset"`
 	OnState        *ebpf.Program `ebpf:"on_state"`
+	OnSysExit      *ebpf.Program `ebpf:"on_sys_exit"`
 	OnTaskFile     *ebpf.Program `ebpf:"on_task_file"`
 	OnUdp6Send     *ebpf.Program `ebpf:"on_udp6_send"`
 	OnUdpSend      *ebpf.Program `ebpf:"on_udp_send"`
@@ -228,11 +286,14 @@ func (p *tracePrograms) Close() error {
 		p.OnBind6,
 		p.OnConnect,
 		p.OnDrop,
+		p.OnExec,
+		p.OnExit,
 		p.OnListen,
 		p.OnReceiveReset,
 		p.OnRetransmit,
 		p.OnSendReset,
 		p.OnState,
+		p.OnSysExit,
 		p.OnTaskFile,
 		p.OnUdp6Send,
 		p.OnUdpSend,

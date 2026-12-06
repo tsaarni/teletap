@@ -5,6 +5,7 @@ import (
 
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/trace"
 )
 
 func TestEventFilter(t *testing.T) {
@@ -31,6 +32,24 @@ func TestEventFilter(t *testing.T) {
 			t.Errorf("%+v: keep = %v", tc.e, got)
 		}
 	}
+	// syscall.error is left out unless asked for.
+	sysErr := event.Event{Pod: "demo/a", EventName: event.SyscallError, Container: "app", Syscall: "connect", Errno: "ECONNREFUSED"}
+	if f.keep(&sysErr) {
+		t.Error("syscall.error kept by default")
+	}
+	sf, err := trace.NewSyscallFilter([]string{"connect"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.syscalls = sf
+	if !f.keep(&sysErr) {
+		t.Error("syscall.error dropped when asked for")
+	}
+	if f.keep(&event.Event{Pod: "demo/a", EventName: event.SyscallError, Container: "app", Syscall: "connect", Errno: "EAGAIN"}) {
+		t.Error("EAGAIN kept without errnos")
+	}
+	f.syscalls = nil
+
 	f.names = map[string]bool{event.ContainerStart: true}
 	if f.keep(&event.Event{Pod: "demo/a", EventName: event.ContainerExit, Container: "app"}) {
 		t.Error("event_names did not filter")

@@ -235,6 +235,8 @@ ev                                   # <Events running: 7 {'skb.drop:QDISC_DROP'
 ev.where(event_name="skb.drop")      # rows: the fields below, as in captures, and node, destination_name
 ev.stop()
 tt.events("demo/app=client", containers="app", event_names=["container.exit", "container.oom_kill"])
+tt.events("demo/app=client", event_names=["process.exec", "process.exit"])   # programs run and how they ended
+tt.events("demo/app=client", event_names="syscall.error", syscalls=["connect", "openat"])  # opt-in, see below
 
 cap = tt.pcap("demo/app=client", "/tmp/x.pcapng", ports=80, duration_s=0)  # one pod, whichever node; 0 = until cap.stop()
 tt.pcap("demo/app=client", "/tmp/h.pcapng", snaplen=128)                 # headers only
@@ -249,19 +251,20 @@ The pcapng file holds:
 
 - Packets of the pod's eth0. Egress is captured after netem, so packets an egress fault drops never show; ingress faults act on the host veth, before eth0. Names of pod and Service IPs (`tshark -N n`).
 - Comments on the first packet of each TCP/UDP flow: `Service DNAT: echo.demo.svc:80 -> echo-x.demo.pod 10.244.1.7:8080` (often on the SYN-ACK: kube-proxy's NAT entry comes after the SYN), `SNAT: peer sees source ip:port`, `socket owner: curl pid 123 (container app)`.
-- Events as systemd journal entries between the packets: the pod's TCP events, container events, threshold events of recordings, the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
+- Events as systemd journal entries between the packets: the pod's TCP events, container and process events, threshold events of recordings, the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
 - TLS keys (`tls_keys=True`) for handshakes in the capture, from the `SSLKEYLOGFILE` (absolute path) of the process owning the socket.
 
 Plugin fields are `teletap.` and the journal field name in lower case without `TELETAP_`. A field without a value is left out.
 
 | Field | Value |
 |---|---|
-| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`, `container.exit`, `container.oom_kill`, `threshold.crossed`, `threshold.cleared`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
+| `teletap.event_name` | `tcp.connect`, `tcp.state`, `tcp.retransmit`, `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`, `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `threshold.crossed`, `threshold.cleared`, `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
 | `teletap.message` | one-line summary, also the Info column |
 | `teletap.source_address`, `.source_port`, `.destination_address`, `.destination_port`, `.network_transport` | the source of socket events is the pod's end; ports are numbers |
 | `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
 | `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
 | `teletap.container`, `.pid`, `.command`, `.exit_code`, `.reason` | container events; `reason` as in the Kubernetes container status (`Completed`, `Error`, `OOMKilled`) |
+| `teletap.parent_pid`, `.executable`, `.args`, `.signal` | process events; `args` repeated, one per argument |
 | `teletap.recording_name`, `.threshold_name`, `.metric`, `.metric_value`, `.threshold_value` | threshold events; values are numbers |
 | `teletap.fault_name`, `.fault_spec`, `.fault_counters` | spec as JSON as in the API; counters as JSON totals since the fault was created (`matched`, `connections`, `answered` for all its pods on the node, `installs` for this pod), on `fault.active`, `fault.removed`, `fault.expired`, `fault.counters` |
 | `teletap.stop_reason`, `.packets_received`, `.packets_matched`, `.packets_written`, `.packets_kernel_dropped`, `.packets_user_dropped` | on `capture.stop` |
@@ -293,9 +296,14 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 | `container.start` | Container started, `container` and `pid` |
 | `container.exit` | Container ended, `exit_code` and `reason` (`Completed`, `Error`, `OOMKilled`) |
 | `container.oom_kill` | The OOM killer killed a process of `container`. The container may keep running; if it ends, `container.exit` with `OOMKilled` follows |
+| `process.exec` | A process ran a program: `pid`, `parent_pid`, `command`, `executable`, `args` (the first 4 KB). `kubectl exec` shows as `runc init` first |
+| `process.exit` | A process ended (threads do not count): `exit_code`, or `signal` such as `SIGKILL` |
+| `syscall.error` | A syscall failed: `syscall`, `errno`, `pid`, `command`. Only when in `event_names`, never in captures |
 | `threshold.crossed`, `threshold.cleared` | A sample of recording `recording_name` went over (or under) `threshold_name`, or came back: `metric`, `metric_value`, `threshold_value` |
 
-For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only.
+For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container, process, syscall and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only.
+
+`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
 
 ## REST API
 

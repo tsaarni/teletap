@@ -1,7 +1,9 @@
-// Package trace uses BPF to follow TCP events and socket owners in pod network namespaces.
+// Package trace uses BPF to follow TCP events and socket owners in pod network namespaces, and process
+// and syscall error events in pod cgroups.
 package trace
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner trace trace.c -- -I/tmp/bpf -O2 -g -Wall
+//go:generate go run sysnames_gen.go
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner -type proc_record -type exec_record trace trace.c -- -I/tmp/bpf -O2 -g -Wall
 
 import (
 	"bytes"
@@ -44,18 +46,30 @@ type Counters struct {
 
 // Tracer loads the BPF programs and collects events and per-pod counters for the watched pods.
 type Tracer struct {
-	maps    traceMaps
-	colls   []*ebpf.Collection
-	links   []link.Link
-	iter    *ebpf.Program
-	owners  bool
-	reasons map[uint32]string
+	maps       traceMaps
+	colls      []*ebpf.Collection
+	links      []link.Link
+	iter       *ebpf.Program
+	owners     bool
+	procs      bool
+	reasons    map[uint32]string
+	containers func(sandbox string) pods.ContainerSet
 
 	mu       sync.Mutex
 	pods     map[uint32]string
+	procPods map[uint64]*procPod
 	events   *event.Hub
 	counters map[string]*Counters
 	bootTime time.Time
+
+	sysExit      *ebpf.Program
+	sysSkipFutex *ebpf.Variable
+	sysErr       error
+	sysMu        sync.Mutex
+	sysLink      link.Link
+	sysFilters   map[*SyscallFilter]struct{}
+	sysWanted    []bool
+	errnoWanted  []bool
 }
 
 var (
@@ -63,18 +77,24 @@ var (
 	ownerPrograms = []string{
 		"on_connect", "on_accept", "on_listen", "on_bind", "on_bind6", "on_udp_send", "on_udp6_send",
 	}
+	processPrograms = []string{"on_exec", "on_exit"}
 )
 
-// New loads and attaches the BPF programs, to publish events to events. It fails if the kernel does not
-// support the required tracing. Owner tracing is optional.
-func New(events *event.Hub) (*Tracer, error) {
+// New loads and attaches the BPF programs, to publish events to events. It fails without network
+// tracing; owner, process and syscall tracing are optional. containers names a sandbox's containers.
+func New(events *event.Hub, containers func(sandbox string) pods.ContainerSet) (*Tracer, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, err
 	}
 	t := &Tracer{
-		pods:     map[uint32]string{},
-		events:   events,
-		counters: map[string]*Counters{},
+		containers:  containers,
+		pods:        map[uint32]string{},
+		procPods:    map[uint64]*procPod{},
+		events:      events,
+		counters:    map[string]*Counters{},
+		sysFilters:  map[*SyscallFilter]struct{}{},
+		sysWanted:   make([]bool, maxSyscall),
+		errnoWanted: make([]bool, maxErrno+1),
 	}
 	spec, err := loadTrace()
 	if err != nil {
@@ -99,6 +119,17 @@ func New(events *event.Hub) (*Tracer, error) {
 		slog.Warn("BPF socket owner tracing unavailable, no process comments in captures", "err", err)
 	} else {
 		t.owners = true
+	}
+	if _, err := t.load(spec, cache, processPrograms, true); err != nil {
+		slog.Warn("BPF process tracing unavailable, no process events", "err", err)
+	} else {
+		t.procs = true
+	}
+	if coll, err := t.load(spec, cache, []string{"on_sys_exit"}, false); err != nil {
+		slog.Warn("BPF syscall tracing unavailable, no syscall.error events", "err", err)
+		t.sysErr = err
+	} else {
+		t.sysExit, t.sysSkipFutex = coll.Programs["on_sys_exit"], coll.Variables["skip_futex_nr"]
 	}
 	if coll, err := t.load(spec, cache, []string{"on_task_file"}, false); err != nil {
 		slog.Warn("BPF socket iterator unavailable, owners of sockets open at start unknown", "err", err)
@@ -132,6 +163,8 @@ func (t *Tracer) load(
 		MapReplacements: map[string]*ebpf.Map{
 			"events": t.maps.Events, "watched": t.maps.Watched,
 			"connect_start": t.maps.ConnectStart, "owners": t.maps.Owners,
+			"proc_events": t.maps.ProcEvents, "pod_cgroups": t.maps.PodCgroups,
+			"syscall_filter": t.maps.SyscallFilter, "errno_filter": t.maps.ErrnoFilter,
 		},
 	})
 	if err != nil {
@@ -158,6 +191,12 @@ func (t *Tracer) load(
 }
 
 func (t *Tracer) Close() {
+	t.sysMu.Lock()
+	if t.sysLink != nil {
+		t.sysLink.Close()
+		t.sysLink = nil
+	}
+	t.sysMu.Unlock()
 	for _, l := range t.links {
 		l.Close()
 	}
@@ -231,6 +270,7 @@ func Netns(pid int) (uint32, error) {
 
 // Watch sets the pods to trace. It replaces the previous set.
 func (t *Tracer) Watch(local []*pods.Pod) {
+	t.watchProcesses(local)
 	want := map[uint32]string{}
 	for _, p := range local {
 		if p.HostNetwork {
@@ -263,7 +303,11 @@ func (t *Tracer) Watch(local []*pods.Pod) {
 
 // WatchPod adds one pod to the traced set, without waiting for the next Watch.
 func (t *Tracer) WatchPod(p *pods.Pod) {
-	if p == nil || p.HostNetwork || p.PID == 0 {
+	if p == nil || p.PID == 0 {
+		return
+	}
+	t.watchProcessPod(p)
+	if p.HostNetwork {
 		return
 	}
 	ns, err := Netns(p.PID)
@@ -281,25 +325,33 @@ func (t *Tracer) WatchPod(p *pods.Pod) {
 
 // Run reads events from the kernel until the Tracer is closed. Call it in its own goroutine.
 func (t *Tracer) Run() {
-	rd, err := ringbuf.NewReader(t.maps.Events)
+	if t.procs {
+		go readRing(t.maps.ProcEvents, t.processRecord)
+	}
+	var raw traceEvent
+	readRing(t.maps.Events, func(b []byte) {
+		if binary.Read(bytes.NewReader(b), binary.LittleEndian, &raw) == nil {
+			t.dispatch(t.decode(&raw))
+		}
+	})
+}
+
+// readRing calls fn with each record of a BPF ring buffer until the buffer is closed.
+func readRing(m *ebpf.Map, fn func([]byte)) {
+	rd, err := ringbuf.NewReader(m)
 	if err != nil {
 		slog.Error("ringbuf reader", "err", err)
 		return
 	}
 	defer rd.Close()
-	var raw traceEvent
 	for {
 		rec, err := rd.Read()
-		if err != nil {
-			if errors.Is(err, os.ErrClosed) {
-				return
-			}
-			continue
+		if errors.Is(err, os.ErrClosed) {
+			return
 		}
-		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.LittleEndian, &raw); err != nil {
-			continue
+		if err == nil {
+			fn(rec.RawSample)
 		}
-		t.dispatch(t.decode(&raw))
 	}
 }
 
@@ -422,13 +474,4 @@ func ownerKey(netns uint32, proto uint8, local, remote netip.AddrPort) traceOwne
 	return k
 }
 
-func comm(b [16]int8) string {
-	s := make([]byte, 0, len(b))
-	for _, c := range b {
-		if c == 0 {
-			break
-		}
-		s = append(s, byte(c))
-	}
-	return string(s)
-}
+func comm(b [16]int8) string { return cString(b[:]) }

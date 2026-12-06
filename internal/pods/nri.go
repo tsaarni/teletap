@@ -114,7 +114,7 @@ func (n *NRI) List() ([]*Pod, error) {
 
 // Containers returns the containers of a pod sandbox by container ID. The sandbox itself is listed as "(pause)".
 func (n *NRI) Containers(sandbox string) ContainerSet {
-	set := ContainerSet{sandbox: "(pause)"}
+	set := ContainerSet{sandbox: PauseContainer}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	for id, c := range n.containers[sandbox] {

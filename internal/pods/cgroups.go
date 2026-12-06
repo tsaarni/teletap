@@ -20,6 +20,7 @@ type CgroupNames struct {
 	pid        int
 	containers func() ContainerSet
 	names      map[uint64]string
+	missed     map[uint64]bool
 	readAt     time.Time
 }
 
@@ -30,19 +31,25 @@ const (
 
 // NewCgroupNames returns a CgroupNames for the pod whose process is pid. containers lists the pod's containers by ID.
 func NewCgroupNames(pid int, containers func() ContainerSet) *CgroupNames {
-	return &CgroupNames{pid: pid, containers: containers, names: map[uint64]string{}}
+	return &CgroupNames{pid: pid, containers: containers, names: map[uint64]string{}, missed: map[uint64]bool{}}
 }
 
-// Name returns the container name for a cgroup ID, or "" if it is not one of the pod's containers.
+// Name returns the container name for a cgroup ID, or "". A new ID is looked up at once, so a container
+// that just started is found.
 func (c *CgroupNames) Name(id uint64) string {
-	if name, ok := c.names[id]; ok || time.Since(c.readAt) < cgroupRefresh {
+	if name, ok := c.names[id]; ok || (c.missed[id] && time.Since(c.readAt) < cgroupRefresh) {
 		return name
 	}
 	c.readAt = time.Now()
+	clear(c.missed)
 	if err := c.read(); err != nil {
 		slog.Debug("pod cgroups unknown", "pid", c.pid, "err", err)
 	}
-	return c.names[id]
+	name, ok := c.names[id]
+	if !ok {
+		c.missed[id] = true
+	}
+	return name
 }
 
 func (c *CgroupNames) read() error {
@@ -101,6 +108,15 @@ func cgroupPath(cgroupFile string) (string, error) {
 		return "", fmt.Errorf("cgroup %s is outside our cgroup namespace", rel)
 	}
 	return rel, nil
+}
+
+// PodCgroup returns the cgroup v2 path of the pod whose sandbox process is pid, relative to /sys/fs/cgroup.
+func PodCgroup(pid int) (string, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return "", err
+	}
+	return podCgroup(string(b))
 }
 
 func podCgroup(cgroupFile string) (string, error) {

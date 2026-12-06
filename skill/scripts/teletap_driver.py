@@ -283,6 +283,15 @@ def _event_detail(e: dict) -> str:
         )
     if e["event_name"] == "container.oom_kill":
         return " ".join(str(e[k]) for k in ("container", "command", "pid") if k in e)
+    if e["event_name"] == "process.exec":
+        args = " ".join(e.get("args", [])) or e.get("executable", "")
+        return f"{e.get('container', '')} pid {e.get('pid', '')}: {args}"
+    if e["event_name"] == "process.exit":
+        end = f"signal {e['signal']}" if "signal" in e else f"code {e.get('exit_code', '')}"
+        return f"{e.get('container', '')} {e.get('command', '')} pid {e.get('pid', '')} {end}"
+    if e["event_name"] == "syscall.error":
+        return (f"{e.get('container', '')} {e.get('command', '')} pid {e.get('pid', '')}: "
+                f"{e.get('syscall', '')} {e.get('errno', '')}")  # fmt: skip
     if e["event_name"].startswith("threshold."):
         value, limit = e.get("metric_value", "-"), e.get("threshold_value", "")
         rec = e.get("recording_name", "")
@@ -891,9 +900,11 @@ class Teletap:
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
                event_names: Any = None, duration_s: float = 0, containers: Any = None,
+               syscalls: Any = None, errnos: Any = None,
                resolve: bool = True) -> Events:  # fmt: skip
         params = _params(pods=pods, containers=containers, peers=peers, ports=ports,
-                         event_names=event_names, duration_s=duration_s)  # fmt: skip
+                         event_names=event_names, syscalls=syscalls, errnos=errnos,
+                         duration_s=duration_s)  # fmt: skip
         names = self.ip_names() if resolve else {}
         return Events(self.nodes, params, names)
 
@@ -973,7 +984,7 @@ class _Stream:
 
 
 class Events(_Stream):
-    """TCP events and drops collected in the background from all nodes. ev.items has them all."""
+    """Events collected in the background from all nodes. ev.items has them all."""
 
     def __init__(
         self, nodes: list[Node], params: list, names: dict[str, str] | None = None

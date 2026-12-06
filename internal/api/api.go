@@ -422,7 +422,8 @@ func (s *Server) eventAnnotator(ref string) inspect.Annotator {
 		},
 		Events: func(ctx context.Context, out chan<- inspect.Note) {
 			forward(ctx, events, out, func(e *event.Event) (inspect.Note, bool) {
-				if e.Pod != ref {
+				// syscall.error events flow only while an /events stream asks for them.
+				if e.Pod != ref || e.EventName == event.SyscallError {
 					return inspect.Note{}, false
 				}
 				return eventNote(e), true
@@ -530,10 +531,19 @@ func eventNote(e *event.Event) inspect.Note {
 	if e.PID != 0 {
 		add(inspect.FieldPID, strconv.Itoa(e.PID))
 	}
+	if e.ParentPID != 0 {
+		add(inspect.FieldParentPID, strconv.Itoa(e.ParentPID))
+	}
 	add(inspect.FieldCommand, e.Command)
+	add(inspect.FieldExecutable, e.Executable)
+	for _, a := range e.Args {
+		// Repeated, one per argument; an empty argument is kept so that positions stay right.
+		n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldArgs, Value: a})
+	}
 	if e.ExitCode != nil {
 		add(inspect.FieldExitCode, strconv.Itoa(*e.ExitCode))
 	}
+	add(inspect.FieldSignal, e.Signal)
 	add(inspect.FieldReason, e.Reason)
 	add(inspect.FieldRecordingName, e.RecordingName)
 	add(inspect.FieldThresholdName, e.ThresholdName)
@@ -583,9 +593,26 @@ func eventMessage(e *event.Event) string {
 	return e.EventName + " " + e.Transport + " " + conn + inState(e.TCPState)
 }
 
-// otherEventMessage returns the message of a container or threshold event.
+// otherEventMessage returns the message of a container, process or threshold event.
 func otherEventMessage(e *event.Event) string {
 	switch e.EventName {
+	case event.ProcessExec:
+		args := strings.Join(e.Args, " ")
+		if args == "" {
+			args = e.Executable
+		}
+		return "process exec " + e.Command + " pid " + strconv.Itoa(e.PID) + ": " + args
+	case event.ProcessExit:
+		msg := "process exit " + e.Command + " pid " + strconv.Itoa(e.PID)
+		if e.Signal != "" {
+			return msg + ": killed by " + e.Signal
+		}
+		if e.ExitCode != nil {
+			msg += " with code " + strconv.Itoa(*e.ExitCode)
+		}
+		return msg
+	case event.SyscallError:
+		return "syscall " + e.Syscall + " failed: " + e.Errno + " (" + e.Command + " pid " + strconv.Itoa(e.PID) + ")"
 	case event.ContainerStart:
 		msg := "container " + e.Container + " started"
 		if e.PID != 0 {
@@ -878,6 +905,8 @@ func (s *Server) selection(ctx context.Context, q url.Values) ([]*pods.Pod, pods
 	return slices.DeleteFunc(slices.Clone(ps), hostNet), mt, nil
 }
 
+// events streams the events of the selected pods as JSON lines. Selectors are resolved at the start, and
+// again when a container of an unknown pod starts. syscall.error is traced only while a stream asks for it.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	_, mt, err := s.selection(r.Context(), q)
@@ -905,6 +934,18 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer cancel()
+	if !f.names[event.SyscallError] && (len(q["syscalls"]) > 0 || len(q["errnos"]) > 0) {
+		writeErr(w, 400, errors.New("syscalls and errnos need syscall.error in event_names"))
+		return
+	}
+	if f.names[event.SyscallError] {
+		stop, code, err := s.traceSyscalls(&f, q)
+		if err != nil {
+			writeErr(w, code, err)
+			return
+		}
+		defer stop()
+	}
 
 	ch := s.Events.Subscribe()
 	defer s.Events.Unsubscribe(ch)
@@ -933,6 +974,20 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			flush()
 		}
 	}
+}
+
+// traceSyscalls starts syscall.error events for f's filter from q. On error it returns the HTTP status.
+func (s *Server) traceSyscalls(f *eventFilter, q url.Values) (stop func(), code int, err error) {
+	if f.syscalls, err = trace.NewSyscallFilter(q["syscalls"], q["errnos"]); err != nil {
+		return nil, 400, err
+	}
+	if s.Tracer == nil {
+		return nil, 501, errors.New("tracing is unavailable: " + s.TracingError)
+	}
+	if stop, err = s.Tracer.TraceSyscalls(f.syscalls); err != nil {
+		return nil, 501, err
+	}
+	return stop, 0, nil
 }
 
 // localPodSet returns the refs of the local pods matching sels, host-network pods included, or nil
@@ -966,6 +1021,8 @@ type eventFilter struct {
 	names      map[string]bool
 	containers []string
 	match      pods.Match
+	// syscalls is set when syscall.error is asked for: it is left out by default.
+	syscalls *trace.SyscallFilter
 }
 
 func (f *eventFilter) keep(e *event.Event) bool {
@@ -974,6 +1031,8 @@ func (f *eventFilter) keep(e *event.Event) bool {
 		return false
 	case len(f.containers) > 0 && e.Container != "" && !resource.MatchAny(f.containers, e.Container):
 		return false
+	case e.EventName == event.SyscallError:
+		return f.syscalls != nil && f.syscalls.Keep(e)
 	case e.Network():
 		// Either end of a network event can be the peer.
 		src, dst := e.Source().Addr().AsSlice(), e.Destination().Addr().AsSlice()

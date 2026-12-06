@@ -27,8 +27,14 @@ type Event struct {
 	DropReason     string    `json:"drop_reason,omitempty"`
 	Container      string    `json:"container,omitempty"`
 	PID            int       `json:"pid,omitempty"`
+	ParentPID      int       `json:"parent_pid,omitempty"`
 	Command        string    `json:"command,omitempty"`
+	Executable     string    `json:"executable,omitempty"`
+	Args           []string  `json:"args,omitempty"`
 	ExitCode       *int      `json:"exit_code,omitempty"`
+	Signal         string    `json:"signal,omitempty"`
+	Syscall        string    `json:"syscall,omitempty"`
+	Errno          string    `json:"errno,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
 	RecordingName  string    `json:"recording_name,omitempty"`
 	ThresholdName  string    `json:"threshold_name,omitempty"`
@@ -48,6 +54,9 @@ const (
 	ContainerStart   = "container.start"
 	ContainerExit    = "container.exit"
 	ContainerOOMKill = "container.oom_kill"
+	ProcessExec      = "process.exec"
+	ProcessExit      = "process.exit"
+	SyscallError     = "syscall.error"
 	ThresholdCrossed = "threshold.crossed"
 	ThresholdCleared = "threshold.cleared"
 )

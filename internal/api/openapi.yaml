@@ -713,7 +713,7 @@ paths:
           events, and TCP and eth0 drop counters.
         - Events between the packets, as systemd journal entries (pcapng block
           type 9): the pod's TCP events (as `/events`) that pass the `peers`,
-          `ports` and `proto` filter, its container events, the threshold events of
+          `ports` and `proto` filter, its container and process events, the threshold events of
           recordings on it, the injected faults affecting the pod: active
           at the start, changes during the capture, and counters at the end, and
           `capture.stop` with the stop reason, packet counts and counter changes. Wireshark shows them as frames
@@ -724,17 +724,20 @@ paths:
           tcpdump skips them. MESSAGE is a one-line summary, e.g. `TCP connected
           10.244.1.5:40000 -> 10.244.2.7:8080 in 1.2 ms`, `kernel drop TCP
           10.244.2.7:8080 -> 10.244.1.5: NO_SOCKET (no socket for the port)` or
-          `injected fault slow installed: netem delay 50ms; egress`, and fields
+          `injected fault slow installed: netem delay 50ms; egress` or `process
+          exec curl pid 4120: /usr/bin/curl -s http://echo`, and fields
           `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.state`, `tcp.retransmit`,
           `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`,
-          `container.exit`, `container.oom_kill`, `threshold.crossed`,
+          `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `threshold.crossed`,
           `threshold.cleared`, `fault.active`,
           `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`,
           `fault.counters`, `capture.stop`), `TELETAP_NETWORK_TRANSPORT`, `TELETAP_SOURCE_ADDRESS`,
           `TELETAP_SOURCE_PORT`, `TELETAP_DESTINATION_ADDRESS`, `TELETAP_DESTINATION_PORT`,
           `TELETAP_COMMUNITY_ID` (Community ID flow hash), `TELETAP_TCP_STATE`,
           `TELETAP_TCP_OLD_STATE`, `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
-          `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_COMMAND`, `TELETAP_EXIT_CODE`,
+          `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_PARENT_PID`, `TELETAP_COMMAND`,
+          `TELETAP_EXECUTABLE`, `TELETAP_ARGS` (repeated, one per argument), `TELETAP_EXIT_CODE`,
+          `TELETAP_SIGNAL`,
           `TELETAP_REASON`, `TELETAP_RECORDING_NAME`, `TELETAP_THRESHOLD_NAME`,
           `TELETAP_METRIC`, `TELETAP_METRIC_VALUE`, `TELETAP_THRESHOLD_VALUE`,
           `TELETAP_FAULT_NAME`, `TELETAP_FAULT_SPEC` (the fault as JSON) and
@@ -833,13 +836,23 @@ paths:
   /events:
     get:
       tags: [tracing]
-      summary: Stream TCP, packet drop, container and threshold events
+      summary: Stream TCP, packet drop, process, syscall error, container and threshold events
       description: |
         One JSON object per line, as they happen, until `duration_s` or the client
         disconnects. `pods` includes `host_network` pods and pods that start
         during the stream. `peers` and `ports` filter the network events,
-        `containers` the container and threshold events. Without tracing on the
-        node, only `container.*` and `threshold.*` events.
+        `containers` the container, process, syscall and threshold events. Without
+        tracing on the node, only `container.*` and `threshold.*` events.
+
+        `syscall.error` is sent only when listed in `event_names`. While a stream
+        asks for it, teletap traces the exit of every syscall on the node, which
+        slows syscalls down a little. `syscalls` and `errnos` narrow it in the
+        kernel. Errors reported outside a syscall are not seen: a non-blocking
+        `connect` returns `EINPROGRESS` and a refused connection shows only in
+        `getsockopt`.
+
+        `kubectl exec` into a container shows as the exec of `runc init`
+        before the command.
       operationId: streamEvents
       parameters:
         - $ref: "#/components/parameters/pods"
@@ -851,6 +864,26 @@ paths:
           schema:
             type: array
             items: { $ref: "#/components/schemas/EventName" }
+          explode: true
+          description: Default all except `syscall.error`.
+        - name: syscalls
+          in: query
+          description: |
+            For `syscall.error`: only these syscalls, by name, such as `connect` or
+            `openat`. Names are those of the node's architecture (arm64 has no
+            `open`). Needs `syscall.error` in `event_names`. Default all.
+          schema: { type: array, items: { type: string } }
+          explode: true
+        - name: errnos
+          in: query
+          description: |
+            For `syscall.error`: only these errors, by name, such as `ECONNREFUSED`.
+            Needs `syscall.error` in `event_names`. Default all except `EAGAIN`,
+            `EINTR`, `EINPROGRESS` and the kernel's internal `ERESTART*` codes,
+            which are sent only when listed here. `futex` failing with
+            `ETIMEDOUT`, a timed wait in Go, Java and C++ runtimes many times a
+            second, is sent only when `futex` or `ETIMEDOUT` is listed.
+          schema: { type: array, items: { type: string } }
           explode: true
         - $ref: "#/components/parameters/duration_s"
       responses:
@@ -981,7 +1014,7 @@ components:
           properties:
             tracing:
               type: boolean
-              description: Network events in /events and captures, and the `network` stats.
+              description: Network and process events in /events and captures, syscall errors in /events, and the `network` stats.
             tracing_error:
               type: string
               description: Why tracing is unavailable.
@@ -1438,6 +1471,9 @@ components:
         - container.start
         - container.exit
         - container.oom_kill
+        - process.exec
+        - process.exit
+        - syscall.error
         - threshold.crossed
         - threshold.cleared
 
@@ -1445,13 +1481,20 @@ components:
       type: object
       description: |
         Field names are those of the capture journal entries without `TELETAP_`, in
-        lower case. Fields without a value are left out.
+        lower case (`syscall` and `errno` only in `/events`). Fields without a
+        value are left out.
 
         - `container.start`, `container.exit`: a container of the pod started or
           ended, with `exit_code` and `reason` (`Completed`, `Error`, `OOMKilled`).
         - `container.oom_kill`: the OOM killer killed a process of the container
           (`memory.events`), with `pid` and `command` when known. The container
           may keep running: a `container.exit` with `OOMKilled` follows if it ends.
+        - `process.exec`: a process of the pod ran a program (`execve`), with
+          `parent_pid`, `executable` and `args`. `command` is the new program's.
+        - `process.exit`: a process of the pod ended, with `exit_code`, or `signal`
+          when a signal ended it. Threads ending are not events.
+        - `syscall.error`: a syscall of a process of the pod returned an error, with
+          `syscall` and `errno`. Only when asked for, see `GET /events`.
         - `threshold.crossed`, `threshold.cleared`: a sample of a recording went
           over (or under) a threshold, or came back.
       properties:
@@ -1472,8 +1515,23 @@ components:
           description: Kernel drop reason, such as QDISC_DROP, NETFILTER_DROP or NO_SOCKET.
         container: { type: string }
         pid: { type: integer, description: In the node's PID namespace. }
+        parent_pid: { type: integer, description: In the node's PID namespace. }
         command: { type: string }
-        exit_code: { type: integer }
+        executable:
+          type: string
+          description: The program file, as given to `execve`, in the container's filesystem.
+          examples: [/usr/bin/curl]
+        args:
+          type: array
+          description: |
+            The arguments, `argv[0]` first, from the first 4096 bytes of the
+            argument list: a longer list is cut. May hold secrets passed on the
+            command line.
+          items: { type: string }
+        exit_code: { type: integer, description: "For `process.exit`, left out when a signal ended the process." }
+        signal: { type: string, description: The signal that ended the process., examples: [SIGKILL] }
+        syscall: { type: string, examples: [connect] }
+        errno: { type: string, description: The error name, or its number if it has none., examples: [ECONNREFUSED] }
         reason: { type: string, description: As in the Kubernetes container status. }
         recording_name: { type: string }
         threshold_name: { type: string }

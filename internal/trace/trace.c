@@ -97,6 +97,69 @@ struct {
 	__type(value, struct owner);
 } owners SEC(".maps");
 
+// Process events go to their own ring buffer: an exec event with its arguments is 4 KB.
+enum proc_event_type {
+	PROC_EXEC = 1,
+	PROC_EXIT = 2,
+	PROC_SYSCALL_ERROR = 3,
+};
+
+#define FILENAME_SIZE 256
+#define ARGS_SIZE     4096
+#define MAX_ERRNO     4095
+
+struct proc_record {
+	__u64 ts;
+	__u64 cgroup_id;
+	__u64 pod_cgroup_id;
+	__u32 pid;
+	__u32 parent_pid;
+	// The wait(2) status for PROC_EXIT, the errno for PROC_SYSCALL_ERROR.
+	__u32 code;
+	__u32 syscall;
+	__u8 type;
+	__u8 pad[3];
+	char comm[16];
+};
+
+struct exec_record {
+	struct proc_record h;
+	__u32 args_size;
+	char filename[FILENAME_SIZE];
+	char args[ARGS_SIZE];
+};
+
+const struct proc_record *unused_proc_event __attribute__((unused));
+const struct exec_record *unused_exec_event __attribute__((unused));
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 1 << 22);
+} proc_events SEC(".maps");
+
+// pod_cgroups holds the cgroup IDs of the watched pods. Their containers are child cgroups.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, __u8);
+} pod_cgroups SEC(".maps");
+
+// syscall_filter and errno_filter are 1 for the syscall numbers and errnos to report.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
+	__type(value, __u8);
+} syscall_filter SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_ERRNO + 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} errno_filter SEC(".maps");
+
 static __always_inline int is_watched(__u32 ns)
 {
 	return bpf_map_lookup_elem(&watched, &ns) != NULL;
@@ -483,5 +546,127 @@ int on_task_file(struct bpf_iter__task_file *ctx)
 	}
 	if (record_task(&k, task))
 		bpf_seq_write(ctx->meta->seq, "o", 1);
+	return 0;
+}
+
+// pod_cgroup returns the ID of the watched pod cgroup that task is in: its own cgroup is a container's,
+// or a child cgroup of one. 0 if the task is in no watched pod.
+static __always_inline __u64 pod_cgroup(struct task_struct *task)
+{
+	struct cgroup *cg = BPF_CORE_READ(task, cgroups, dfl_cgrp);
+	for (int i = 0; i < 3 && cg; i++) {
+		__u64 id = BPF_CORE_READ(cg, kn, id);
+		if (bpf_map_lookup_elem(&pod_cgroups, &id))
+			return id;
+		cg = BPF_CORE_READ(cg, self.parent, cgroup);
+	}
+	return 0;
+}
+
+static __always_inline void fill_proc(struct proc_record *e, __u8 type, struct task_struct *task, __u64 pod)
+{
+	__builtin_memset(e, 0, sizeof(*e));
+	e->ts = bpf_ktime_get_ns();
+	e->type = type;
+	e->pod_cgroup_id = pod;
+	e->cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
+	e->pid = ns_tgid(task);
+	BPF_CORE_READ_INTO(&e->comm, task, group_leader, comm);
+}
+
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(on_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
+{
+	__u64 pod = pod_cgroup(p);
+	if (!pod)
+		return 0;
+	struct exec_record *e = bpf_ringbuf_reserve(&proc_events, sizeof(*e), 0);
+	if (!e)
+		return 0;
+	fill_proc(&e->h, PROC_EXEC, p, pod);
+	e->h.parent_pid = ns_tgid(BPF_CORE_READ(p, real_parent));
+	e->filename[0] = 0;
+	bpf_probe_read_kernel_str(e->filename, sizeof(e->filename), BPF_CORE_READ(bprm, filename));
+	// The new program's arguments are on its stack by now, between arg_start and arg_end.
+	struct mm_struct *mm = BPF_CORE_READ(p, mm);
+	unsigned long start = BPF_CORE_READ(mm, arg_start), end = BPF_CORE_READ(mm, arg_end);
+	__u32 n = end > start ? end - start : 0;
+	if (n > ARGS_SIZE)
+		n = ARGS_SIZE;
+	if (bpf_probe_read_user(e->args, n, (const void *)start))
+		n = 0;
+	e->args_size = n;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(on_exit, struct task_struct *p)
+{
+	// The tracepoint fires for every thread. do_exit() counts the thread out of signal->live before it,
+	// so 0 means the last thread of the process, even when the leader ended first.
+	if (BPF_CORE_READ(p, signal, live.counter) != 0)
+		return 0;
+	__u64 pod = pod_cgroup(p);
+	if (!pod)
+		return 0;
+	struct proc_record *e = bpf_ringbuf_reserve(&proc_events, sizeof(*e), 0);
+	if (!e)
+		return 0;
+	fill_proc(e, PROC_EXIT, p, pod);
+	e->code = BPF_CORE_READ(p, exit_code);
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// The syscall number is in a different pt_regs field on each architecture.
+struct pt_regs___x86 {
+	unsigned long orig_ax;
+} __attribute__((preserve_access_index));
+
+struct pt_regs___arm64 {
+	int syscallno;
+} __attribute__((preserve_access_index));
+
+static __always_inline __u32 syscall_nr(struct pt_regs *regs)
+{
+	if (bpf_core_field_exists(((struct pt_regs___x86 *)0)->orig_ax))
+		return BPF_CORE_READ((struct pt_regs___x86 *)regs, orig_ax);
+	return BPF_CORE_READ((struct pt_regs___arm64 *)regs, syscallno);
+}
+
+#define ETIMEDOUT_ 110
+
+// skip_futex_nr is the futex syscall number while no stream wants its ETIMEDOUT errors, which Go, Java
+// and C++ runtimes cause many times a second in timed waits. 0 while one does.
+__u32 skip_futex_nr = 0;
+
+// on_sys_exit runs at the end of every syscall on the node, so it is attached only while someone wants
+// syscall.error events. The cheap filters come first.
+SEC("tp_btf/sys_exit")
+int BPF_PROG(on_sys_exit, struct pt_regs *regs, long ret)
+{
+	if (ret >= 0 || ret < -MAX_ERRNO)
+		return 0;
+	__u32 nr = syscall_nr(regs), err = -ret;
+	__u8 *want = bpf_map_lookup_elem(&syscall_filter, &nr);
+	if (!want || !*want)
+		return 0;
+	want = bpf_map_lookup_elem(&errno_filter, &err);
+	if (!want || !*want)
+		return 0;
+	if (err == ETIMEDOUT_ && skip_futex_nr && nr == skip_futex_nr)
+		return 0;
+	struct task_struct *task = bpf_get_current_task_btf();
+	__u64 pod = pod_cgroup(task);
+	if (!pod)
+		return 0;
+	struct proc_record *e = bpf_ringbuf_reserve(&proc_events, sizeof(*e), 0);
+	if (!e)
+		return 0;
+	fill_proc(e, PROC_SYSCALL_ERROR, task, pod);
+	e->syscall = nr;
+	e->code = err;
+	bpf_ringbuf_submit(e, 0);
 	return 0;
 }

@@ -48,7 +48,8 @@ func main() {
 	s := &api.Server{Pods: pods.NewResolver(node, kube), Events: events, Version: version}
 
 	var onPods func([]*pods.Pod)
-	if t, err := trace.New(events); err != nil {
+	containers := func(sandbox string) pods.ContainerSet { return s.Pods.Containers(context.Background(), sandbox) }
+	if t, err := trace.New(events, containers); err != nil {
 		slog.Warn("BPF tracing unavailable, no network events, network stats or socket owners in captures", "err", err)
 		s.TracingError = err.Error()
 	} else {

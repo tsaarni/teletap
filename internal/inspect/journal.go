@@ -18,8 +18,13 @@ const (
 	FieldDropReason = "TELETAP_DROP_REASON"
 	FieldContainer  = "TELETAP_CONTAINER"
 	FieldPID        = "TELETAP_PID"
+	FieldParentPID  = "TELETAP_PARENT_PID"
 	FieldCommand    = "TELETAP_COMMAND"
-	FieldExitCode   = "TELETAP_EXIT_CODE"
+	FieldExecutable = "TELETAP_EXECUTABLE"
+	// FieldArgs is repeated, once per argument.
+	FieldArgs     = "TELETAP_ARGS"
+	FieldExitCode = "TELETAP_EXIT_CODE"
+	FieldSignal   = "TELETAP_SIGNAL"
 	// FieldReason is the reason of a container status in Kubernetes, such as OOMKilled.
 	FieldReason         = "TELETAP_REASON"
 	FieldRecordingName  = "TELETAP_RECORDING_NAME"
@@ -46,7 +51,8 @@ const (
 var journalFields = []string{
 	FieldEventName, FieldTransport, FieldSrcAddress, FieldSrcPort, FieldDstAddress, FieldDstPort,
 	FieldCommunityID, FieldTCPState, FieldTCPOldState, FieldDurationMs, FieldDropReason,
-	FieldContainer, FieldPID, FieldCommand, FieldExitCode, FieldReason,
+	FieldContainer, FieldPID, FieldParentPID, FieldCommand, FieldExecutable, FieldArgs, FieldExitCode, FieldSignal,
+	FieldReason,
 	FieldRecordingName, FieldThresholdName, FieldMetric, FieldMetricValue, FieldThresholdValue,
 	FieldFaultName, FieldFaultSpec, FieldFaultCounters,
 	fieldStopReason, fieldPacketsReceived, fieldPacketsMatched, fieldPacketsWritten, fieldKernelDrops, fieldUserDrops,
