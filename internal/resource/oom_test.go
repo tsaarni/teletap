@@ -64,3 +64,45 @@ func TestOOMWatcher(t *testing.T) {
 		t.Errorf("after Remove: %d kills, %d %d %d entries", len(kills), len(w.byID), len(w.byWD), len(w.parents))
 	}
 }
+
+// TestOOMWatcherSibling checks that a sibling does not take the kill of a container whose cgroup is gone.
+func TestOOMWatcherSibling(t *testing.T) {
+	dir := t.TempDir()
+	cgroupRoot = dir
+	t.Cleanup(func() { cgroupRoot = "/sys/fs/cgroup" })
+	for _, cg := range []string{"pod", "pod/a", "pod/b"} {
+		if err := os.MkdirAll(filepath.Join(dir, cg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, cg, "memory.events"), []byte("oom_kill 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var kills []string
+	w, err := NewOOMWatcher(func(_, container string) { kills = append(kills, container) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{"a", "b"} {
+		if err := w.Add(c, "demo/p", c, "pod/"+c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// b is killed and its cgroup removed; a's memory.events changes for another reason.
+	if err := os.WriteFile(filepath.Join(dir, "pod", "memory.events"), []byte("oom_kill 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "pod", "b")); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	n := w.check(w.byID["a"])
+	w.mu.Unlock()
+	if n != 0 {
+		t.Errorf("check(a) = %d, want 0", n)
+	}
+	if got := w.Remove("b"); got != 1 || len(kills) != 1 || kills[0] != "b" {
+		t.Errorf("Remove(b) = %d, kills %v", got, kills)
+	}
+}

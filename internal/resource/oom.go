@@ -35,7 +35,7 @@ type oomWatch struct {
 // a container's cgroup is removed before its kills are read.
 type oomParent struct {
 	dir   string
-	kills uint64
+	kills uint64 // at the first Add, plus those reported since
 	refs  int
 }
 
@@ -99,9 +99,10 @@ func (w *OOMWatcher) Remove(id string) uint64 {
 		_, _ = unix.InotifyRmWatch(w.fd, uint32(o.wd))
 		w.release(o)
 	}
+	reported := o.reported
 	w.mu.Unlock()
 	w.report(o, n)
-	return o.reported
+	return reported
 }
 
 // Run reads inotify events until reading fails.
@@ -143,19 +144,18 @@ func (w *OOMWatcher) event(wd int32, mask uint32) {
 }
 
 // check returns the kills since the last check, or if the container's cgroup is gone, those in the pod
-// since any of its containers was checked. The caller holds w.mu.
+// not reported for any container. The caller holds w.mu.
 func (w *OOMWatcher) check(o *oomWatch) uint64 {
 	p := o.parent
-	var pn uint64
-	if pkills, err := readOOMKills(p.dir); err == nil && pkills > p.kills {
-		pn, p.kills = pkills-p.kills, pkills
-	}
-	n := pn
+	var n uint64
 	if kills, err := readOOMKills(o.dir); err == nil {
-		n = 0
 		if kills > o.kills {
 			n, o.kills = kills-o.kills, kills
 		}
+		// Only kills reported for a container: those of a sibling whose cgroup is gone stay for its check.
+		p.kills += n
+	} else if pkills, err := readOOMKills(p.dir); err == nil && pkills > p.kills {
+		n, p.kills = pkills-p.kills, pkills
 	}
 	o.reported += n
 	return n
