@@ -189,8 +189,10 @@ func shutdownConn(pid int, k connKey) error {
 	return shutdownSocket(inspect.SocketOwners([]uint32{inode}), inode)
 }
 
-// SetEvents makes close=fin faults pick up new connections from the ESTABLISHED events in events.
+// SetEvents makes close=fin faults pick up new connections from the ESTABLISHED events in events, and
+// syscall faults publish the calls they fail there. Call it before setting faults.
 func (m *Manager) SetEvents(events *event.Hub) {
+	m.events = events
 	ch := events.Subscribe()
 	go func() {
 		for ev := range ch {

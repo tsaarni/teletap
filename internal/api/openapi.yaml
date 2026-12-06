@@ -851,7 +851,8 @@ paths:
         disconnects. `pods` includes `host_network` pods and pods that start
         during the stream. `peers` and `ports` filter the network events,
         `containers` the container, process, syscall and threshold events. Without
-        tracing on the node, only `container.*` and `threshold.*` events.
+        tracing on the node, only `container.*` and `threshold.*` events, and the
+        `syscall.error` events of `syscall` faults.
 
         `syscall.error` is sent only when listed in `event_names`. While a stream
         asks for it, teletap traces the exit of every syscall on the node, which
@@ -1228,6 +1229,9 @@ components:
         matching or not, so a process making many syscalls runs several times
         slower: narrow with `processes`. A process already traced by someone
         else (a debugger, strace) cannot be traced and is listed with an `error`.
+        Processes that start in the containers are traced within 2 s; children
+        of a traced process from their start, so a shell's commands are, until
+        they run a program whose command `processes` does not match.
         Needs at least one of `errno` and `delay_ms`; with both, the call is
         delayed, then failed.
       required: [syscalls]
@@ -1373,7 +1377,8 @@ components:
           type: array
           description: |
             The processes a `syscall` fault traces. Empty when no process on this
-            node matches. Processes that ended stay listed, the last 100.
+            node matches. Processes that ended stay listed if the fault failed or
+            delayed a call of theirs, the last 100.
           items: { $ref: "#/components/schemas/SyscallInstall" }
         error:
           type: string

@@ -5,7 +5,7 @@ description: "Fault injection, inspection, resource stats and tracing of Kuberne
 
 # teletap
 
-teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods and containers through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, cgroup v2 files for container faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection, cgroup v2 and /proc for resource stats. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
+teletap is a privileged daemon, one pod per node (DaemonSet `teletap` in namespace `teletap`), with a REST API on the node's loopback. It tracks local pods and containers through NRI (installing injected faults before new pod containers launch) and watches Services and remote pods through the Kubernetes API, working inside pod network namespaces: tc netem and nftables for injected faults, cgroup v2 files for container faults, ptrace for syscall faults, BPF for TCP-state and DNS faults and for tracing, sock_diag, conntrack and AF_PACKET for inspection, cgroup v2 and /proc for resource stats. Faults are kept in memory and follow pod restarts, rollouts, and label changes. No auth: for test clusters only.
 
 Source: the teletap repository (`cmd/`, `internal/`, `deploy/teletap.yaml`, `demo/`). In kind: `make cluster deploy demo` (cluster `teletap`, context `kind-teletap`).
 
@@ -68,10 +68,10 @@ with tt.scenario(dict(name="a", pods="demo/app=client", peers="demo/echo", loss_
 tt.apply([...])                          # replace all faults with an ordered list (same dicts)
 ```
 
-An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s, disabled)`, or for a cgroup fault `set(name, pods, *, containers, <cgroup settings>, ttl_s, disabled)`:
+An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <action>, ttl_s, disabled)`, for a cgroup fault `set(name, pods, *, containers, <cgroup settings>, ttl_s, disabled)`, or for a syscall fault `set(name, pods, *, containers, processes, syscall=dict(...), ttl_s, disabled)`:
 
 - `direction`: `"egress"` (default) for packets from the pods to the peers, `"ingress"` for packets from the peers to the pods, `"both"`.
-- Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, `redirect=...`, or cgroup settings (below).
+- Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, `redirect=...`, cgroup settings or `syscall=` (below).
 - Match: optional conditions narrowing the packets, checked by BPF; `counters()` then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`. The REST status has them per node under `network`; a cgroup fault has `cgroups` instead.
 - Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them. A later fault on the same traffic gets nothing: its `matched` stays 0.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
@@ -153,12 +153,40 @@ tt.stats("demo/app=postgres", window_s=0, mountpoints=["/", "/var/lib/postgresql
 tt.stats("demo/app=postgres", window_s=0, mountpoints="*")   # every directory mount on a disk
 ```
 
+`tt.wait_running(pods, containers)` waits until teletap sees the containers running, as after a restart: stats and container faults skip a container until then, which can be a moment after Kubernetes calls the pod Ready.
+
 With `mountpoints`, `tt.stats` adds a FILESYSTEMS column: `path=device use%`, `-` for no disk.
 
 - teletap records each file's value before the first write and restores it when the last fault on that file goes, or when teletap stops. A teletap crash leaves the values in place.
 - Each file of a container, and each disk of io.max, is set by the first fault in order that sets it; later ones show `held by <fault>` in the status.
 - `tt.get(name).cgroups()` is a table of each file per container with `value` and `original`, on all nodes (`.where(container="app")`). If kubelet or the runtime changes a file, teletap writes it again and marks it `overwritten`.
 - A restarted container gets a new cgroup: teletap sets it again shortly after the start.
+
+### Syscall faults
+
+A syscall fault fails or delays syscalls of the processes in the pods' containers, like `strace --inject`. It takes `pods`, `containers` and `processes` (command patterns, `comm`, 15 characters; default all), no peers, ports, direction or match. `host_network` pods are included. `syscall=dict(...)`:
+
+| Key | Effect |
+|---|---|
+| `syscalls=` | Syscall names of the node's architecture (arm64 has `openat`, no `open`). Required. |
+| `errno=` | The call does not run and returns this error, such as `"EIO"`, `"ENOSPC"`, `"ECONNREFUSED"`. |
+| `delay_ms=` | Hold the thread this long before the call runs. With `errno` too: delay, then fail. |
+| `paths=` | Only calls on files matching these patterns (`*`, `**`): the path argument (`openat`, `stat`, ...; relative to the working directory or dirfd) or the file of the fd argument (`read`, `write`, `fsync`, ...). Rejected with syscalls that take neither, such as `connect`. |
+| `calls_pct=` | Only this share of the matching calls, at random per call. |
+
+```python
+tt.set("eio",   "demo/app=db", processes="postgres", syscall=dict(syscalls="openat", paths="/var/lib/postgresql/**", errno="EIO"))
+tt.set("fsync", "demo/app=db", syscall=dict(syscalls=["fsync", "fdatasync"], delay_ms=200, calls_pct=10))
+tt.set("conn",  "demo/app=client", syscall=dict(syscalls="connect", errno="ECONNREFUSED"))
+tt.get("eio").syscalls()      # traced processes: FAILED, DELAYED, ENDED, ERROR, per node
+```
+
+- teletap traces the matching processes with ptrace while the fault exists. Every syscall of a traced process stops in teletap twice, matching or not: a process making many syscalls runs several times slower. Narrow with `processes`.
+- Processes are found every 2 s. A process that lives shorter is traced only as a child of a traced process: children are traced from their start, including after `exec`, until they run a program `processes` does not match. To fail a short command, run it from a shell that is traced first: `kubectl exec ... -- sh -c 'sleep 3; cat /data/f'`.
+- Each call gets at most one syscall fault, the first matching one in order.
+- A process another tracer has (a debugger, strace) is listed with an `error`, and `set()` raises.
+- Every failed call is a `syscall.error` event with `fault_name` in `tt.events(..., event_names="syscall.error")`, also without tracing on the node; the kernel's own errors come there too. Processes that ended stay in `syscalls()` with `ENDED` if the fault acted on them (the last 100).
+- When the fault goes, or teletap stops or crashes, the processes run on untraced; a held call runs at once.
 
 ## Inspection
 
@@ -298,12 +326,12 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 | `container.oom_kill` | The OOM killer killed a process of `container`. The container may keep running; if it ends, `container.exit` with `OOMKilled` follows |
 | `process.exec` | A process ran a program: `pid`, `parent_pid`, `command`, `executable`, `args` (the first 4 KB). `kubectl exec` shows as `runc init` first |
 | `process.exit` | A process ended (threads do not count): `exit_code`, or `signal` such as `SIGKILL` |
-| `syscall.error` | A syscall failed: `syscall`, `errno`, `pid`, `command`. Only when in `event_names`, never in captures |
+| `syscall.error` | A syscall failed: `syscall`, `errno`, `pid`, `command`, and `fault_name` when a syscall fault failed it. Only when in `event_names`, never in captures |
 | `threshold.crossed`, `threshold.cleared` | A sample of recording `recording_name` went over (or under) `threshold_name`, or came back: `metric`, `metric_value`, `threshold_value` |
 
-For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container, process, syscall and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only.
+For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the container, process, syscall and threshold events. Without tracing on the node, `tt.events()` gets container and threshold events only, and the `syscall.error` events of syscall faults.
 
-`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
+`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
 
 ## REST API
 
@@ -311,4 +339,4 @@ The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`
 
 ## Application metrics (demo)
 
-The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. `tls-client` resets each connection when it closes it, so RSTs alone do not show that a `close="reset"` fault acted: check its `matched` and `connections`. The demo scripts in `demo/` are worked examples of the driver: `network.py` (inspection and network faults), `cgroup.py` (CPU profiles; freeze, CPU, disk and memory faults), `capture.py [out.pcapng]` (a 20 s capture of `tls-client` with TLS keys and every event kind, summarized with tshark). The `hog` sidecar of `tls-client` idles under a 64 MiB memory limit with an emptyDir at `/data`, for load to run in with `kubectl exec`.
+The demo has two clients (echoclient library) of the Service `demo/echo`: `demo/app=client` sends HTTP to port 80 over keep-alive connections, `demo/app=tls-client` HTTPS to port 443 (TLS 1.3, HTTP/2) with a new connection per request. The server is `demo/app=echoserver` (`:8080` HTTP, `:8443` HTTPS). The TLS client and the server write their TLS session keys to `/tmp/tls-keys.log` (`SSLKEYLOGFILE`): `kubectl -n demo exec deploy/tls-client -- cat /tmp/tls-keys.log > keys.log`, then `tshark -o tls.keylog_file:keys.log`. All serve Prometheus metrics: client `:9090/metrics` (`http_client_request_duration_seconds` histogram, `http_client_requests_total{code}`), server `:8080/metrics` (`http_request_duration_seconds`, `http_requests_total`, `http_connections_by_state`). Compare histogram buckets before and after a fault to see its effect on the application. `tls-client` resets each connection when it closes it, so RSTs alone do not show that a `close="reset"` fault acted: check its `matched` and `connections`. The demo scripts in `demo/` are worked examples of the driver: `network.py` (inspection and network faults), `cgroup.py` (process events, syscall faults and CPU profiles; freeze, CPU, disk and memory faults), `capture.py [out.pcapng]` (a 20 s capture of `tls-client` with TLS keys and every event kind, summarized with tshark). The `hog` sidecar of `tls-client` idles under a 64 MiB memory limit with an emptyDir at `/data`, for load to run in with `kubectl exec`.

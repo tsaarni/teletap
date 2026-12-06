@@ -111,6 +111,12 @@ func sizeFiles(root, pattern string) Files {
 	return out
 }
 
+// MatchPath reports whether the absolute path p matches pattern, where * and ? match within a path element
+// and ** any number of elements.
+func MatchPath(pattern, p string) bool {
+	return matchElems(strings.Split(strings.Trim(pattern, "/"), "/"), strings.Split(strings.Trim(p, "/"), "/"))
+}
+
 // matchElems reports whether the path elements name match the pattern elements pat, where "**" matches
 // zero or more elements.
 func matchElems(pat, name []string) bool {

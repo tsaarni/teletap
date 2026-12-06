@@ -12,11 +12,12 @@ import (
 )
 
 // Spec is a fault: which pods and traffic it applies to, and the Action. Direction defaults to egress.
-// Containers are name patterns for cgroup faults, all if empty.
+// Empty Containers (cgroup, syscall) and Processes (syscall) patterns match all.
 type Spec struct {
 	Name string `json:"name"`
 	pods.Selection
 	Containers pods.StrList `json:"containers,omitempty"`
+	Processes  pods.StrList `json:"processes,omitempty"`
 	Direction  string       `json:"direction,omitempty"`
 	Match      *PacketMatch `json:"match,omitempty"`
 	Action     Action       `json:"action"`
@@ -41,6 +42,7 @@ type Action struct {
 	Close     string     `json:"close,omitempty"`
 	Redirect  string     `json:"redirect,omitempty"`
 	Cgroup    *Cgroup    `json:"cgroup,omitempty"`
+	Syscall   *Syscall   `json:"syscall,omitempty"`
 }
 
 // Cgroup is the cgroup v2 settings a cgroup fault writes to each container. Zero values are not set.
@@ -72,8 +74,7 @@ var tcpKinds = map[string]uint8{"syn": 1, "synack": 2, "fin": 4, "rst": 8}
 
 var dnsRcodes = map[string]uint8{"nodata": 0, "servfail": 2, "nxdomain": 3, "refused": 5}
 
-// validate checks a Spec before it is installed. Most of it is rejecting combinations that cannot work,
-// for example a redirect with packet conditions, since a redirect is decided when the connection is made.
+// validate checks a Spec before it is installed.
 func (s *Spec) validate() error {
 	if s.Name == "" || strings.ContainsAny(s.Name, "/ ") {
 		return fmt.Errorf("invalid fault name %q", s.Name)
@@ -94,20 +95,33 @@ func (s *Spec) validate() error {
 	}
 	a := s.Action
 	n := 0
-	for _, set := range []bool{a.Netem != nil, a.Reject, a.DNSAnswer != "", a.Close != "", a.Redirect != "", a.Cgroup != nil} {
+	for _, set := range []bool{a.Netem != nil, a.Reject, a.DNSAnswer != "", a.Close != "", a.Redirect != "", a.Cgroup != nil, a.Syscall != nil} {
 		if set {
 			n++
 		}
 	}
 	if n != 1 {
-		return errors.New("action needs exactly one of netem, reject, dns_answer, close, redirect or cgroup")
+		return errors.New("action needs exactly one of netem, reject, dns_answer, close, redirect, cgroup or syscall")
+	}
+	if a.Syscall != nil {
+		return s.validateSyscall()
+	}
+	if len(s.Processes) > 0 {
+		return errors.New("processes is only for syscall faults")
 	}
 	if a.Cgroup != nil {
 		return s.validateCgroup()
 	}
 	if len(s.Containers) > 0 {
-		return errors.New("containers is only for cgroup faults")
+		return errors.New("containers is only for cgroup and syscall faults")
 	}
+	return s.validateNetwork()
+}
+
+// validateNetwork checks the action and match of a fault on traffic. Most of it rejects combinations that
+// cannot work, such as a redirect with packet conditions: a redirect is decided at connect().
+func (s *Spec) validateNetwork() error {
+	a := s.Action
 	if a.Netem != nil {
 		if err := a.Netem.validate(); err != nil {
 			return fmt.Errorf("netem: %w", err)
@@ -208,6 +222,10 @@ func (m *PacketMatch) validate() error {
 	return nil
 }
 
+// onContainers reports whether the fault acts on containers (cgroup) or their processes (syscall)
+// instead of traffic.
+func (s *Spec) onContainers() bool { return s.Action.Cgroup != nil || s.Action.Syscall != nil }
+
 func (s *Spec) sides() (egress, ingress bool) {
 	switch s.Direction {
 	case Ingress:
@@ -226,14 +244,15 @@ type Fault struct {
 	Status  Status     `json:"status"`
 }
 
-// Status is a fault's state on this node: Network for network faults, Cgroups (never nil) for cgroup
-// faults. Error says why it could not be applied.
+// Status is a fault's state on this node: Network, Cgroups or Syscalls by the fault's action, the
+// latter two never nil. Error says why it could not be applied.
 type Status struct {
-	Node    string          `json:"node"`
-	Pods    []string        `json:"pods"`
-	Network *NetworkStatus  `json:"network,omitempty"`
-	Cgroups []CgroupInstall `json:"cgroups,omitzero"`
-	Error   string          `json:"error,omitempty"`
+	Node     string           `json:"node"`
+	Pods     []string         `json:"pods"`
+	Network  *NetworkStatus   `json:"network,omitempty"`
+	Cgroups  []CgroupInstall  `json:"cgroups,omitzero"`
+	Syscalls []SyscallInstall `json:"syscalls,omitzero"`
+	Error    string           `json:"error,omitempty"`
 }
 
 // NetworkStatus is the state of a network fault on this node: its resolved peers and ports, where it is
@@ -274,10 +293,18 @@ type CgroupInstall struct {
 
 // Summary returns a one-line description of the fault.
 func (s *Spec) Summary() string {
-	if c := s.Action.Cgroup; c != nil {
-		parts := []string{"cgroup" + c.summary()}
+	if s.onContainers() {
+		var parts []string
+		if c := s.Action.Cgroup; c != nil {
+			parts = append(parts, "cgroup"+c.summary())
+		} else {
+			parts = append(parts, "syscall"+s.Action.Syscall.summary())
+		}
 		if len(s.Containers) > 0 {
 			parts = append(parts, "containers "+strings.Join(s.Containers, ","))
+		}
+		if len(s.Processes) > 0 {
+			parts = append(parts, "processes "+strings.Join(s.Processes, ","))
 		}
 		if s.Disabled {
 			parts = append(parts, "disabled")

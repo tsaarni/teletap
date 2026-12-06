@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cgroup: process events, CPU profiles, and freezing a container and limiting its resources.
+"""Cgroup: process events, syscall faults, CPU profiles, and freezing and limiting a container.
 
 client sends HTTP to echo; hog is an idle sidecar of tls-client with a 64 MiB memory limit and an
 emptyDir at /data. Each fault is checked in the container's stats, and teletap restores the cgroup
@@ -27,6 +27,9 @@ def write_mib_per_s() -> float:
 def main() -> int:
     wait_ready()
     with Teletap(CONTEXT) as tt:
+        # hog may have just restarted after an OOM kill.
+        tt.wait_running("demo/app=tls-client", "hog")
+
         step("the disks of hog's mountpoints, which io_max limits")
         print(tt.stats("demo/app=tls-client", "hog", window_s=0, mountpoints="*"))
         row = tt.stats("demo/app=tls-client", "hog", window_s=0, mountpoints="/data")[0]
@@ -38,7 +41,6 @@ def main() -> int:
         events = tt.events(
             "demo/app=tls-client", containers="hog", event_names=names, syscalls="openat"
         )
-        time.sleep(1)
         run_in("tls-client", "hog", "cat", "/no/such/file")
         exits = events.wait(event_name="process.exit", command="cat")
         failed = events.wait(event_name="syscall.error", command="cat")
@@ -51,6 +53,38 @@ def main() -> int:
         )
         check("cat exits with code 1", any(e.get("exit_code") == 1 for e in exits))
         check("cat's openat fails with ENOENT", any(e.get("errno") == "ENOENT" for e in failed))
+
+        # teletap finds the processes of a container every 2 s: sh sleeps first, so that it is
+        # traced before it runs a command, and its commands are traced from their start.
+        step("fail opening files in hog's /data with EIO")
+        run_in("tls-client", "hog", "sh", "-c", "echo hi > /data/f")
+        events = tt.events(
+            "demo/app=tls-client", containers="hog", event_names="syscall.error", syscalls="openat"
+        )
+        with tt.set("demo-eio", "demo/app=tls-client", containers="hog",
+                    syscall=dict(syscalls="openat", paths="/data/**", errno="EIO")):  # fmt: skip
+            out = run_in("tls-client", "hog", "sh", "-c", "sleep 3; cat /data/f")
+            traced = tt.get("demo-eio").syscalls()
+        events.stop()
+        print(out.stderr)
+        print(traced)
+        print(events.items)
+        check("cat fails with an I/O error", out.returncode != 0 and "I/O error" in out.stderr)
+        injected = events.where(event_name="syscall.error", command="cat", fault_name="demo-eio")
+        check("the failed openat is an event of the fault", len(injected) > 0)
+        check("the fault counts it", sum(r["failed"] for r in traced) > 0)
+
+        step("delay fsync of hog's /data by 500 ms")
+        with tt.set("demo-fsync", "demo/app=tls-client", containers="hog",
+                    syscall=dict(syscalls=["fsync", "fdatasync"], paths="/data/**",
+                                 delay_ms=500)):  # fmt: skip
+            start = time.monotonic()
+            dd = "dd if=/dev/zero of=/data/f bs=4k count=1 conv=fsync"
+            run_in("tls-client", "hog", "sh", "-c", f"sleep 3; for i in 1 2 3 4; do {dd}; done")
+            secs = time.monotonic() - start
+            delayed = sum(r["delayed"] for r in tt.get("demo-fsync").syscalls())
+        check("4 fsyncs take 2 s more", secs >= 5, f"{secs:.1f} s")
+        check("the fault counts 4 delayed calls", delayed == 4, delayed)
 
         step("freeze client: its processes stop, then go on")
         with tt.set("demo-freeze", "demo/app=client", freeze=True):

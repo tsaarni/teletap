@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsaarni/teletap/internal/event"
+	"github.com/tsaarni/teletap/internal/inject"
 	"github.com/tsaarni/teletap/internal/pods"
 )
 
@@ -34,8 +36,8 @@ type faultEntry struct {
 	ports    []uint16
 }
 
-// Manager holds the faults and keeps the kernel state (tc, nftables, redirects, cgroup files) in line
-// with them. Faults are applied on a timer, on Trigger, and when they change.
+// Manager holds the faults and keeps the kernel state (tc, nftables, redirects, cgroup files, traced
+// processes) in line with them, on a timer, on Trigger, and on changes.
 type Manager struct {
 	r       *pods.Resolver
 	onPods  func([]*pods.Pod)
@@ -46,6 +48,8 @@ type Manager struct {
 	nft     map[string]*nftNS
 	redir   map[string]*redirPod
 	cgroups map[string]*cgroupFile
+	inject  *inject.Tracer
+	events  *event.Hub
 	nextID  uint32
 	fin     map[string]*finState
 	trigger chan struct{}
@@ -71,7 +75,7 @@ type pendingChange struct {
 
 // New returns a Manager. onPods, if not nil, receives the pod list on each reconcile.
 func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
-	return &Manager{
+	m := &Manager{
 		r:       r,
 		onPods:  onPods,
 		faults:  map[string]*faultEntry{},
@@ -83,6 +87,8 @@ func New(r *pods.Resolver, onPods func([]*pods.Pod)) *Manager {
 		trigger: make(chan struct{}, 1),
 		subs:    map[chan Change]struct{}{},
 	}
+	m.inject = inject.New(m.injected)
+	return m
 }
 
 func (m *Manager) Subscribe() chan Change {
@@ -153,7 +159,7 @@ func (m *Manager) Trigger() {
 
 // InstallPod applies the faults that match a new pod right away, ahead of the next reconcile, so the first
 // packets of the pod are covered. Faults that act on whole connections (close=fin) or on containers
-// (cgroup) are left to reconcile.
+// (cgroup, syscall) are left to reconcile.
 func (m *Manager) InstallPod(p *pods.Pod) {
 	if p == nil || p.HostNetwork {
 		return
@@ -182,7 +188,7 @@ func (m *Manager) InstallPod(p *pods.Pod) {
 			slog.Warn("nri fast-path resolve failed", "fault", name, "pod", p.Ref(), "err", err)
 			continue
 		}
-		if e.spec.isFin() || e.spec.Action.Cgroup != nil {
+		if e.spec.isFin() || e.spec.onContainers() {
 			continue
 		}
 		for _, in := range installs {
@@ -403,6 +409,13 @@ func (m *Manager) view(e *faultEntry) *Fault {
 		f.Status.Cgroups = append([]CgroupInstall{}, e.status.Cgroups...)
 		return f
 	}
+	if e.spec.Action.Syscall != nil {
+		f.Status.Syscalls = []SyscallInstall{}
+		if !e.spec.Disabled {
+			f.Status.Syscalls = syscallInstalls(m.inject.Status(), e.id)
+		}
+		return f
+	}
 	n := &NetworkStatus{
 		PeerNets: append([]string{}, e.peerNets...), Ports: append([]uint16{}, e.ports...), Installs: []Install{},
 	}
@@ -443,7 +456,8 @@ func (m *Manager) view(e *faultEntry) *Fault {
 	return f
 }
 
-// Shutdown removes all faults and their kernel state, and restores the cgroup files they changed.
+// Shutdown removes all faults and their kernel state, restores the cgroup files they changed, and stops
+// tracing processes.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -453,6 +467,7 @@ func (m *Manager) Shutdown() {
 	m.reconcile()
 	// reconcile keeps the current state when it cannot list the pods. Cgroup files need no pods to restore.
 	m.syncCgroups(nil)
+	m.inject.Close()
 }
 
 func (m *Manager) reconcile() {
@@ -501,6 +516,7 @@ func (m *Manager) reconcile() {
 			}
 		},
 	})
+	m.inject.Set(w.rules, syscallTargets(w.syscall))
 	cgInstalls, cgErrs := m.syncCgroups(w.cgroup)
 	for name, e := range m.faults {
 		e.status.Cgroups = cgInstalls[name]
@@ -550,6 +566,9 @@ type wanted struct {
 	redir    map[string][]redirEntry
 	redirNew map[string]*redirPod
 	cgroup   []cgroupWant
+	syscall  map[string]*syscallWant
+	// rules are those of all enabled syscall faults, matching or not.
+	rules []*inject.Rule
 }
 
 func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive map[string]bool) *wanted {
@@ -560,6 +579,7 @@ func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive ma
 		nftNew:   map[string]*nftNS{},
 		redir:    map[string][]redirEntry{},
 		redirNew: map[string]*redirPod{},
+		syscall:  map[string]*syscallWant{},
 	}
 	bySandbox := map[string]*pods.Pod{}
 	for _, p := range local {
@@ -589,6 +609,12 @@ func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive ma
 				e.status.Error = strings.TrimPrefix(e.status.Error+", "+strings.Join(errs, ", "), ", ")
 			}
 			w.cgroup = append(w.cgroup, cw...)
+			continue
+		}
+		if e.spec.Action.Syscall != nil {
+			r := e.rule()
+			w.rules = append(w.rules, r)
+			addSyscallWants(w.syscall, r, e, installs, bySandbox)
 			continue
 		}
 		for _, in := range installs {
@@ -712,7 +738,7 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 	if err != nil {
 		return nil, err
 	}
-	if e.spec.Action.Cgroup != nil {
+	if e.spec.onContainers() {
 		out := make([]install, len(targets))
 		for i, p := range targets {
 			out[i] = install{pod: p}

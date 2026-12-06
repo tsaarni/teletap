@@ -36,6 +36,9 @@ def main() -> int:
     wait_ready()
 
     with Teletap(CONTEXT) as tt:
+        # hog may have just restarted after an OOM kill.
+        tt.wait_running("demo/app=tls-client", "hog")
+
         step("delay DNS of tls-client, record hog with a memory threshold, capture 20 s")
         # Separate peers: each packet gets only the first matching fault.
         with (

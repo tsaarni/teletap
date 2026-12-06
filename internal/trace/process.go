@@ -17,6 +17,7 @@ import (
 
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/sysnames"
 )
 
 const (
@@ -25,7 +26,6 @@ const (
 	procSyscallError = 3
 
 	maxSyscall = 1024
-	maxErrno   = 4095
 )
 
 // procPod is a pod watched for process events.
@@ -36,36 +36,14 @@ type procPod struct {
 	names    *pods.CgroupNames
 }
 
-// kernelErrnos are the kernel's internal errnos that syscalls return when a signal interrupts them.
-var kernelErrnos = map[uint32]string{
-	512: "ERESTARTSYS", 513: "ERESTARTNOINTR", 514: "ERESTARTNOHAND", 516: "ERESTART_RESTARTBLOCK",
-}
-
 // noisyErrnos are left out of syscall.error unless asked for: they are part of normal operation.
 var noisyErrnos = map[string]bool{
 	"EAGAIN": true, "EINTR": true, "EINPROGRESS": true,
 	"ERESTARTSYS": true, "ERESTARTNOINTR": true, "ERESTARTNOHAND": true, "ERESTART_RESTARTBLOCK": true,
 }
 
-func errnoName(n uint32) string {
-	if s, ok := kernelErrnos[n]; ok {
-		return s
-	}
-	if s := unix.ErrnoName(syscall.Errno(n)); s != "" {
-		return s
-	}
-	return strconv.FormatUint(uint64(n), 10)
-}
-
-func syscallName(n uint32) string {
-	if s, ok := syscallNames[n]; ok {
-		return s
-	}
-	return strconv.FormatUint(uint64(n), 10)
-}
-
-// SyscallFilter selects syscall.error events by syscall and errno name. Without errnos it drops EAGAIN,
-// EINTR, EINPROGRESS, ERESTART*, and futex ETIMEDOUT unless futex is listed.
+// SyscallFilter selects syscall.error events by syscall and errno name. Without errnos it drops the
+// kernel's EAGAIN, EINTR, EINPROGRESS, ERESTART*, and futex ETIMEDOUT unless futex is listed.
 type SyscallFilter struct {
 	syscalls map[string]uint32
 	errnos   map[string]uint32
@@ -75,14 +53,14 @@ type SyscallFilter struct {
 func NewSyscallFilter(syscalls, errnos []string) (*SyscallFilter, error) {
 	f := &SyscallFilter{syscalls: map[string]uint32{}, errnos: map[string]uint32{}}
 	for _, s := range syscalls {
-		n, ok := lookupName(s, maxSyscall, syscallName)
+		n, ok := sysnames.SyscallNumber(s)
 		if !ok {
 			return nil, fmt.Errorf("unknown syscall %q", s)
 		}
 		f.syscalls[s] = n
 	}
 	for _, s := range errnos {
-		n, ok := lookupName(s, maxErrno+1, errnoName)
+		n, ok := sysnames.ErrnoNumber(s)
 		if !ok {
 			return nil, fmt.Errorf("unknown errno %q", s)
 		}
@@ -91,26 +69,20 @@ func NewSyscallFilter(syscalls, errnos []string) (*SyscallFilter, error) {
 	return f, nil
 }
 
-func lookupName(s string, limit uint32, name func(uint32) string) (uint32, bool) {
-	for n := range limit {
-		if name(n) == s {
-			return n, true
-		}
-	}
-	return 0, false
-}
-
 // Keep reports whether the filter selects the syscall.error event e.
 func (f *SyscallFilter) Keep(e *event.Event) bool {
 	if _, ok := f.syscalls[e.Syscall]; len(f.syscalls) > 0 && !ok {
 		return false
 	}
-	if e.Syscall == "futex" && e.Errno == "ETIMEDOUT" && !f.futexTimeouts() {
-		return false
-	}
 	if len(f.errnos) > 0 {
 		_, ok := f.errnos[e.Errno]
 		return ok
+	}
+	if e.FaultName != "" {
+		return true
+	}
+	if e.Syscall == "futex" && e.Errno == "ETIMEDOUT" && !f.futexTimeouts() {
+		return false
 	}
 	return !noisyErrnos[e.Errno]
 }
@@ -135,7 +107,7 @@ func (f *SyscallFilter) wantsSyscall(n uint32) bool {
 
 func (f *SyscallFilter) wantsErrno(n uint32) bool {
 	if len(f.errnos) == 0 {
-		return !noisyErrnos[errnoName(n)]
+		return !noisyErrnos[sysnames.Errno(n)]
 	}
 	for _, v := range f.errnos {
 		if v == n {
@@ -214,7 +186,7 @@ func (t *Tracer) syncSyscallFilters() error {
 	if err := sync(t.maps.ErrnoFilter, t.errnoWanted, (*SyscallFilter).wantsErrno); err != nil {
 		return err
 	}
-	skip, _ := lookupName("futex", maxSyscall, syscallName)
+	skip, _ := sysnames.SyscallNumber("futex")
 	for f := range t.sysFilters {
 		if f.futexTimeouts() {
 			skip = 0
@@ -324,7 +296,7 @@ func (t *Tracer) decodeProcess(r *traceExecRecord) *event.Event {
 		e.ExitCode, e.Signal = exitStatus(h.Code)
 	case procSyscallError:
 		e.EventName = event.SyscallError
-		e.Syscall, e.Errno = syscallName(h.Syscall), errnoName(h.Code)
+		e.Syscall, e.Errno = sysnames.Syscall(h.Syscall), sysnames.Errno(h.Code)
 	default:
 		return nil
 	}

@@ -247,6 +247,11 @@ CGROUP_COLUMNS: tuple[Column, ...] = (
     ("VALUE", "value"), ("ORIGINAL", "original"), ("HELD_BY", "held_by"),
     ("OVERWRITTEN", "overwritten"), ("NODE", "node"),
 )  # fmt: skip
+SYSCALL_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "container"), ("PID", "pid"), ("COMMAND", "command"),
+    ("FAILED", "failed"), ("DELAYED", "delayed"), ("ENDED", "ended"), ("ERROR", "error"),
+    ("NODE", "node"),
+)  # fmt: skip
 KILL_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("LOCAL", lambda r: _addr(r.get("local"))),
     ("REMOTE", lambda r: _addr(r.get("remote"))), ("STATE", "state"), ("ERROR", "error"),
@@ -290,8 +295,9 @@ def _event_detail(e: dict) -> str:
         end = f"signal {e['signal']}" if "signal" in e else f"code {e.get('exit_code', '')}"
         return f"{e.get('container', '')} {e.get('command', '')} pid {e.get('pid', '')} {end}"
     if e["event_name"] == "syscall.error":
+        by = f" (fault {e['fault_name']})" if "fault_name" in e else ""
         return (f"{e.get('container', '')} {e.get('command', '')} pid {e.get('pid', '')}: "
-                f"{e.get('syscall', '')} {e.get('errno', '')}")  # fmt: skip
+                f"{e.get('syscall', '')} {e.get('errno', '')}{by}")  # fmt: skip
     if e["event_name"].startswith("threshold."):
         value, limit = e.get("metric_value", "-"), e.get("threshold_value", "")
         rec = e.get("recording_name", "")
@@ -331,6 +337,13 @@ class Fault(dict):
                     continue
                 over = " (overwritten)" if c.get("overwritten") else ""
                 parts.append(f"{at}={c.get('value', '')!r} was {c.get('original', '')!r}{over}")
+            for p in st.get("syscalls", []):
+                at = f"{p['pod']}/{p['container']} {p['command']} pid {p['pid']}"
+                if p.get("error"):
+                    parts.append(f"{at}: ERROR {p['error']}")
+                    continue
+                ended = " (ended)" if p.get("ended") else ""
+                parts.append(f"{at}: {p['failed']} failed, {p['delayed']} delayed{ended}")
             if st.get("error"):
                 parts.append(f"ERROR {st['error']}")
             lines.append(f"  {node}: " + " | ".join(parts))
@@ -355,11 +368,21 @@ class Fault(dict):
                 for c in st.get("cgroups", [])]  # fmt: skip
         return Table(rows, CGROUP_COLUMNS)
 
+    def syscalls(self) -> Table:
+        """The processes a syscall fault traces on all nodes, with the calls failed and delayed."""
+        rows = [{**p, "node": node} for node, st in self.get("status", {}).items()
+                for p in st.get("syscalls", [])]  # fmt: skip
+        return Table(rows, SYSCALL_COLUMNS)
+
     def errors(self) -> list[str]:
-        """Errors reported by nodes, as "node: error"."""
-        return [
-            f"{n}: {st['error']}" for n, st in self.get("status", {}).items() if st.get("error")
-        ]
+        """Errors reported by nodes, as "node: error", and untraceable processes."""
+        out = []
+        for n, st in self.get("status", {}).items():
+            if st.get("error"):
+                out.append(f"{n}: {st['error']}")
+            out += [f"{n}: {p['pod']} pid {p['pid']}: {p['error']}"
+                    for p in st.get("syscalls", []) if p.get("error")]  # fmt: skip
+        return out
 
     def __enter__(self) -> Fault:
         return self
@@ -510,9 +533,10 @@ class Faults(list):
 
 
 def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = None,
-               containers: Any = None, direction: str | None = None, ttl_s: float | None = None,
-               disabled: bool = False, reject: bool = False, dns_answer: str | None = None,
-               close: str | None = None, redirect: str | None = None,
+               containers: Any = None, processes: Any = None, direction: str | None = None,
+               ttl_s: float | None = None, disabled: bool = False, reject: bool = False,
+               dns_answer: str | None = None, close: str | None = None,
+               redirect: str | None = None, syscall: dict | None = None,
                **params: Any) -> dict:  # fmt: skip
     netem = {k: params.pop(k) for k in NETEM_KEYS if k in params}
     match = {k: params.pop(k) for k in MATCH_KEYS if k in params}
@@ -535,8 +559,11 @@ def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = N
         action["redirect"] = redirect
     if cgroup:
         action["cgroup"] = cgroup
+    if syscall:
+        action["syscall"] = syscall
     spec = {"name": name, "pods": _as_list(pods), "peers": _as_list(peers),
             "ports": _as_list(ports), "containers": _as_list(containers),
+            "processes": _as_list(processes),
             "direction": direction, "match": match or None,
             "action": action, "disabled": disabled, "ttl_s": ttl_s}  # fmt: skip
     return {k: v for k, v in spec.items() if v not in (None, False, [])}
@@ -866,7 +893,7 @@ class Teletap:
                          smaps=smaps, threads=threads, mountpoints=mountpoints, files=files,
                          fields=fields)  # fmt: skip
         rows = []
-        for p in self._rows("GET", "/stats", params=params):
+        for p in self._rows("GET", "/stats", params=params, timeout=window_s + 30):
             for c in p["containers"]:
                 row = {"pod": p["pod"], "node": p["node"], "timestamp": p["timestamp"],
                        "window_s": p["window_s"], **c}  # fmt: skip
@@ -877,6 +904,28 @@ class Teletap:
         if mountpoints:
             cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
         return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), cols)
+
+    def wait_running(self, pods: Any, containers: Any = None, timeout: float = 30) -> None:
+        """Waits until teletap sees the named containers (or any container) of the pods running.
+
+        Stats and container faults skip a container until teletap has seen it start, a moment after
+        Kubernetes may call the pod Ready. Raises TeletapError after timeout seconds."""
+        deadline = _time.monotonic() + timeout
+        # Subscribed before the check, so a start between the two is not missed.
+        events = self.events(pods, containers=containers, event_names="container.start")
+        try:
+            seen = {r["name"] for r in self.stats(pods, containers, window_s=0, fields="pids")}
+            want = set(_as_list(containers))
+            missing = want - seen if want else ({None} if not seen else set())
+            for name in missing:
+                match = {"container": name} if name else {}
+                left = max(0, deadline - _time.monotonic())
+                if not events.wait(event_name="container.start", timeout=left, **match):
+                    raise TeletapError(
+                        f"{name or 'no container'} of {pods} not running after {timeout} s"
+                    )
+        finally:
+            events.stop()
 
     def profile(self, pods: Any = None, containers: Any = None, *, duration_s: float = 5,
                 processes: Any = None, frequency_hz: int | None = None,
@@ -993,11 +1042,23 @@ class Events(_Stream):
         self.items = Table(columns=EVENT_COLUMNS)
         self._names = names or {}
         self._cond = _threading.Condition(self._lock)
+        self._open = 0
         for n in nodes:
             self._start(self._read, n, params)
+        # A node subscribes before it answers: once all streams are open, no event is missed.
+        deadline = _time.monotonic() + 10
+        with self._cond:
+            while _time.monotonic() < deadline:
+                ended = sum(not t.is_alive() for t in self._threads)
+                if self._open + ended >= len(nodes):
+                    break
+                self._cond.wait(0.1)
 
     def _read(self, node: Node, params: list) -> None:
         with self._keep(node.open("GET", "/events", params=params, timeout=None)) as resp:
+            with self._cond:
+                self._open += 1
+                self._cond.notify_all()
             for line in resp:
                 e = dict(_json.loads(line), node=node.name)
                 dip = e.get("destination_address")
@@ -1108,6 +1169,7 @@ def _whole_blocks(buf: bytes, pcapng: bool | None, start: bool) -> int:
 
 
 _API = (Teletap, fault_spec, Fault, Recording, compare, Events, Capture, Table, TeletapError)
+__all__ = [o.__name__ for o in _API] + ["api"]
 
 
 def _summary(obj: Any) -> str:

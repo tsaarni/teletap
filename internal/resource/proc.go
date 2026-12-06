@@ -126,7 +126,7 @@ type Smaps struct {
 // Processes that exit while being read are left out.
 func readProcs(dir string, o Options) map[int]*procSample {
 	out := map[int]*procSample{}
-	for _, pid := range cgroupPIDs(dir) {
+	for _, pid := range CgroupPIDs(dir) {
 		p, err := readProc(pid, o)
 		if err == nil && MatchAny(o.Processes, p.command) {
 			out[pid] = p
@@ -135,7 +135,8 @@ func readProcs(dir string, o Options) map[int]*procSample {
 	return out
 }
 
-func cgroupPIDs(dir string) []int {
+// CgroupPIDs returns the processes of a cgroup directory and its child cgroups.
+func CgroupPIDs(dir string) []int {
 	var pids []int
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {

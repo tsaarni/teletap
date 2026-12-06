@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/tsaarni/teletap/internal/event"
+	"github.com/tsaarni/teletap/internal/sysnames"
 )
 
 func TestExitStatus(t *testing.T) {
@@ -37,22 +38,6 @@ func TestSplitArgs(t *testing.T) {
 	}
 }
 
-func TestNames(t *testing.T) {
-	if got := errnoName(111); got != "ECONNREFUSED" {
-		t.Errorf("errnoName(111) = %q", got)
-	}
-	if got := errnoName(512); got != "ERESTARTSYS" {
-		t.Errorf("errnoName(512) = %q", got)
-	}
-	if got := errnoName(4000); got != "4000" {
-		t.Errorf("errnoName(4000) = %q", got)
-	}
-	n, ok := lookupName("connect", maxSyscall, syscallName)
-	if !ok || syscallName(n) != "connect" {
-		t.Errorf("connect = %d, %v", n, ok)
-	}
-}
-
 func TestSyscallFilter(t *testing.T) {
 	if _, err := NewSyscallFilter([]string{"nosuchcall"}, nil); err == nil {
 		t.Error("unknown syscall accepted")
@@ -68,12 +53,17 @@ func TestSyscallFilter(t *testing.T) {
 	if !all.Keep(ev("openat", "ENOENT")) || all.Keep(ev("read", "EAGAIN")) || all.Keep(ev("read", "ERESTARTSYS")) {
 		t.Error("default filter: want all but the noisy errnos")
 	}
-	if eagain, _ := lookupName("EAGAIN", maxErrno+1, errnoName); all.wantsErrno(eagain) || !all.wantsErrno(2) {
+	if eagain, _ := sysnames.ErrnoNumber("EAGAIN"); all.wantsErrno(eagain) || !all.wantsErrno(2) {
 		t.Error("default filter in BPF: want all but the noisy errnos")
 	}
 
 	if all.Keep(ev("futex", "ETIMEDOUT")) || !all.Keep(ev("connect", "ETIMEDOUT")) {
 		t.Error("default filter: want all ETIMEDOUT but futex's")
+	}
+	injected := ev("read", "EAGAIN")
+	injected.FaultName = "f"
+	if !all.Keep(injected) {
+		t.Error("default filter: want the errors of syscall faults, noisy ones included")
 	}
 	for _, f := range []*SyscallFilter{must(NewSyscallFilter([]string{"futex"}, nil)), must(NewSyscallFilter(nil, []string{"ETIMEDOUT"}))} {
 		if !f.Keep(ev("futex", "ETIMEDOUT")) {
@@ -91,7 +81,7 @@ func TestSyscallFilter(t *testing.T) {
 	if f.Keep(ev("connect", "ETIMEDOUT")) || f.Keep(ev("openat", "ECONNREFUSED")) {
 		t.Error("errno or syscall not listed kept")
 	}
-	connect, _ := lookupName("connect", maxSyscall, syscallName)
+	connect, _ := sysnames.SyscallNumber("connect")
 	if !f.wantsSyscall(connect) || f.wantsSyscall(connect+1) || !f.wantsErrno(111) || f.wantsErrno(2) {
 		t.Error("BPF filter does not match the lists")
 	}

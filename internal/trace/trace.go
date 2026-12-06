@@ -2,7 +2,6 @@
 // and syscall error events in pod cgroups.
 package trace
 
-//go:generate go run sysnames_gen.go
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -type event -type owner_key -type owner -type proc_record -type exec_record trace trace.c -- -I/tmp/bpf -O2 -g -Wall
 
 import (
@@ -32,6 +31,7 @@ import (
 	"github.com/tsaarni/teletap/internal/event"
 	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/pods"
+	"github.com/tsaarni/teletap/internal/sysnames"
 )
 
 // Counters are the event totals of one pod since start.
@@ -94,7 +94,7 @@ func New(events *event.Hub, containers func(sandbox string) pods.ContainerSet) (
 		counters:    map[string]*Counters{},
 		sysFilters:  map[*SyscallFilter]struct{}{},
 		sysWanted:   make([]bool, maxSyscall),
-		errnoWanted: make([]bool, maxErrno+1),
+		errnoWanted: make([]bool, sysnames.MaxErrno+1),
 	}
 	spec, err := loadTrace()
 	if err != nil {

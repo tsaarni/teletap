@@ -703,9 +703,21 @@ type faultCountersJSON struct {
 	Installs    []fault.Install `json:"installs"`
 }
 
-// addFaultCounters adds the TELETAP_FAULT_COUNTERS field to a note of a network fault. Cgroup faults have
-// no counters.
+// syscallCountersJSON is the TELETAP_FAULT_COUNTERS field of a syscall fault: its calls in one pod.
+type syscallCountersJSON struct {
+	Failed  uint64 `json:"failed"`
+	Delayed uint64 `json:"delayed"`
+}
+
+// addFaultCounters adds the TELETAP_FAULT_COUNTERS field to a note of a network or syscall fault. Cgroup
+// faults have no counters.
 func addFaultCounters(n *inspect.Note, f *fault.Fault, ref string) {
+	if f.Action.Syscall != nil {
+		failed, delayed := syscallCounts(f, ref)
+		b, _ := json.Marshal(syscallCountersJSON{Failed: failed, Delayed: delayed})
+		n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)})
+		return
+	}
 	st := f.Status.Network
 	if st == nil {
 		return
@@ -718,6 +730,17 @@ func addFaultCounters(n *inspect.Note, f *fault.Fault, ref string) {
 	}
 	b, _ := json.Marshal(c)
 	n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)})
+}
+
+// syscallCounts sums the calls a syscall fault failed and delayed in the processes of one pod.
+func syscallCounts(f *fault.Fault, ref string) (failed, delayed uint64) {
+	for _, p := range f.Status.Syscalls {
+		if p.Pod == ref {
+			failed += p.Failed
+			delayed += p.Delayed
+		}
+	}
+	return failed, delayed
 }
 
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
@@ -742,7 +765,7 @@ func faultLines(all []*fault.Fault, ref string) []string {
 // pod's containers, and its error.
 func faultDetail(f *fault.Fault, ref string) string {
 	line := f.Summary()
-	var where, sets []string
+	var where, sets, traces []string
 	if st := f.Status.Network; st != nil {
 		for _, in := range st.Installs {
 			if in.Pod == ref {
@@ -759,8 +782,20 @@ func faultDetail(f *fault.Fault, ref string) string {
 			sets = append(sets, c.Container+" "+c.File+"="+c.Value)
 		}
 	}
+	for _, p := range f.Status.Syscalls {
+		switch {
+		case p.Pod != ref, p.Ended:
+		case p.Error != "":
+			traces = append(traces, fmt.Sprintf("%s %s pid %d: %s", p.Container, p.Command, p.PID, p.Error))
+		default:
+			traces = append(traces, fmt.Sprintf("%s %s pid %d", p.Container, p.Command, p.PID))
+		}
+	}
 	if len(where) > 0 {
 		line += "; installed " + strings.Join(where, ", ")
+	}
+	if len(traces) > 0 {
+		line += "; traces " + strings.Join(traces, ", ")
 	}
 	if len(sets) > 0 {
 		line += "; sets " + strings.Join(sets, ", ")
@@ -774,6 +809,13 @@ func faultDetail(f *fault.Fault, ref string) string {
 func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, f := range podFaults(all, ref) {
+		if f.Action.Syscall != nil {
+			failed, delayed := syscallCounts(f, ref)
+			gs = append(gs, inspect.CounterGroup{Name: "injected fault " + f.Name, Tracked: true, Counters: []inspect.Counter{
+				{Name: "calls failed", Value: failed}, {Name: "calls delayed", Value: delayed},
+			}})
+			continue
+		}
 		st := f.Status.Network
 		if st == nil {
 			continue
@@ -976,13 +1018,14 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// traceSyscalls starts syscall.error events for f's filter from q. On error it returns the HTTP status.
+// traceSyscalls starts syscall.error events for f's filter from q. Without tracing only the errors of
+// syscall faults come. On error it returns the HTTP status.
 func (s *Server) traceSyscalls(f *eventFilter, q url.Values) (stop func(), code int, err error) {
 	if f.syscalls, err = trace.NewSyscallFilter(q["syscalls"], q["errnos"]); err != nil {
 		return nil, 400, err
 	}
 	if s.Tracer == nil {
-		return nil, 501, errors.New("tracing is unavailable: " + s.TracingError)
+		return func() {}, 0, nil
 	}
 	if stop, err = s.Tracer.TraceSyscalls(f.syscalls); err != nil {
 		return nil, 501, err

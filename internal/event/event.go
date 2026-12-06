@@ -35,6 +35,7 @@ type Event struct {
 	Signal         string    `json:"signal,omitempty"`
 	Syscall        string    `json:"syscall,omitempty"`
 	Errno          string    `json:"errno,omitempty"`
+	FaultName      string    `json:"fault_name,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
 	RecordingName  string    `json:"recording_name,omitempty"`
 	ThresholdName  string    `json:"threshold_name,omitempty"`
