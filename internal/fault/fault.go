@@ -29,6 +29,9 @@ type faultEntry struct {
 	last    []install
 	id      uint32
 	target  pods.Target
+	// peers and ports as last resolved, for the status of network faults.
+	peerNets []string
+	ports    []uint16
 }
 
 // Manager holds the faults and keeps the kernel state (tc, nftables, redirects, cgroup files) in line
@@ -396,28 +399,33 @@ func (m *Manager) viewAll() []*Fault {
 
 func (m *Manager) view(e *faultEntry) *Fault {
 	f := &Fault{Spec: e.spec, Created: e.created, Expires: e.expires, Status: e.status}
-	if e.spec.Action.Cgroup == nil {
-		f.Status.Installs = []Install{}
+	if e.spec.Action.Cgroup != nil {
+		f.Status.Cgroups = append([]CgroupInstall{}, e.status.Cgroups...)
+		return f
 	}
+	n := &NetworkStatus{
+		PeerNets: append([]string{}, e.peerNets...), Ports: append([]uint16{}, e.ports...), Installs: []Install{},
+	}
+	f.Status.Network = n
 	for _, t := range sortedValues(m.tc) {
 		if slices.ContainsFunc(t.installed, func(te tcEntry) bool { return te.ID == e.id }) {
 			c := t.state.counts(e.id)
-			f.Status.Matched += c.Matched
-			f.Status.Answered += c.Answered
-			f.Status.Connections += c.Flows
+			n.Matched += c.Matched
+			n.Answered += c.Answered
+			n.Connections += c.Flows
 		}
 	}
 	for _, t := range sortedValues(m.tc) {
-		f.Status.Installs = append(f.Status.Installs, t.stats()[e.spec.Name]...)
+		n.Installs = append(n.Installs, t.stats()[e.spec.Name]...)
 	}
-	for _, n := range sortedValues(m.nft) {
-		f.Status.Installs = append(f.Status.Installs, n.stats()[e.spec.Name]...)
+	for _, nf := range sortedValues(m.nft) {
+		n.Installs = append(n.Installs, nf.stats()[e.spec.Name]...)
 	}
 	if st := m.fin[e.spec.Name]; st != nil {
-		f.Status.Connections = st.closed
+		n.Connections = st.closed
 		for _, c := range st.conns {
 			if c.timer != nil {
-				f.Status.Matched++
+				n.Matched++
 			}
 		}
 		if st.err != "" {
@@ -426,9 +434,9 @@ func (m *Manager) view(e *faultEntry) *Fault {
 	}
 	for _, rp := range sortedValues(m.redir) {
 		if c, ok := rp.counts()[e.spec.Name]; ok {
-			f.Status.Matched += c[0]
-			f.Status.Connections += c[1]
-			f.Status.Installs = append(f.Status.Installs,
+			n.Matched += c[0]
+			n.Connections += c[1]
+			n.Installs = append(n.Installs,
 				Install{Pod: rp.pod, Interface: "connect", Direction: Egress, Packets: c[1]})
 		}
 	}
@@ -705,19 +713,17 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 		return nil, err
 	}
 	if e.spec.Action.Cgroup != nil {
-		// Peers, ports and installs are for network faults only: left out of the status.
-		e.status.PeerNets, e.status.Ports = nil, nil
 		out := make([]install, len(targets))
 		for i, p := range targets {
 			out[i] = install{pod: p}
 		}
 		return out, nil
 	}
-	e.status.PeerNets = []string{}
+	e.peerNets = nil
 	for _, n := range mt.Nets {
-		e.status.PeerNets = append(e.status.PeerNets, n.String())
+		e.peerNets = append(e.peerNets, n.String())
 	}
-	e.status.Ports = mt.Ports
+	e.ports = mt.Ports
 	if t := e.spec.Action.Redirect; t != "" {
 		if e.target, err = m.r.Target(ctx, t); err != nil {
 			return nil, err

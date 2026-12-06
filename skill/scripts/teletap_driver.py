@@ -222,6 +222,16 @@ def _svc_ports(ports: list[dict]) -> str:
     return ",".join(parts) or "-"
 
 
+COUNTERS = ("matched", "connections", "answered")
+INSTALL_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("INTERFACE", "interface"), ("DIRECTION", "direction"), ("PACKETS", "packets"),
+    ("BYTES", "bytes"), ("DROPS", "drops"), ("QUEUED", "queued"), ("NODE", "node"),
+)  # fmt: skip
+CGROUP_COLUMNS: tuple[Column, ...] = (
+    ("POD", "pod"), ("CONTAINER", "container"), ("FILE", "file"), ("DEVICE", "device"),
+    ("VALUE", "value"), ("ORIGINAL", "original"), ("HELD_BY", "held_by"),
+    ("OVERWRITTEN", "overwritten"), ("NODE", "node"),
+)  # fmt: skip
 KILL_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("LOCAL", lambda r: _addr(r.get("local"))),
     ("REMOTE", lambda r: _addr(r.get("remote"))), ("STATE", "state"), ("ERROR", "error"),
@@ -280,10 +290,11 @@ class Fault(dict):
             if not st.get("pods") and not st.get("error"):
                 continue
             parts = [f"pods {_cell(st.get('pods'))}"]
-            for k in ("matched", "connections", "answered"):
-                if st.get(k):
-                    parts.append(f"{k} {st[k]}")
-            for i in st.get("installs", []):
+            net = st.get("network", {})
+            for k in COUNTERS:
+                if net.get(k):
+                    parts.append(f"{k} {net[k]}")
+            for i in net.get("installs", []):
                 drops = f" {i['drops']} drops" if i.get("drops") else ""
                 parts.append(f"{i['direction']} {i['interface']}: {i['packets']} pkts{drops}")
             for c in st.get("cgroups", []):
@@ -302,6 +313,23 @@ class Fault(dict):
         if len(lines) == 1:
             lines.append("  (disabled)" if self.get("disabled") else "  (no matching pods)")
         return "\n".join(lines)
+
+    def counters(self) -> dict[str, int]:
+        """A network fault's matched, connections and answered, summed over the nodes."""
+        nets = [st["network"] for st in self.get("status", {}).values() if "network" in st]
+        return {k: sum(n[k] for n in nets) for k in COUNTERS} if nets else {}
+
+    def installs(self) -> Table:
+        """Where a network fault is installed on all nodes, with its packet counts."""
+        rows = [{**i, "node": node} for node, st in self.get("status", {}).items()
+                for i in st.get("network", {}).get("installs", [])]  # fmt: skip
+        return Table(rows, INSTALL_COLUMNS)
+
+    def cgroups(self) -> Table:
+        """The cgroup files a cgroup fault sets (or another fault holds) on all nodes."""
+        rows = [{**c, "node": node} for node, st in self.get("status", {}).items()
+                for c in st.get("cgroups", [])]  # fmt: skip
+        return Table(rows, CGROUP_COLUMNS)
 
     def errors(self) -> list[str]:
         """Errors reported by nodes, as "node: error"."""

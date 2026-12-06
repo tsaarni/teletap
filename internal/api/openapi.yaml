@@ -1177,23 +1177,41 @@ components:
 
     FaultStatus:
       type: object
+      description: |
+        The fault on this node. A network fault has `network`, a `cgroup` fault
+        `cgroups`; every field of these is present, zero or empty when nothing
+        happened.
+      required: [node, pods]
       properties:
         node: { type: string }
         pods:
           type: array
           description: Matched pods on this node.
           items: { type: string }
+        network: { $ref: "#/components/schemas/NetworkStatus" }
+        cgroups:
+          type: array
+          description: The settings of a `cgroup` fault, per container. Empty when no container on this node matches.
+          items: { $ref: "#/components/schemas/CgroupInstall" }
+        error:
+          type: string
+          description: Why the fault could not be resolved or installed. The last good state is kept.
+
+    NetworkStatus:
+      type: object
+      description: A network fault on this node.
+      required: [peer_nets, ports, installs, matched, connections, answered]
+      properties:
         peer_nets:
           type: array
-          description: Peers resolved to addresses. Empty = any. Left out for `cgroup` faults.
+          description: Peers resolved to addresses. Empty = any.
           items: { type: string, examples: ["10.96.150.176/32"] }
         ports:
           type: array
-          description: Ports after Service port/targetPort expansion. Empty = any. Left out for `cgroup` faults.
+          description: Ports after Service port/targetPort expansion. Empty = any.
           items: { type: integer }
         installs:
           type: array
-          description: Left out for `cgroup` faults.
           items: { $ref: "#/components/schemas/Install" }
         matched:
           type: integer
@@ -1209,13 +1227,6 @@ components:
         answered:
           type: integer
           description: DNS queries answered by `dns_answer`.
-        cgroups:
-          type: array
-          description: The settings of a `cgroup` fault, per container.
-          items: { $ref: "#/components/schemas/CgroupInstall" }
-        error:
-          type: string
-          description: Why the fault could not be resolved or installed. The last good state is kept.
 
     Install:
       type: object

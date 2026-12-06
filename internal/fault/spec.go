@@ -226,18 +226,25 @@ type Fault struct {
 	Status  Status     `json:"status"`
 }
 
-// Status is the current state of a fault on this node. Error is set if it could not be applied or resolved.
+// Status is a fault's state on this node: Network for network faults, Cgroups (never nil) for cgroup
+// faults. Error says why it could not be applied.
 type Status struct {
-	Node        string          `json:"node"`
-	Pods        []string        `json:"pods"`
-	PeerNets    []string        `json:"peer_nets,omitzero"`
-	Ports       []uint16        `json:"ports,omitzero"`
-	Installs    []Install       `json:"installs,omitzero"`
-	Matched     uint64          `json:"matched,omitempty"`
-	Connections uint64          `json:"connections,omitempty"`
-	Answered    uint64          `json:"answered,omitempty"`
-	Cgroups     []CgroupInstall `json:"cgroups,omitempty"`
-	Error       string          `json:"error,omitempty"`
+	Node    string          `json:"node"`
+	Pods    []string        `json:"pods"`
+	Network *NetworkStatus  `json:"network,omitempty"`
+	Cgroups []CgroupInstall `json:"cgroups,omitzero"`
+	Error   string          `json:"error,omitempty"`
+}
+
+// NetworkStatus is the state of a network fault on this node: its resolved peers and ports, where it is
+// installed, and its counters. Empty PeerNets or Ports match any.
+type NetworkStatus struct {
+	PeerNets    []string  `json:"peer_nets"`
+	Ports       []uint16  `json:"ports"`
+	Installs    []Install `json:"installs"`
+	Matched     uint64    `json:"matched"`
+	Connections uint64    `json:"connections"`
+	Answered    uint64    `json:"answered"`
 }
 
 // Install is the kernel hook a fault uses on one pod, with its packet counts.

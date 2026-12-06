@@ -19,7 +19,7 @@ func testFaults() []*fault.Fault {
 	f := func(name string, a fault.Action, ps []string, ins ...fault.Install) *fault.Fault {
 		return &fault.Fault{
 			Name: name, Action: a,
-			Status: fault.Status{Pods: ps, Installs: ins},
+			Status: fault.Status{Pods: ps, Network: &fault.NetworkStatus{Installs: ins}},
 		}
 	}
 	return []*fault.Fault{
@@ -136,8 +136,8 @@ func TestEventNote(t *testing.T) {
 func TestFaultNotes(t *testing.T) {
 	fs := testFaults()
 	start := faultCounters(fs[:1], "demo/a")
-	fs[0].Status.Matched = 7
-	fs[0].Status.Installs[0].Packets = 15
+	fs[0].Status.Network.Matched = 7
+	fs[0].Status.Network.Installs[0].Packets = 15
 	ts := time.Unix(100, 0)
 	fields := func(n inspect.Note) string {
 		var out []string
@@ -155,12 +155,38 @@ func TestFaultNotes(t *testing.T) {
 		t.Errorf("active: %q\n%s", n.Message, fields(n))
 	}
 
-	if got := faultCountersField(fs[0], "demo/a"); got.Value != `{"matched":7,"connections":0,"answered":0,`+
-		`"installs":[{"pod":"demo/a","interface":"eth0","direction":"egress","packets":15,"bytes":0,"drops":2}]}` {
-		t.Errorf("counters field: %s", got.Value)
+	counters := func(f *fault.Fault) string {
+		var n inspect.Note
+		addFaultCounters(&n, f, "demo/a")
+		return fields(n)
 	}
-	if got := faultCountersField(fs[1], "demo/a"); got.Value != `{"matched":0,"connections":0,"answered":0,"installs":[]}` {
-		t.Errorf("counters field without installs: %s", got.Value)
+	if got := counters(fs[0]); got != `FAULT_COUNTERS={"matched":7,"connections":0,"answered":0,`+
+		`"installs":[{"pod":"demo/a","interface":"eth0","direction":"egress","packets":15,"bytes":0,"drops":2}]}` {
+		t.Errorf("counters field: %s", got)
+	}
+	if got := counters(fs[1]); got != `FAULT_COUNTERS={"matched":0,"connections":0,"answered":0,"installs":[]}` {
+		t.Errorf("counters field without installs: %s", got)
+	}
+
+	cg := &fault.Fault{Name: "stop", Action: fault.Action{Cgroup: &fault.Cgroup{Freeze: true}}, Status: fault.Status{
+		Pods: []string{"demo/a"},
+		Cgroups: []fault.CgroupInstall{
+			{Pod: "demo/a", Container: "app", File: "cgroup.freeze", Value: "1"},
+			{Pod: "demo/a", Container: "side", File: "cgroup.freeze", HeldBy: "other"},
+			{Pod: "demo/b", Container: "app", File: "cgroup.freeze", Value: "1"},
+		},
+	}}
+	if got := counters(cg); got != "" {
+		t.Errorf("cgroup fault has counters: %s", got)
+	}
+	if got := faultDetail(cg, "demo/a"); got != "cgroup freeze; sets app cgroup.freeze=1, side cgroup.freeze held by other" {
+		t.Errorf("cgroup detail: %q", got)
+	}
+	if gs := faultCounters([]*fault.Fault{cg}, "demo/a"); len(gs) != 0 {
+		t.Errorf("cgroup fault counter groups: %v", gs)
+	}
+	if ns := faultCounterNotes(nil, []*fault.Fault{cg}, "demo/a"); len(ns) != 0 {
+		t.Errorf("cgroup fault counter notes: %v", ns)
 	}
 
 	for kind, counters := range map[string]bool{"installed": false, "updated": false, "removed": true, "expired": true} {

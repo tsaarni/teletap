@@ -49,12 +49,10 @@ def main() -> int:
             tt.set("demo-cpu-all", "demo/app=tls-client", cpu_max_cores=0.5) as all_,
         ):
             print(all_)
-            # The status lists each cgroup file per container, per node; nodes without the pods
-            # have none.
-            st = tt.get("demo-cpu-all")["status"].values()
-            held = [c for s in st for c in s.get("cgroups", []) if c["container"] == "hog"]
-            ok = bool(held) and held[0].get("held_by") == "demo-cpu"
-            check("hog's cpu.max is held by the first fault", ok, held)
+            held = tt.get("demo-cpu-all").cgroups().where(container="hog")
+            print(held)
+            by = held[0].get("held_by") if held else None
+            check("hog's cpu.max is held by the first fault", by == "demo-cpu", by)
             during = tt.stats("demo/app=tls-client", "hog", window_s=2)[0]["cpu"]
         check("hog is limited to 0.2 cores", during["usage_cores"] <= 0.22 < before["usage_cores"],
               f"{before['usage_cores']} -> {during['usage_cores']} cores")  # fmt: skip

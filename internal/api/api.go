@@ -337,7 +337,7 @@ func (s *Server) faultAnnotator(ref string) inspect.Annotator {
 			var notes []inspect.Note
 			for _, f := range atStart {
 				n := faultNote(time.Now(), "active", f, ref)
-				n.Fields = append(n.Fields, faultCountersField(f, ref))
+				addFaultCounters(&n, f, ref)
 				notes = append(notes, n)
 			}
 			return notes
@@ -370,6 +370,9 @@ func faultCounterNotes(start []inspect.CounterGroup, atEnd []*fault.Fault, ref s
 	}
 	var notes []inspect.Note
 	for _, f := range atEnd {
+		if f.Status.Network == nil {
+			continue
+		}
 		end := faultCounters([]*fault.Fault{f}, ref)
 		var was []inspect.CounterGroup
 		if g, ok := before[end[0].Name]; ok {
@@ -377,7 +380,7 @@ func faultCounterNotes(start []inspect.CounterGroup, atEnd []*fault.Fault, ref s
 		}
 		n := faultNote(time.Now(), "counters", f, ref)
 		n.Message = strings.Join(inspect.CounterDeltas(was, end), "; ")
-		n.Fields = append(n.Fields, faultCountersField(f, ref))
+		addFaultCounters(&n, f, ref)
 		notes = append(notes, n)
 	}
 	return notes
@@ -650,7 +653,7 @@ func faultNote(t time.Time, kind string, f *fault.Fault, ref string) inspect.Not
 func faultChangeNote(c fault.Change, ref string) inspect.Note {
 	n := faultNote(c.Time, c.Kind, c.Fault, ref)
 	if c.Kind == "removed" || c.Kind == "expired" {
-		n.Fields = append(n.Fields, faultCountersField(c.Fault, ref))
+		addFaultCounters(&n, c.Fault, ref)
 	}
 	return n
 }
@@ -664,18 +667,21 @@ type faultCountersJSON struct {
 	Installs    []fault.Install `json:"installs"`
 }
 
-func faultCountersField(f *fault.Fault, ref string) pcapng.Field {
-	c := faultCountersJSON{
-		Matched: f.Status.Matched, Connections: f.Status.Connections, Answered: f.Status.Answered,
-		Installs: []fault.Install{},
+// addFaultCounters adds the TELETAP_FAULT_COUNTERS field to a note of a network fault. Cgroup faults have
+// no counters.
+func addFaultCounters(n *inspect.Note, f *fault.Fault, ref string) {
+	st := f.Status.Network
+	if st == nil {
+		return
 	}
-	for _, in := range f.Status.Installs {
+	c := faultCountersJSON{Matched: st.Matched, Connections: st.Connections, Answered: st.Answered, Installs: []fault.Install{}}
+	for _, in := range st.Installs {
 		if in.Pod == ref {
 			c.Installs = append(c.Installs, in)
 		}
 	}
 	b, _ := json.Marshal(c)
-	return pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)}
+	n.Fields = append(n.Fields, pcapng.Field{Name: inspect.FieldFaultCounters, Value: string(b)})
 }
 
 func podFaults(all []*fault.Fault, ref string) []*fault.Fault {
@@ -696,16 +702,32 @@ func faultLines(all []*fault.Fault, ref string) []string {
 	return lines
 }
 
+// faultDetail describes a fault for one pod: its summary, where it is installed or what it sets on the
+// pod's containers, and its error.
 func faultDetail(f *fault.Fault, ref string) string {
 	line := f.Summary()
-	var where []string
-	for _, in := range f.Status.Installs {
-		if in.Pod == ref {
-			where = append(where, in.Direction+" "+in.Interface)
+	var where, sets []string
+	if st := f.Status.Network; st != nil {
+		for _, in := range st.Installs {
+			if in.Pod == ref {
+				where = append(where, in.Direction+" "+in.Interface)
+			}
+		}
+	}
+	for _, c := range f.Status.Cgroups {
+		switch {
+		case c.Pod != ref:
+		case c.HeldBy != "":
+			sets = append(sets, c.Container+" "+c.File+" held by "+c.HeldBy)
+		default:
+			sets = append(sets, c.Container+" "+c.File+"="+c.Value)
 		}
 	}
 	if len(where) > 0 {
 		line += "; installed " + strings.Join(where, ", ")
+	}
+	if len(sets) > 0 {
+		line += "; sets " + strings.Join(sets, ", ")
 	}
 	if f.Status.Error != "" {
 		line += "; error: " + f.Status.Error
@@ -716,6 +738,10 @@ func faultDetail(f *fault.Fault, ref string) string {
 func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 	var gs []inspect.CounterGroup
 	for _, f := range podFaults(all, ref) {
+		st := f.Status.Network
+		if st == nil {
+			continue
+		}
 		g := inspect.CounterGroup{Name: "injected fault " + f.Name, Tracked: true}
 		add := func(name string, v uint64) {
 			g.Counters = append(g.Counters, inspect.Counter{Name: name, Value: v})
@@ -724,8 +750,8 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 		if len(f.Status.Pods) > 1 {
 			scope = " (all pods)"
 		}
-		add("matched"+scope, f.Status.Matched)
-		for _, in := range f.Status.Installs {
+		add("matched"+scope, st.Matched)
+		for _, in := range st.Installs {
 			if in.Pod != ref {
 				continue
 			}
@@ -742,8 +768,8 @@ func faultCounters(all []*fault.Fault, ref string) []inspect.CounterGroup {
 				add(at+" packets", in.Packets)
 			}
 		}
-		add("connections"+scope, f.Status.Connections)
-		add("answered"+scope, f.Status.Answered)
+		add("connections"+scope, st.Connections)
+		add("answered"+scope, st.Answered)
 		gs = append(gs, g)
 	}
 	return gs

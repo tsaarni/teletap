@@ -54,6 +54,8 @@ For a Service, port and targetPort are both matched (`ports=80` also matches 808
 ```python
 f = tt.set("slow", "demo/app=client", "demo/echo", delay_ms=100, jitter_ms=20)
 f                                        # spec, and per node: pods, installs with counters, errors
+tt.get("slow").counters()                # {matched, connections, answered}, summed over the nodes
+tt.get("slow").installs()                # table of installs with packet counts, all nodes
 tt.faults(); tt.get("slow")
 tt.delete("slow"); tt.clear()            # return what was removed
 
@@ -70,7 +72,7 @@ An injected fault is `set(name, pods, peers, *, ports, direction, <match>, <acti
 
 - `direction`: `"egress"` (default) for packets from the pods to the peers, `"ingress"` for packets from the peers to the pods, `"both"`.
 - Action: exactly one of netem parameters, `reject=True`, `dns_answer=...`, `close="reset"`, `redirect=...`, or cgroup settings (below).
-- Match: optional conditions narrowing the packets, checked by BPF; the status then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`.
+- Match: optional conditions narrowing the packets, checked by BPF; `counters()` then shows `matched`, `connections` (TCP flows that started to match, per direction) and `answered`. The REST status has them per node under `network`; a cgroup fault has `cgroups` instead.
 - Each packet gets at most one netem/dns_answer/close fault, the first matching one in order. `reject` applies before them. A later fault on the same traffic gets nothing: its `matched` stays 0.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
 - `set()` raises if a node cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
@@ -155,7 +157,7 @@ With `mountpoints`, `tt.stats` adds a FILESYSTEMS column: `path=device use%`, `-
 
 - teletap records each file's value before the first write and restores it when the last fault on that file goes, or when teletap stops. A teletap crash leaves the values in place.
 - Each file of a container, and each disk of io.max, is set by the first fault in order that sets it; later ones show `held by <fault>` in the status.
-- The status lists each file per container with `value` and `original`. If kubelet or the runtime changes a file, teletap writes it again and marks it `overwritten`.
+- `tt.get(name).cgroups()` is a table of each file per container with `value` and `original`, on all nodes (`.where(container="app")`). If kubelet or the runtime changes a file, teletap writes it again and marks it `overwritten`.
 - A restarted container gets a new cgroup: teletap sets it again shortly after the start.
 
 ## Inspection

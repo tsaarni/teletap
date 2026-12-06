@@ -49,29 +49,26 @@ def main() -> int:
                     dns_names="echo.demo.svc.cluster.local", dns_answer="nxdomain"):  # fmt: skip
             out = curl("http://echo.demo.svc.cluster.local/")
             check("curl cannot resolve echo", "resolve" in out.stderr, out.stderr.strip())
-            # The status is per node: sum the counters of all nodes.
-            st = tt.get("demo-nxdomain")["status"].values()
-            check("fault answered queries", sum(s.get("answered", 0) for s in st) > 0)
+            check("fault answered queries", tt.get("demo-nxdomain").counters()["answered"] > 0)
 
         step("drop SYNs to echo: connects hang")
         with tt.set("demo-nosyn", "demo/app=client", "demo/echo", tcp_flags="syn", loss_pct=100):
             out = curl("http://echo/", "--connect-timeout", "2")
             check("curl times out connecting", out.returncode == 28, out.stderr.strip())
-            st = tt.get("demo-nosyn")["status"].values()
-            check("fault matched SYNs", sum(s.get("matched", 0) for s in st) > 0)
+            check("fault matched SYNs", tt.get("demo-nosyn").counters()["matched"] > 0)
 
         step("redirect: send connects to echo:80 to echo's HTTPS port instead")
         to_https = dict(ports=80, redirect="demo/echo:443")
         with tt.set("demo-redirect", "demo/app=client", "demo/echo", **to_https):
             out = curl("http://echo/")
             check("plain HTTP reaches the HTTPS port", "HTTPS" in out.stdout, out.stdout.strip())
-            st = tt.get("demo-redirect")["status"].values()
-            check("fault redirected connections", sum(s.get("connections", 0) for s in st) > 0)
+            redirected = tt.get("demo-redirect").counters()["connections"]
+            check("fault redirected connections", redirected > 0, redirected)
 
         step("close fin: close client's connections to echo cleanly, again and again")
         with tt.set("demo-fin", "demo/app=client", "demo/echo", close="fin"):
             time.sleep(3)
-            closed = sum(s.get("connections", 0) for s in tt.get("demo-fin")["status"].values())
+            closed = tt.get("demo-fin").counters()["connections"]
             check("fault closed connections", closed > 0, closed)
 
         step("TCP events of client during the demo")
