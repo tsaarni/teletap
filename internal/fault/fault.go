@@ -396,7 +396,9 @@ func (m *Manager) viewAll() []*Fault {
 
 func (m *Manager) view(e *faultEntry) *Fault {
 	f := &Fault{Spec: e.spec, Created: e.created, Expires: e.expires, Status: e.status}
-	f.Status.Installs = []Install{}
+	if e.spec.Action.Cgroup == nil {
+		f.Status.Installs = []Install{}
+	}
 	for _, t := range sortedValues(m.tc) {
 		if slices.ContainsFunc(t.installed, func(te tcEntry) bool { return te.ID == e.id }) {
 			c := t.state.counts(e.id)
@@ -574,9 +576,9 @@ func (m *Manager) collectWanted(ctx context.Context, local []*pods.Pod, alive ma
 			continue
 		}
 		if e.spec.Action.Cgroup != nil {
-			cw, err := cgroupWants(e, installs, bySandbox)
-			if err != nil {
-				e.status.Error = err.Error()
+			cw, errs := cgroupWants(e, installs, bySandbox)
+			if len(errs) > 0 {
+				e.status.Error = strings.TrimPrefix(e.status.Error+", "+strings.Join(errs, ", "), ", ")
 			}
 			w.cgroup = append(w.cgroup, cw...)
 			continue
@@ -702,18 +704,20 @@ func (m *Manager) resolve(ctx context.Context, e *faultEntry, local []*pods.Pod)
 	if err != nil {
 		return nil, err
 	}
-	e.status.PeerNets = []string{}
-	for _, n := range mt.Nets {
-		e.status.PeerNets = append(e.status.PeerNets, n.String())
-	}
-	e.status.Ports = mt.Ports
 	if e.spec.Action.Cgroup != nil {
+		// Peers, ports and installs are for network faults only: left out of the status.
+		e.status.PeerNets, e.status.Ports = nil, nil
 		out := make([]install, len(targets))
 		for i, p := range targets {
 			out[i] = install{pod: p}
 		}
 		return out, nil
 	}
+	e.status.PeerNets = []string{}
+	for _, n := range mt.Nets {
+		e.status.PeerNets = append(e.status.PeerNets, n.String())
+	}
+	e.status.Ports = mt.Ports
 	if t := e.spec.Action.Redirect; t != "" {
 		if e.target, err = m.r.Target(ctx, t); err != nil {
 			return nil, err

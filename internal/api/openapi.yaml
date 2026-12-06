@@ -357,7 +357,9 @@ paths:
           explode: true
         - name: mountpoints
           in: query
-          description: Add these mountpoints, paths in the container.
+          description: |
+            Add the filesystems holding these paths in the container, with the disk
+            they are on. `*` for every directory mount on a disk.
           schema: { type: array, items: { type: string } }
           explode: true
         - name: files
@@ -1117,9 +1119,22 @@ components:
             below the current usage, it kills a process of the container at once.
         io_max:
           type: object
-          description: Disk I/O limits (`io.max`), on every disk of the node (not loop, ram or zram devices).
+          description: |
+            Disk I/O limits (`io.max`), per disk. A disk is limited as a whole:
+            other paths of the container on the same disk are limited too. Check
+            with `GET /stats?mountpoints=...`, which shows the `device` of each.
+            Only I/O that reaches the disk is limited: direct I/O, writeback of
+            dirty pages and reads that miss the page cache. Cached reads are not,
+            and buffered writes slow down only once dirty pages build up.
           minProperties: 1
           properties:
+            mountpoints:
+              $ref: "#/components/schemas/Selectors"
+              description: |
+                Paths in the container whose disks to limit. An overlay mount, such
+                as the container's root, is on the disk of its upperdir. A path
+                without a disk (tmpfs, NFS) is an error. Default every disk of the
+                node (not loop, ram or zram devices).
             read_bytes_per_s: { type: integer, minimum: 1 }
             write_bytes_per_s: { type: integer, minimum: 1 }
             read_operations_per_s: { type: integer, minimum: 1 }
@@ -1170,14 +1185,15 @@ components:
           items: { type: string }
         peer_nets:
           type: array
-          description: Peers resolved to addresses. Empty = any.
+          description: Peers resolved to addresses. Empty = any. Left out for `cgroup` faults.
           items: { type: string, examples: ["10.96.150.176/32"] }
         ports:
           type: array
-          description: Ports after Service port/targetPort expansion. Empty = any.
+          description: Ports after Service port/targetPort expansion. Empty = any. Left out for `cgroup` faults.
           items: { type: integer }
         installs:
           type: array
+          description: Left out for `cgroup` faults.
           items: { $ref: "#/components/schemas/Install" }
         matched:
           type: integer
@@ -1224,12 +1240,17 @@ components:
       properties:
         pod: { type: string }
         container: { type: string }
-        file: { type: string, description: The cgroup file written., examples: [cpu.max, memory.high, cgroup.freeze] }
-        value: { type: string, description: Written by the fault., examples: ["20000 100000"] }
-        original: { type: string, description: Found before, restored when the fault goes., examples: ["max 100000"] }
+        file: { type: string, description: The cgroup file written., examples: [cpu.max, memory.high, cgroup.freeze, io.max] }
+        device: { type: string, description: "For `io.max`: the disk, as major:minor. Each disk is a setting of its own.", examples: ["253:16"] }
+        mountpoints:
+          type: array
+          description: For `io.max`, the `mountpoints` on this disk.
+          items: { type: string }
+        value: { type: string, description: "Written by the fault. For `io.max`, the disk's line.", examples: ["20000 100000"] }
+        original: { type: string, description: "Found before, restored when the fault goes. Empty for a disk without limits.", examples: ["max 100000"] }
         held_by:
           type: string
-          description: An earlier fault sets this file, so this one does not.
+          description: An earlier fault sets this file (or disk), so this one does not.
         overwritten:
           type: boolean
           description: Something else (kubelet, the runtime) changed the file after the fault wrote it. teletap writes it again.
@@ -1464,6 +1485,13 @@ components:
             type: object
             properties:
               mountpoint: { type: string }
+              device:
+                type: string
+                description: |
+                  The disk the filesystem is on, as major:minor, as `io_max` would
+                  limit it: a partition's disk, an overlay's upperdir disk. Left out
+                  without a disk (tmpfs, NFS).
+                examples: ["253:16"]
               usage_bytes: { type: integer }
               available_bytes: { type: integer }
               capacity_bytes: { type: integer }

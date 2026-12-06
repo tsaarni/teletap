@@ -2,9 +2,12 @@ package resource
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +28,34 @@ func statFilesystem(root, mountpoint string) (Filesystem, bool) {
 	capacity, avail := st.Blocks*bs, st.Bavail*bs
 	used := capacity - min(capacity, st.Bfree*bs)
 	return Filesystem{Mountpoint: mountpoint, UsageBytes: used, AvailableBytes: avail, CapacityBytes: capacity}, true
+}
+
+// readFilesystems reads the filesystems holding mountpoints, paths of the container, with "*" expanded to
+// its directory mounts on a disk. Unreadable paths are left out.
+func readFilesystems(pid int, root string, mountpoints []string) []Filesystem {
+	if len(mountpoints) == 0 {
+		return nil
+	}
+	b, _ := os.ReadFile(fmt.Sprintf("%s/%d/mountinfo", procRoot, pid))
+	mounts := parseMountinfo(string(b))
+	var paths []string
+	for _, mp := range mountpoints {
+		if mp == "*" {
+			paths = append(paths, diskMounts(pid, mounts)...)
+		} else {
+			paths = append(paths, mp)
+		}
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	var out []Filesystem
+	for _, mp := range paths {
+		if f, ok := statFilesystem(root, mp); ok {
+			f.Device, _ = mountDisk(pid, mounts, mp)
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // sizeFiles sums the sizes of the regular files in the container matching pattern. In the pattern, * and ?

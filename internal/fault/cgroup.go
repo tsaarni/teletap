@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,8 +32,15 @@ func (c *Cgroup) validate() error {
 	if c.CPUMaxCores != 0 && (math.IsNaN(c.CPUMaxCores) || c.CPUMaxCores < 0.01 || c.CPUMaxCores > 1e6) {
 		return errors.New("cpu_max_cores must be within 0.01..1000000")
 	}
-	if m := c.IOMax; m != nil && *m == (IOMax{}) {
-		return errors.New("io_max needs at least one limit")
+	if m := c.IOMax; m != nil {
+		if m.keys() == "" {
+			return errors.New("io_max needs at least one limit")
+		}
+		for _, mp := range m.Mountpoints {
+			if !filepath.IsAbs(mp) {
+				return fmt.Errorf("io_max: mountpoint %q is not absolute", mp)
+			}
+		}
 	}
 	return nil
 }
@@ -55,6 +61,9 @@ func (c *Cgroup) summary() string {
 	}
 	if m := c.IOMax; m != nil {
 		b.WriteString(" io_max " + m.keys())
+		if len(m.Mountpoints) > 0 {
+			b.WriteString(" on " + strings.Join(m.Mountpoints, ","))
+		}
 	}
 	return b.String()
 }
@@ -73,15 +82,17 @@ func (m IOMax) keys() string {
 	return strings.Join(ks, " ")
 }
 
-// cgroupSetting is one cgroup file and the lines to write to it, each with its own write.
+// cgroupSetting is a value for a cgroup file. For io.max it is the line of one device.
 type cgroupSetting struct {
-	file  string
-	lines []string
+	file, value string
+	device      string   // major:minor, io.max only
+	mountpoints []string // that resolved to device
 }
 
-func (c *Cgroup) settings() ([]cgroupSetting, error) {
+// settings returns the values of the files other than io.max, which depends on the container.
+func (c *Cgroup) settings() []cgroupSetting {
 	var out []cgroupSetting
-	add := func(file string, lines ...string) { out = append(out, cgroupSetting{file, lines}) }
+	add := func(file, value string) { out = append(out, cgroupSetting{file: file, value: value}) }
 	if c.CPUMaxCores > 0 {
 		add("cpu.max", fmt.Sprintf("%d %d", int64(math.Round(c.CPUMaxCores*cpuPeriod)), cpuPeriod))
 	}
@@ -91,19 +102,36 @@ func (c *Cgroup) settings() ([]cgroupSetting, error) {
 	if c.MemoryMaxBytes > 0 {
 		add("memory.max", strconv.FormatUint(c.MemoryMaxBytes, 10))
 	}
-	if m := c.IOMax; m != nil {
-		disks, err := diskDevices()
-		if err != nil {
-			return nil, err
-		}
-		lines := make([]string, len(disks))
-		for i, d := range disks {
-			lines[i] = d + " " + m.keys()
-		}
-		add("io.max", lines...)
-	}
 	if c.Freeze {
 		add("cgroup.freeze", "1")
+	}
+	return out
+}
+
+// ioSettings returns the io.max lines for a container: for the disks of its mountpoints, or every disk
+// of the node without mountpoints.
+func (m *IOMax) ioSettings(pid int) ([]cgroupSetting, error) {
+	var devs []string
+	byDev := map[string][]string{}
+	if len(m.Mountpoints) == 0 {
+		var err error
+		if devs, err = diskDevices(); err != nil {
+			return nil, err
+		}
+	}
+	for _, mp := range m.Mountpoints {
+		dev, err := resource.MountDisk(pid, mp)
+		if err != nil {
+			return nil, fmt.Errorf("io_max: %w", err)
+		}
+		if _, ok := byDev[dev]; !ok {
+			devs = append(devs, dev)
+		}
+		byDev[dev] = append(byDev[dev], mp)
+	}
+	out := make([]cgroupSetting, len(devs))
+	for i, d := range devs {
+		out[i] = cgroupSetting{file: "io.max", value: d + " " + m.keys(), device: d, mountpoints: byDev[d]}
 	}
 	return out, nil
 }
@@ -133,23 +161,21 @@ func diskDevices() ([]string, error) {
 	return out, nil
 }
 
-// cgroupWant is a cgroup file of one container that a fault wants set.
+// cgroupWant is a cgroup file, or an io.max device line, of one container that a fault wants set.
 type cgroupWant struct {
 	fault, pod, container string
 	dir                   string
 	cgroupSetting
 }
 
-func (w cgroupWant) key() string { return w.dir + "/" + w.file }
+func (w cgroupWant) key() string { return w.dir + "/" + w.file + " " + w.device }
 
-// cgroupWants returns the files a cgroup fault sets in the running containers of its pods. Pods are taken
-// from local by sandbox, as kept installs can have old containers.
-func cgroupWants(e *faultEntry, installs []install, local map[string]*pods.Pod) ([]cgroupWant, error) {
-	settings, err := e.spec.Action.Cgroup.settings()
-	if err != nil {
-		return nil, err
-	}
+// cgroupWants returns the files a cgroup fault sets in the running containers of its pods, and errors.
+// Pods come from local by sandbox: kept installs can have old containers.
+func cgroupWants(e *faultEntry, installs []install, local map[string]*pods.Pod) ([]cgroupWant, []string) {
+	cg := e.spec.Action.Cgroup
 	var out []cgroupWant
+	var errs []string
 	for _, in := range installs {
 		p := local[in.pod.Sandbox]
 		if p == nil {
@@ -159,6 +185,14 @@ func cgroupWants(e *faultEntry, installs []install, local map[string]*pods.Pod) 
 			if c.PID == 0 || c.Cgroup == "" || (len(e.spec.Containers) > 0 && !resource.MatchAny(e.spec.Containers, c.Name)) {
 				continue
 			}
+			settings := cg.settings()
+			if cg.IOMax != nil {
+				io, err := cg.IOMax.ioSettings(c.PID)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("%s %s: %v", p.Ref(), c.Name, err))
+				}
+				settings = append(settings, io...)
+			}
 			for _, s := range settings {
 				out = append(out, cgroupWant{
 					fault: e.spec.Name, pod: p.Ref(), container: c.Name,
@@ -167,16 +201,17 @@ func cgroupWants(e *faultEntry, installs []install, local map[string]*pods.Pod) 
 			}
 		}
 	}
-	return out, nil
+	return out, errs
 }
 
-// cgroupFile is a cgroup file that a fault has written, with the value to restore.
+// cgroupFile is a cgroup file, or an io.max device line, that a fault has written, with the value to
+// restore.
 type cgroupFile struct {
-	dir, file   string
-	original    string
-	lines       []string // as last written
-	written     string   // as read back after the last write
-	overwritten bool
+	dir, file, device string
+	original          string
+	value             string // as last written
+	written           string // as read back after the last write
+	overwritten       bool
 }
 
 // syncCgroups writes each wanted file as the first fault in want order sets it, and restores the files
@@ -187,7 +222,7 @@ func (m *Manager) syncCgroups(want []cgroupWant) (map[string][]CgroupInstall, ma
 	owner := map[string]string{}
 	for _, w := range want {
 		k := w.key()
-		in := CgroupInstall{Pod: w.pod, Container: w.container, File: w.file}
+		in := CgroupInstall{Pod: w.pod, Container: w.container, File: w.file, Device: w.device, Mountpoints: w.mountpoints}
 		if o, ok := owner[k]; ok {
 			in.HeldBy = o
 			installs[w.fault] = append(installs[w.fault], in)
@@ -227,40 +262,41 @@ func (m *Manager) applyCgroup(w cgroupWant) (*cgroupFile, error) {
 	f := m.cgroups[w.key()]
 	switch {
 	case f == nil:
-		orig, err := readCgroupFile(w.dir, w.file)
+		orig, err := readCgroupFile(w.dir, w.file, w.device)
 		if err != nil {
 			return nil, err
 		}
-		f = &cgroupFile{dir: w.dir, file: w.file, original: orig}
+		f = &cgroupFile{dir: w.dir, file: w.file, device: w.device, original: orig}
 		m.cgroups[w.key()] = f
-	case slices.Equal(f.lines, w.lines):
-		cur, err := readCgroupFile(w.dir, w.file)
+	case f.value == w.value:
+		cur, err := readCgroupFile(w.dir, w.file, w.device)
 		if err != nil || cur == f.written {
 			return f, err
 		}
 		slog.Info("cgroup file changed by someone else, writing it again", "fault", w.fault, "pod", w.pod,
-			"container", w.container, "file", w.file, "value", cur)
+			"container", w.container, "file", w.file, "device", w.device, "value", cur)
 		f.overwritten = true
 	default:
 		f.overwritten = false
 	}
-	f.lines, f.written = nil, ""
-	if err := writeCgroupFile(w.dir, w.file, w.lines); err != nil {
+	f.value, f.written = "", ""
+	if err := writeCgroupFile(w.dir, w.file, w.value); err != nil {
 		return f, err
 	}
-	f.lines = slices.Clone(w.lines)
+	f.value = w.value
 	var err error
-	f.written, err = readCgroupFile(w.dir, w.file)
+	f.written, err = readCgroupFile(w.dir, w.file, w.device)
 	return f, err
 }
 
 // restore writes the original value back. A cgroup that is gone, as its container ended, is not an error.
 func (f *cgroupFile) restore() error {
-	lines := []string{f.original}
-	if f.file == "io.max" {
-		lines = ioMaxRestore(f.original, f.lines)
+	v := f.original
+	if f.device != "" && v == "" {
+		// io.max lists only the devices with limits.
+		v = f.device + " rbps=max wbps=max riops=max wiops=max"
 	}
-	if err := writeCgroupFile(f.dir, f.file, lines); !cgroupGone(f.dir, err) {
+	if err := writeCgroupFile(f.dir, f.file, v); !cgroupGone(f.dir, err) {
 		return err
 	}
 	return nil
@@ -276,43 +312,29 @@ func cgroupGone(dir string, err error) bool {
 	return err != nil
 }
 
-// ioMaxRestore returns the io.max lines that undo the written lines: each disk's original line, or no
-// limits if it had none. io.max lists only the disks with limits.
-func ioMaxRestore(original string, written []string) []string {
-	orig := map[string]string{}
-	for line := range strings.Lines(original) {
-		if dev, _, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
-			orig[dev] = strings.TrimSpace(line)
-		}
-	}
-	var out []string
-	for _, w := range written {
-		dev, _, _ := strings.Cut(w, " ")
-		if line, ok := orig[dev]; ok {
-			out = append(out, line)
-		} else {
-			out = append(out, dev+" rbps=max wbps=max riops=max wiops=max")
-		}
-	}
-	return out
-}
-
-func readCgroupFile(dir, file string) (string, error) {
+// readCgroupFile reads a cgroup file, or for a device the line of io.max that has it, "" if none.
+func readCgroupFile(dir, file, device string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(dir, file))
-	return strings.TrimSpace(string(b)), err
+	if err != nil || device == "" {
+		return strings.TrimSpace(string(b)), err
+	}
+	for line := range strings.Lines(string(b)) {
+		if strings.HasPrefix(line, device+" ") {
+			return strings.TrimSpace(line), nil
+		}
+	}
+	return "", nil
 }
 
-// writeCgroupFile writes each line with its own write: the kernel parses one setting per write.
-func writeCgroupFile(dir, file string, lines []string) error {
+// writeCgroupFile writes a cgroup file without creating it, so a missing file stays ENOENT.
+func writeCgroupFile(dir, file, value string) error {
 	f, err := os.OpenFile(filepath.Join(dir, file), os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		return err
 	}
-	for _, l := range lines {
-		if _, err := f.WriteString(l); err != nil {
-			f.Close()
-			return err
-		}
+	if _, err := f.WriteString(value); err != nil {
+		f.Close()
+		return err
 	}
 	return f.Close()
 }

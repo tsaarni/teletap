@@ -52,12 +52,14 @@ type Cgroup struct {
 	IOMax           *IOMax  `json:"io_max,omitempty"`
 }
 
-// IOMax is the io.max limits per disk. Zero values are not set.
+// IOMax is the io.max limits per disk, on the disks of Mountpoints, paths in the container, or on every
+// disk of the node if empty. Zero limits are not set.
 type IOMax struct {
-	ReadBytesPerS       uint64 `json:"read_bytes_per_s,omitempty"`
-	WriteBytesPerS      uint64 `json:"write_bytes_per_s,omitempty"`
-	ReadOperationsPerS  uint64 `json:"read_operations_per_s,omitempty"`
-	WriteOperationsPerS uint64 `json:"write_operations_per_s,omitempty"`
+	Mountpoints         pods.StrList `json:"mountpoints,omitempty"`
+	ReadBytesPerS       uint64       `json:"read_bytes_per_s,omitempty"`
+	WriteBytesPerS      uint64       `json:"write_bytes_per_s,omitempty"`
+	ReadOperationsPerS  uint64       `json:"read_operations_per_s,omitempty"`
+	WriteOperationsPerS uint64       `json:"write_operations_per_s,omitempty"`
 }
 
 const (
@@ -228,9 +230,9 @@ type Fault struct {
 type Status struct {
 	Node        string          `json:"node"`
 	Pods        []string        `json:"pods"`
-	PeerNets    []string        `json:"peer_nets"`
-	Ports       []uint16        `json:"ports"`
-	Installs    []Install       `json:"installs"`
+	PeerNets    []string        `json:"peer_nets,omitzero"`
+	Ports       []uint16        `json:"ports,omitzero"`
+	Installs    []Install       `json:"installs,omitzero"`
 	Matched     uint64          `json:"matched,omitempty"`
 	Connections uint64          `json:"connections,omitempty"`
 	Answered    uint64          `json:"answered,omitempty"`
@@ -249,16 +251,18 @@ type Install struct {
 	Queued    uint32 `json:"queued,omitempty"`
 }
 
-// CgroupInstall is one cgroup file of one container that a cgroup fault sets, or would set if an earlier
-// fault (HeldBy) did not. Value and Original are the file's contents.
+// CgroupInstall is a cgroup file of a container that a fault sets, or would if HeldBy did not. For
+// io.max it is the line of one Device.
 type CgroupInstall struct {
-	Pod         string `json:"pod"`
-	Container   string `json:"container"`
-	File        string `json:"file"`
-	Value       string `json:"value,omitempty"`
-	Original    string `json:"original,omitempty"`
-	HeldBy      string `json:"held_by,omitempty"`
-	Overwritten bool   `json:"overwritten,omitempty"`
+	Pod         string   `json:"pod"`
+	Container   string   `json:"container"`
+	File        string   `json:"file"`
+	Value       string   `json:"value,omitempty"`
+	Original    string   `json:"original,omitempty"`
+	Device      string   `json:"device,omitempty"`
+	Mountpoints []string `json:"mountpoints,omitempty"`
+	HeldBy      string   `json:"held_by,omitempty"`
+	Overwritten bool     `json:"overwritten,omitempty"`
 }
 
 // Summary returns a one-line description of the fault.

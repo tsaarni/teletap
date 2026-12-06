@@ -37,7 +37,7 @@ type Delta struct {
 }
 
 // identity are the fields that name an object rather than measure it: they are kept as their last value.
-var identity = map[string]bool{"name": true, "pid": true, "tid": true, "command": true, "path": true, "mountpoint": true, "pattern": true, "error": true}
+var identity = map[string]bool{"name": true, "pid": true, "tid": true, "command": true, "path": true, "mountpoint": true, "device": true, "pattern": true, "error": true}
 
 // Summarize summarizes rows, in time order, per pod and container. fields limits the fields as
 // resource.KeepFields and resource.KeepNetwork do.

@@ -3,7 +3,9 @@ package fault
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tsaarni/teletap/internal/pods"
@@ -21,11 +23,15 @@ func writeFile(t *testing.T, path, s string) {
 
 func readFile(t *testing.T, path string) string {
 	t.Helper()
-	s, err := readCgroupFile(filepath.Dir(path), filepath.Base(path))
+	s, err := readCgroupFile(filepath.Dir(path), filepath.Base(path), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func hasInstall(ins []CgroupInstall, want CgroupInstall) bool {
+	return slices.ContainsFunc(ins, func(in CgroupInstall) bool { return reflect.DeepEqual(in, want) })
 }
 
 func TestSyncCgroups(t *testing.T) {
@@ -79,11 +85,11 @@ func TestSyncCgroups(t *testing.T) {
 		}
 	}
 	want := CgroupInstall{Pod: "demo/p", Container: "app", File: "cpu.max", Value: "25000 100000", Original: "max 100000"}
-	if !slices.Contains(ins["slow"], want) {
+	if !hasInstall(ins["slow"], want) {
 		t.Errorf("slow installs %+v", ins["slow"])
 	}
 	held := CgroupInstall{Pod: "demo/p", Container: "app", File: "cpu.max", HeldBy: "slow"}
-	if !slices.Contains(ins["stop"], held) {
+	if !hasInstall(ins["stop"], held) {
 		t.Errorf("stop installs %+v", ins["stop"])
 	}
 
@@ -136,10 +142,39 @@ func TestSyncCgroups(t *testing.T) {
 	}
 }
 
-func TestIOMaxRestore(t *testing.T) {
-	got := ioMaxRestore("8:0 rbps=100 wbps=max riops=max wiops=max\n", []string{"8:0 rbps=5", "8:16 rbps=5"})
-	want := []string{"8:0 rbps=100 wbps=max riops=max wiops=max", "8:16 rbps=max wbps=max riops=max wiops=max"}
-	if !slices.Equal(got, want) {
-		t.Errorf("got %q, want %q", got, want)
+func TestIOMaxDevice(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "io.max"), "8:0 rbps=100 wbps=max riops=max wiops=max\n8:16 rbps=max wbps=5 riops=max wiops=max\n")
+	for dev, want := range map[string]string{
+		"8:16": "8:16 rbps=max wbps=5 riops=max wiops=max",
+		"8:1":  "",
+	} {
+		if got, err := readCgroupFile(dir, "io.max", dev); err != nil || got != want {
+			t.Errorf("device %s: got %q, %v, want %q", dev, got, err, want)
+		}
+	}
+	f := &cgroupFile{dir: dir, file: "io.max", device: "8:32"}
+	if err := f.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(dir, "io.max")); got != "8:32 rbps=max wbps=max riops=max wiops=max" {
+		t.Errorf("restore without original wrote %q", got)
+	}
+}
+
+func TestIOMaxValidate(t *testing.T) {
+	for _, tc := range []struct {
+		io  IOMax
+		err string
+	}{
+		{IOMax{WriteBytesPerS: 1}, ""},
+		{IOMax{Mountpoints: []string{"/data"}, WriteBytesPerS: 1}, ""},
+		{IOMax{Mountpoints: []string{"/data"}}, "at least one limit"},
+		{IOMax{Mountpoints: []string{"data"}, WriteBytesPerS: 1}, "not absolute"},
+	} {
+		err := (&Cgroup{IOMax: &tc.io}).validate()
+		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%+v: got %v, want %q", tc.io, err, tc.err)
+		}
 	}
 }

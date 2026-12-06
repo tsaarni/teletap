@@ -143,6 +143,16 @@ STATS_COLUMNS: tuple[Column, ...] = (
 )  # fmt: skip
 
 
+def _filesystems(r: dict) -> str:
+    """Mountpoints with their disk and use, such as "/data=253:16 12%"; "-" without a disk."""
+    out = []
+    for f in r.get("filesystems", []):
+        cap = f.get("capacity_bytes")
+        use = f" {100 * f.get('usage_bytes', 0) // cap}%" if cap else ""
+        out.append(f"{f['mountpoint']}={f.get('device', '-')}{use}")
+    return " ".join(out) or "-"
+
+
 def _addr(a: dict | None) -> str:
     if not a:
         return "*"
@@ -278,6 +288,9 @@ class Fault(dict):
                 parts.append(f"{i['direction']} {i['interface']}: {i['packets']} pkts{drops}")
             for c in st.get("cgroups", []):
                 at = f"{c['pod']}/{c['container']} {c['file']}"
+                if c.get("device"):
+                    on = _cell(c["mountpoints"]) if c.get("mountpoints") else "every disk"
+                    at += f" {c['device']} ({on})"
                 if c.get("held_by"):
                     parts.append(f"{at} held by {c['held_by']}")
                     continue
@@ -805,7 +818,10 @@ class Teletap:
                 if "network" in p:
                     row["network"] = p["network"]
                 rows.append(row)
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), STATS_COLUMNS)
+        cols = STATS_COLUMNS
+        if mountpoints:
+            cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), cols)
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
                event_names: Any = None, duration: float = 0, containers: Any = None,

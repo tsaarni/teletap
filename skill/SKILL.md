@@ -134,17 +134,27 @@ A cgroup fault writes cgroup v2 files of the pods' running containers, and of co
 | `cpu_max_cores=` | `cpu.max` | CPU limit in cores, as a Kubernetes limit (period 100 ms); at least 0.01. |
 | `memory_high_bytes=` | `memory.high` | Reclaim and slow allocations above it; no kill. |
 | `memory_max_bytes=` | `memory.max` | Hard limit: the OOM killer runs above it. Below the current usage it kills at once. |
-| `io_max=dict(...)` | `io.max` | `read_bytes_per_s`, `write_bytes_per_s`, `read_operations_per_s`, `write_operations_per_s`, on every disk of the node. |
+| `io_max=dict(...)` | `io.max` | `read_bytes_per_s`, `write_bytes_per_s`, `read_operations_per_s`, `write_operations_per_s`, on every disk of the node, or with `mountpoints=` on the disks of those paths in the container. |
 
 ```python
 tt.set("hang",  "demo/app=client", freeze=True, ttl_s=10)                  # 10 s pause
 tt.set("slow",  "demo/echo", containers="echo", cpu_max_cores=0.1)         # CPU starved, see cpu.throttled_pct
 tt.set("tight", "demo/app=tls-client", containers="hog", memory_max_bytes=64 << 20)
 tt.set("disk",  "demo/echo", io_max=dict(write_bytes_per_s=1 << 20))
+tt.set("slowdb", "demo/app=postgres", io_max=dict(mountpoints="/var/lib/postgresql/data", write_bytes_per_s=1 << 20))
 ```
 
+io.max limits only I/O that reaches the disk: direct I/O, writeback and page-cache misses. Cached reads are not limited, and buffered writes slow down only once dirty pages build up, so test with `fsync`, `O_DIRECT` (`dd oflag=direct`) or data larger than memory. io.max limits whole disks: every path of the container on the same disk is limited too. Check the disks first, `device` per filesystem (an overlay root is on its upperdir's disk; tmpfs and NFS have none):
+
+```python
+tt.stats("demo/app=postgres", window_s=0, mountpoints=["/", "/var/lib/postgresql/data"])
+tt.stats("demo/app=postgres", window_s=0, mountpoints="*")   # every directory mount on a disk
+```
+
+With `mountpoints`, `tt.stats` adds a FILESYSTEMS column: `path=device use%`, `-` for no disk.
+
 - teletap records each file's value before the first write and restores it when the last fault on that file goes, or when teletap stops. A teletap crash leaves the values in place.
-- Each file of a container is set by the first fault in order that sets it; later ones show `held by <fault>` in the status.
+- Each file of a container, and each disk of io.max, is set by the first fault in order that sets it; later ones show `held by <fault>` in the status.
 - The status lists each file per container with `value` and `original`. If kubelet or the runtime changes a file, teletap writes it again and marks it `overwritten`.
 - A restarted container gets a new cgroup: teletap sets it again shortly after the start.
 
@@ -163,7 +173,7 @@ tt.conntrack("demo/app=client", flush=True)           # delete: next packets loa
 tt.stats("demo/echo")                                   # per container, over 1 s: cpu cores, throttling, memory, pressure, pids, network
 tt.stats("demo/echo", window_s=0)                       # one read, at once: no rates, pressure is the kernel's avg10
 tt.stats("demo/echo", "echo", processes="*", smaps="rollup", threads="*")  # per process and thread
-tt.stats("demo/db", mountpoints="/data", files="/data/**/*.db")             # filesystem use, file sizes
+tt.stats("demo/db", mountpoints="/data", files="/data/**/*.db")             # filesystem use and disk, file sizes
 tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only these fields
 ```
 

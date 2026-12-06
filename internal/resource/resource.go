@@ -8,6 +8,7 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -16,7 +17,7 @@ type Options struct {
 	Processes   []string // comm patterns of the processes to read
 	Smaps       string   // "", "rollup" or "mappings"
 	Threads     []string // name patterns of the threads to read, of the processes
-	Mountpoints []string // paths in the container
+	Mountpoints []string // paths in the container; "*" for the directory mounts on a disk
 	Files       []string // patterns of paths in the container, with ** for any directories
 }
 
@@ -36,7 +37,7 @@ func (o Options) Validate() error {
 		}
 	}
 	for _, p := range append(append([]string{}, o.Mountpoints...), o.Files...) {
-		if !filepath.IsAbs(p) {
+		if !filepath.IsAbs(p) && !(p == "*" && slices.Contains(o.Mountpoints, p)) {
 			return fmt.Errorf("path %q is not absolute", p)
 		}
 	}
@@ -72,11 +73,7 @@ func Read(name string, pid int, cgroup string, o Options) (*Sample, error) {
 		s.procs = readProcs(dir, o)
 	}
 	root := fmt.Sprintf("%s/%d/root", procRoot, pid)
-	for _, mp := range o.Mountpoints {
-		if f, ok := statFilesystem(root, mp); ok {
-			s.fs = append(s.fs, f)
-		}
-	}
+	s.fs = readFilesystems(pid, root, o.Mountpoints)
 	for _, p := range o.Files {
 		s.files = append(s.files, sizeFiles(root, p))
 	}
@@ -180,9 +177,11 @@ type Disk struct {
 	WriteOperations uint64 `json:"write_operations"`
 }
 
-// Filesystem is the use of the filesystem holding a path of the container.
+// Filesystem is the use of the filesystem holding a path of the container. Device is the disk it is on,
+// as major:minor, empty for filesystems without one (tmpfs, NFS).
 type Filesystem struct {
 	Mountpoint     string `json:"mountpoint"`
+	Device         string `json:"device,omitempty"`
 	UsageBytes     uint64 `json:"usage_bytes"`
 	AvailableBytes uint64 `json:"available_bytes"`
 	CapacityBytes  uint64 `json:"capacity_bytes"`
