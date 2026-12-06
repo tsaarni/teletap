@@ -55,3 +55,30 @@ func TestEventFilter(t *testing.T) {
 		t.Error("event_names did not filter")
 	}
 }
+
+func TestUnavailableEvents(t *testing.T) {
+	s := &Server{TracingError: "no BTF"}
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{nil, ""},
+		{[]string{"container.start", "threshold.crossed", "thread.held", "syscall.error"}, ""},
+		{[]string{"container.start", "process.exec"}, "process.exec needs tracing, unavailable on this node: no BTF"},
+		{[]string{"tcp.connect"}, "tcp.connect needs tracing, unavailable on this node: no BTF"},
+	} {
+		got := ""
+		if err := s.unavailableEvents(tc.names); err != nil {
+			got = err.Error()
+		}
+		if got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.names, got, tc.want)
+		}
+	}
+}
+
+func TestTracingPart(t *testing.T) {
+	if ok, why := (&Server{}).tracingPart((*trace.Tracer).ProcessError); ok || why != "tracing is unavailable" {
+		t.Errorf("without tracing: %v %q", ok, why)
+	}
+}

@@ -104,7 +104,7 @@ paths:
                 node: worker
                 version: v0.1.0
                 kernel: 6.8.0-117-generic
-                features: { tracing: true, profile: true }
+                features: { tracing: true, socket_owners: true, process_events: true, profile: true }
 
   /openapi.yaml:
     get:
@@ -874,7 +874,8 @@ paths:
         during the stream. `peers` and `ports` filter the network events,
         `containers` the others. Without tracing on the node, only
         `container.*`, `thread.*` and `threshold.*` events, and the
-        `syscall.error` events of `syscall` faults.
+        `syscall.error` events of `syscall` faults. Asking in `event_names` for
+        events this node cannot send (see `features` in `GET /`) is a 501.
 
         `syscall.error` is sent only when listed in `event_names`. While a stream
         asks for it, teletap traces the exit of every syscall on the node, which
@@ -928,6 +929,7 @@ paths:
                 {"time":"2026-12-03T22:55:44.908Z","pod":"demo/client-5794-b4hxc","event_name":"tcp.connect","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","tcp_state":"ESTABLISHED","duration_ms":50.3}
                 {"time":"2026-12-03T22:55:45.101Z","pod":"demo/client-5794-b4hxc","event_name":"skb.drop","network_transport":"tcp","source_address":"10.244.1.8","source_port":44812,"destination_address":"10.96.150.176","destination_port":80,"community_id":"1:Jsr/mmlBNWfLkWQsgcWCc3d1k5w=","drop_reason":"QDISC_DROP"}
         "400": { $ref: "#/components/responses/Error" }
+        "501": { $ref: "#/components/responses/Error" }
 
 components:
   parameters:
@@ -1050,6 +1052,20 @@ components:
             tracing_error:
               type: string
               description: Why tracing is unavailable.
+            socket_owners:
+              type: boolean
+              description: |
+                Part of tracing: the process owning a socket, for process comments
+                and `SSLKEYLOGFILE` keys in captures.
+            socket_owners_error:
+              type: string
+              description: Why socket owners are unavailable.
+            process_events:
+              type: boolean
+              description: "Part of tracing: `process.exec` and `process.exit` in /events and captures."
+            process_events_error:
+              type: string
+              description: Why process events are unavailable.
             profile:
               type: boolean
               description: CPU profiles from `GET /profile`.

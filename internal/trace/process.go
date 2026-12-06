@@ -200,7 +200,7 @@ func (t *Tracer) syncSyscallFilters() error {
 
 // watchProcesses sets the pods whose process events are reported. It replaces the previous set.
 func (t *Tracer) watchProcesses(local []*pods.Pod) {
-	if !t.procs {
+	if t.procsErr != nil {
 		return
 	}
 	alive := map[string]bool{}
@@ -220,7 +220,7 @@ func (t *Tracer) watchProcesses(local []*pods.Pod) {
 
 // watchProcessPod adds one pod to the pods whose process events are reported.
 func (t *Tracer) watchProcessPod(p *pods.Pod) {
-	if !t.procs || p.PID == 0 {
+	if t.procsErr != nil || p.PID == 0 {
 		return
 	}
 	t.mu.Lock()

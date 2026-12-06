@@ -18,7 +18,7 @@ pysess new -n tt <skill-dir>/scripts/teletap_driver.py
 pysess exec tt -t 30 <<'EOF'
 api()                                   # the driver API, one line per call; details: help(name)
 tt = Teletap("kind-teletap")            # kubectl context; port-forwards to every node's teletap
-tt.info()                               # nodes: version, kernel, tracing and profiling available
+tt.info()                               # nodes: version, kernel, which of tracing, socket owners, process events, profiling work and why not
 tt.pods("demo")
 tt.services("demo")                     # ClusterIPs, endpoints, ports
 EOF
@@ -349,7 +349,7 @@ tshark -r x.pcapng -Y 'teletap.command == "curl"'                               
 
 For socket events the source is the pod's end. A socket that has not bound a port yet has no source port. `peers` and `ports` filter the TCP and drop events, `containers` the others. Without tracing on the node, `tt.events()` gets container, thread and threshold events only, and the `syscall.error` events of syscall faults.
 
-`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
+A node that cannot send an event named in `event_names` (no tracing, or no process events: see `tt.info()`) refuses the stream with 501; its reason is in `ev.errors` and the other nodes stream. `syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
 
 ## REST API
 

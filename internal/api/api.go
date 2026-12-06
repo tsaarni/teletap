@@ -101,24 +101,38 @@ type Info struct {
 	Features Features `json:"features"`
 }
 
-// Features reports which optional features are available on this node.
+// Features reports which optional features are available on this node. Socket owners and process
+// events are parts of tracing that can fail on their own.
 type Features struct {
-	Tracing      bool   `json:"tracing"`
-	TracingError string `json:"tracing_error,omitempty"`
-	Profile      bool   `json:"profile"`
-	ProfileError string `json:"profile_error,omitempty"`
+	Tracing            bool   `json:"tracing"`
+	TracingError       string `json:"tracing_error,omitempty"`
+	SocketOwners       bool   `json:"socket_owners"`
+	SocketOwnersError  string `json:"socket_owners_error,omitempty"`
+	ProcessEvents      bool   `json:"process_events"`
+	ProcessEventsError string `json:"process_events_error,omitempty"`
+	Profile            bool   `json:"profile"`
+	ProfileError       string `json:"profile_error,omitempty"`
 }
 
 func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, Info{
-		Node:    s.Pods.Node,
-		Version: s.Version,
-		Kernel:  inspect.KernelRelease(),
-		Features: Features{
-			Tracing: s.Tracer != nil, TracingError: s.TracingError,
-			Profile: s.Profiler != nil, ProfileError: s.ProfileError,
-		},
-	})
+	f := Features{
+		Tracing: s.Tracer != nil, TracingError: s.TracingError,
+		Profile: s.Profiler != nil, ProfileError: s.ProfileError,
+	}
+	f.SocketOwners, f.SocketOwnersError = s.tracingPart((*trace.Tracer).OwnersError)
+	f.ProcessEvents, f.ProcessEventsError = s.tracingPart((*trace.Tracer).ProcessError)
+	writeJSON(w, 200, Info{Node: s.Pods.Node, Version: s.Version, Kernel: inspect.KernelRelease(), Features: f})
+}
+
+// tracingPart reports whether a part of tracing works, and why not.
+func (s *Server) tracingPart(failed func(*trace.Tracer) error) (bool, string) {
+	if s.Tracer == nil {
+		return false, "tracing is unavailable"
+	}
+	if err := failed(s.Tracer); err != nil {
+		return false, err.Error()
+	}
+	return true, ""
 }
 
 func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
@@ -519,8 +533,8 @@ func (s *Server) flowOwner(
 	switch {
 	case s.Tracer == nil:
 		return nil, "tracing is unavailable: " + s.TracingError
-	case !s.Tracer.Owners():
-		return nil, "socket owners are not traced on this node"
+	case s.Tracer.OwnersError() != nil:
+		return nil, "socket owners are not traced on this node: " + s.Tracer.OwnersError().Error()
 	case pod.HostNetwork:
 		return nil, "not looked up for hostNetwork pods"
 	}
@@ -1025,6 +1039,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	for _, n := range q["event_names"] {
 		f.names[n] = true
 	}
+	if err := s.unavailableEvents(q["event_names"]); err != nil {
+		writeErr(w, 501, err)
+		return
+	}
 	ctx, cancel, err := withDuration(r.Context(), q.Get("duration_s"))
 	if err != nil {
 		writeErr(w, 400, err)
@@ -1071,6 +1089,26 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			flush()
 		}
 	}
+}
+
+// unavailableEvents returns an error for the first event name this node cannot send, so that a stream
+// asking for it does not wait for nothing.
+func (s *Server) unavailableEvents(names []string) error {
+	for _, n := range names {
+		process := n == event.ProcessExec || n == event.ProcessExit
+		switch {
+		case s.Tracer == nil && (process || networkEvents[n]):
+			return fmt.Errorf("%s needs tracing, unavailable on this node: %s", n, s.TracingError)
+		case process && s.Tracer != nil && s.Tracer.ProcessError() != nil:
+			return fmt.Errorf("%s: process events are unavailable on this node: %v", n, s.Tracer.ProcessError())
+		}
+	}
+	return nil
+}
+
+var networkEvents = map[string]bool{
+	event.TCPConnect: true, event.TCPState: true, event.TCPRetransmit: true,
+	event.TCPResetSent: true, event.TCPResetReceived: true, event.SkbDrop: true,
 }
 
 // traceSyscalls starts syscall.error events for f's filter from q. Without tracing only the errors of

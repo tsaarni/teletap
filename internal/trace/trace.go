@@ -50,8 +50,8 @@ type Tracer struct {
 	colls      []*ebpf.Collection
 	links      []link.Link
 	iter       *ebpf.Program
-	owners     bool
-	procs      bool
+	ownersErr  error
+	procsErr   error
 	reasons    map[uint32]string
 	containers func(sandbox string) pods.ContainerSet
 
@@ -117,13 +117,11 @@ func New(events *event.Hub, containers func(sandbox string) pods.ContainerSet) (
 	}
 	if _, err := t.load(spec, cache, ownerPrograms, true); err != nil {
 		slog.Warn("BPF socket owner tracing unavailable, no process comments in captures", "err", err)
-	} else {
-		t.owners = true
+		t.ownersErr = err
 	}
 	if _, err := t.load(spec, cache, processPrograms, true); err != nil {
 		slog.Warn("BPF process tracing unavailable, no process events", "err", err)
-	} else {
-		t.procs = true
+		t.procsErr = err
 	}
 	if coll, err := t.load(spec, cache, []string{"on_sys_exit"}, false); err != nil {
 		slog.Warn("BPF syscall tracing unavailable, no syscall.error events", "err", err)
@@ -206,7 +204,11 @@ func (t *Tracer) Close() {
 	t.maps.Close()
 }
 
-func (t *Tracer) Owners() bool { return t.owners }
+// OwnersError says why socket owners are not traced. Nil when they are.
+func (t *Tracer) OwnersError() error { return t.ownersErr }
+
+// ProcessError says why process events are not traced. Nil when they are.
+func (t *Tracer) ProcessError() error { return t.procsErr }
 
 func (t *Tracer) scanSockets() {
 	if t.iter == nil {
@@ -325,7 +327,7 @@ func (t *Tracer) WatchPod(p *pods.Pod) {
 
 // Run reads events from the kernel until the Tracer is closed. Call it in its own goroutine.
 func (t *Tracer) Run() {
-	if t.procs {
+	if t.procsErr == nil {
 		go readRing(t.maps.ProcEvents, t.processRecord)
 	}
 	var raw traceEvent

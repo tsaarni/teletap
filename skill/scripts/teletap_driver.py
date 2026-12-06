@@ -121,10 +121,10 @@ CONNTRACK_COLUMNS: tuple[Column, ...] = (
 )  # fmt: skip
 INFO_COLUMNS: tuple[Column, ...] = (
     ("NODE", "node"), ("VERSION", "version"), ("KERNEL", "kernel"),
-    ("TRACING", lambda r: "yes" if r["features"]["tracing"]
-     else f"no: {r['features'].get('tracing_error', '')}"),
-    ("PROFILE", lambda r: "yes" if r["features"]["profile"]
-     else f"no: {r['features'].get('profile_error', '')}"),
+    ("TRACING", lambda r: _feature(r, "tracing")),
+    ("SOCKET_OWNERS", lambda r: _feature(r, "socket_owners")),
+    ("PROCESS_EVENTS", lambda r: _feature(r, "process_events")),
+    ("PROFILE", lambda r: _feature(r, "profile")),
 )  # fmt: skip
 STATS_COLUMNS: tuple[Column, ...] = (
     ("POD", "pod"), ("CONTAINER", "name"),
@@ -982,6 +982,11 @@ def _wait_port(node: Node, timeout: float = 15) -> None:
         _time.sleep(0.1)
     node.close()
     raise TeletapError(f"port-forward to teletap on {node.name} did not come up")
+
+
+def _feature(info: dict, name: str) -> str:
+    f = info["features"]
+    return "yes" if f.get(name) else f"no: {f.get(name + '_error', '')}"
 
 
 def _params(**kw: Any) -> list[tuple[str, Any]]:
