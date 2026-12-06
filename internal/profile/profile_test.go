@@ -99,6 +99,14 @@ func TestUserFrame(t *testing.T) {
 	if name, ok := r.userFrame(p, 0x1010, false); ok || name != "0x1010" {
 		t.Errorf("anonymous: got %q, %v", name, ok)
 	}
+	v := slices.IndexFunc(p.maps, func(m mapping) bool { return m.path == "[vdso]" })
+	if v < 0 {
+		t.Fatal("no [vdso] mapping")
+	}
+	// Offset 0x10 is in the ELF header, in no function.
+	if name, ok := r.userFrame(p, p.maps[v].start+0x10, false); !ok || name != "[vdso]" {
+		t.Errorf("vDSO internals: got %q, %v", name, ok)
+	}
 }
 
 func TestReport(t *testing.T) {
@@ -159,5 +167,20 @@ func TestReport(t *testing.T) {
 	rows = p.report(r, targets, owners, counts, nil, o, time.Unix(0, 0))
 	if len(rows[0].Containers[0].Processes) != 1 || len(rows[0].Containers[1].Processes) != 0 {
 		t.Errorf("processes filter: %+v", rows[0].Containers)
+	}
+}
+
+func TestVDSO(t *testing.T) {
+	e := vdso()
+	if e == nil {
+		t.Fatal("vDSO not read")
+	}
+	i := slices.IndexFunc(e.syms, func(s symbol) bool { return strings.HasSuffix(s.name, "_clock_gettime") })
+	if i < 0 {
+		t.Fatalf("no clock_gettime in %v", e.syms)
+	}
+	// The image is mapped from its start: the symbol's address is its offset in the mapping.
+	if name, ok := e.name(e.syms[i].addr - e.loads[0].Vaddr + e.loads[0].Off); !ok || name != e.syms[i].name {
+		t.Errorf("name at %s = %q, %v", e.syms[i].name, name, ok)
 	}
 }

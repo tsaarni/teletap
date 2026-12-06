@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var procRoot = "/proc"
@@ -91,6 +92,35 @@ func openELF(path string) (*elfFile, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readELF(f), nil
+}
+
+// vdso is the kernel's vDSO, the same in every process on the node: teletap reads its own. Nil if it
+// cannot be read.
+var vdso = sync.OnceValue(func() *elfFile {
+	f, err := os.Open("/proc/self/maps")
+	if err != nil {
+		return nil
+	}
+	maps := parseMaps(f)
+	f.Close()
+	i := slices.IndexFunc(maps, func(m mapping) bool { return m.path == "[vdso]" })
+	if i < 0 {
+		return nil
+	}
+	mem, err := os.Open("/proc/self/mem")
+	if err != nil {
+		return nil
+	}
+	defer mem.Close()
+	ef, err := elf.NewFile(io.NewSectionReader(mem, int64(maps[i].start), int64(maps[i].end-maps[i].start)))
+	if err != nil {
+		return nil
+	}
+	return readELF(ef)
+})
+
+func readELF(f *elf.File) *elfFile {
 	e := &elfFile{}
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_LOAD {
@@ -113,7 +143,7 @@ func openELF(path string) (*elfFile, error) {
 			}
 		}
 	}
-	return e, nil
+	return e
 }
 
 // name looks up a file offset as a virtual address of its PT_LOAD segment, in Go's table first.
@@ -244,6 +274,15 @@ func (r *resolver) file(p *process, m *mapping) *elfFile {
 func (r *resolver) userFrame(p *process, addr uint64, caller bool) (string, bool) {
 	at := lookupAt(addr, caller)
 	i := slices.IndexFunc(p.maps, func(m mapping) bool { return addr >= m.start && addr < m.end })
+	if i >= 0 && p.maps[i].path == "[vdso]" {
+		// One ELF image mapped from its start. Only its entry points have symbols.
+		if e := vdso(); e != nil {
+			if name, ok := e.name(lookupAt(addr-p.maps[i].start, caller)); ok {
+				return name, true
+			}
+		}
+		return "[vdso]", true
+	}
 	if i < 0 || p.maps[i].inode == "0" {
 		if name, ok := p.perfMap.lookup(at); ok {
 			return name, true

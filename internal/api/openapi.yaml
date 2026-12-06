@@ -424,7 +424,8 @@ paths:
         JIT's perf map (`/tmp/perf-<pid>.map` in the container, `<pid>` as seen
         there), read through `/proc/<pid>/root`. A JVM needs
         `-XX:+PreserveFramePointer` and a perf map agent; Node.js needs
-        `--perf-basic-prof`. A frame without a name is `<file>+0x<offset>`, such
+        `--perf-basic-prof`. Code in the vDSO (fast `clock_gettime`) is named
+        `[vdso]` where the vDSO has no symbol for it. A frame without a name is `<file>+0x<offset>`, such
         as `libc.so.6+0x4a210`, or its address when it is not in a file.
 
         Needs `features.profile`. See `GET /`.
