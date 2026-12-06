@@ -59,7 +59,10 @@ info:
     Errors are `{"error": "..."}` with one of these statuses:
 
     - 400: invalid request.
-    - 404: not found. For `/pcap`, the pod may be on another node.
+    - 404: not found. For `/pcap` and files, the pod may be on another node.
+    - 409: conflict with what is there, for files: a directory that is not
+      empty, a file where a directory is wanted or the other way round, or a
+      container that is not running.
     - 500: internal error.
     - 501: not available on this node (no Kubernetes API for `/services`, no
       profiling for `/profile`).
@@ -91,6 +94,21 @@ tags:
       when teletap stops.
   - name: tracing
     description: Needs a kernel with BTF and BPF support (5.17 or newer). See `GET /`.
+  - name: files
+    description: |
+      Files in a container, read and written from the node through
+      `/proc/<pid>/root` of the container's process. The container needs no
+      tools of its own (no shell or `tar`), so this works for distroless images.
+      Paths are resolved as in the container: its mounts (volumes, ConfigMaps,
+      Secrets) are seen, and symlinks and `..` stay inside it. Writes go to the
+      container's writable layer or to the volume mounted at the path. Owner IDs
+      are as seen in the container, mapped through its user namespace.
+
+      The files of a container are at `/pods/{namespace}/{pod}/containers/{container}/files`,
+      with the file in query parameter `path`: `GET` reads or describes it, `PUT`
+      writes a file, directory or symlink, `PATCH` moves it or changes its mode or
+      owner, and `DELETE` removes it. Each node serves only its own pods: find the
+      node with `GET /pods?pods=<selector>`.
 
 paths:
   /:
@@ -126,6 +144,12 @@ paths:
       tags: [node]
       summary: Pods on this node
       operationId: listPods
+      parameters:
+        - name: pods
+          in: query
+          description: Only these pods (selectors). Default all.
+          schema: { type: array, items: { type: string } }
+          explode: true
       responses:
         "200":
           description: Ready pod sandboxes on this node.
@@ -941,6 +965,188 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "501": { $ref: "#/components/responses/Error" }
 
+  /pods/{namespace}/{pod}/containers/{container}/files:
+    parameters:
+      - { name: namespace, in: path, required: true, schema: { type: string } }
+      - name: pod
+        in: path
+        required: true
+        description: Pod name. A pod on another node is a 404.
+        schema: { type: string }
+      - { name: container, in: path, required: true, schema: { type: string } }
+      - name: path
+        in: query
+        required: true
+        description: Absolute path in the container. `/` is the root directory.
+        schema: { type: string, pattern: "^/" }
+    get:
+      tags: [files]
+      summary: Read a file or directory
+      description: |
+        Returns a regular file as its content and a directory as a tar archive,
+        following symlinks at `path`. A FIFO, socket or device is a 400.
+        `Accept: application/octet-stream` asks for the content of a regular file
+        only, and `Accept: application/x-tar` for an archive also of a file.
+
+        With `Accept: application/json`, returns the file's description, and for a
+        directory its files in `entries`. With `follow=false`, a symlink at `path`
+        is described itself, with its `link_target`, also when it dangles.
+
+        An archive has the files of the directory, named relative to it, with
+        their modes, owners and modification times. Symlinks in it are not
+        followed. FIFOs, sockets and devices are left out, and hard links are
+        separate files. A file that grows while it is archived is cut at its size
+        when the archive reached it. An error after the archive started, such as a
+        file that shrinks, cuts the response.
+      operationId: getFile
+      parameters:
+        - name: follow
+          in: query
+          description: "`false` describes a symlink at `path` instead of its target. Only with `Accept: application/json`."
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: File content, archive or description.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/x-tar:
+              schema: { type: string, format: binary }
+            application/json:
+              schema: { $ref: "#/components/schemas/FileEntry" }
+              example:
+                name: nginx
+                type: directory
+                size_bytes: 4096
+                mode: "0755"
+                uid: 0
+                gid: 0
+                modified: "2026-12-06T10:00:00Z"
+                entries:
+                  - { name: nginx.conf, type: file, size_bytes: 2048, mode: "0644", uid: 0, gid: 0, modified: "2026-12-06T10:00:00Z" }
+                  - { name: mime.types, type: symlink, size_bytes: 21, mode: "0777", uid: 0, gid: 0, modified: "2026-12-06T10:00:00Z", link_target: /usr/share/mime.types }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/FileNotFound" }
+        "409": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [files]
+      summary: Write a file, directory or symlink
+      description: |
+        Creates or replaces what is at `path`, by `type`:
+
+        - `file`: the body is the content. An existing file is replaced in place,
+          so a file mounted on its own (a `subPath` volume) can be written too.
+          Symlinks at `path` are followed.
+        - `directory`: an empty body creates the directory, like `mkdir -p`. An
+          existing directory is not an error. With `Content-Type:
+          application/x-tar` the archive is extracted into it. Its files keep the
+          archive's modes and modification times, and all get `uid` and `gid`,
+          default root, also those that replace a file. The archive's owners are
+          left out. Its entries can be files, directories, symlinks and hard links,
+          and cannot reach outside the directory, also not through symlinks.
+        - `symlink`: points to `target`, replacing a file or symlink there. The
+          target is not checked.
+
+        Missing directories on the way are created with mode 0755 and the owner.
+        What is created gets `mode`, default 0644 for a file and 0755 for a
+        directory, and the owner `uid` and `gid`, default root. What exists keeps
+        its mode and owner unless they are given. With an archive, `mode` is for
+        the directory at `path`. An owner ID that the container's user namespace
+        does not map is a 400, and so is a read-only filesystem, such as a
+        ConfigMap volume or `readOnlyRootFilesystem`.
+      operationId: putFile
+      parameters:
+        - name: type
+          in: query
+          description: Default `directory` with a tar archive, `symlink` with `target`, otherwise `file`.
+          schema: { type: string, enum: [file, directory, symlink] }
+        - name: target
+          in: query
+          description: The path a symlink points to, as stored. Required for a symlink, and only for one.
+          schema: { type: string }
+        - name: mode
+          in: query
+          description: Permissions in octal, such as `0600`. Not for a symlink.
+          schema: { type: string, pattern: "^[0-7]{1,4}$" }
+        - { $ref: "#/components/parameters/uid" }
+        - { $ref: "#/components/parameters/gid" }
+      requestBody:
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+          application/x-tar:
+            schema: { type: string, format: binary }
+      responses:
+        "200": { $ref: "#/components/responses/FileEntry" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/FileNotFound" }
+        "409": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [files]
+      summary: Move a file or change its mode or owner
+      description: |
+        Changes what the body gives, without following a symlink at `path`.
+
+        - `path` moves the file, like `rename(2)`: a file or empty directory there
+          is replaced, and missing directories are created. Both must be on the
+          same filesystem: a move between volumes, or of a directory from the image
+          in the container's root filesystem, is a 400. The response describes the
+          file at the new path.
+        - `mode`, `uid` and `gid` are set like `chmod` and `chown`, after a move.
+          The two are not atomic: if setting them fails, the file stays moved. A
+          mode for a symlink, or an owner ID that the container's user namespace
+          does not map, is a 400.
+
+        With `recursive=true`, mode and owner change on everything below a
+        directory too, except the mode of symlinks. It is a 400 without `mode`,
+        `uid` or `gid`.
+      operationId: patchFile
+      parameters:
+        - name: recursive
+          in: query
+          schema: { type: boolean, default: false }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                mode: { type: string, pattern: "^[0-7]{1,4}$", description: Permissions in octal. }
+                uid: { type: integer, minimum: 0, description: Owner user ID, as seen in the container. }
+                gid: { type: integer, minimum: 0, description: Owner group ID, as seen in the container. }
+                path: { type: string, pattern: "^/", description: Absolute path to move the file to. }
+            example: { path: /etc/app/config.yaml, mode: "0640", uid: 1000 }
+      responses:
+        "200": { $ref: "#/components/responses/FileEntry" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/FileNotFound" }
+        "409": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [files]
+      summary: Remove a file or directory
+      description: |
+        Removes a file, symlink or empty directory. A symlink is removed, not
+        followed. A directory that is not empty is a 409 unless `recursive=true`,
+        which removes everything below it, also in volumes mounted below it.
+        Removing `/` is a 400.
+      operationId: deleteFile
+      parameters:
+        - name: recursive
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: What was removed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FileEntry" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/FileNotFound" }
+        "409": { $ref: "#/components/responses/Error" }
+
 components:
   parameters:
     pods:
@@ -997,6 +1203,16 @@ components:
       in: query
       description: The window is the last this many seconds. Not with `from` or `to`.
       schema: { type: number, exclusiveMinimum: 0 }
+    uid:
+      name: uid
+      in: query
+      description: Owner user ID, as seen in the container.
+      schema: { type: integer, minimum: 0 }
+    gid:
+      name: gid
+      in: query
+      description: Owner group ID, as seen in the container.
+      schema: { type: integer, minimum: 0 }
     recordingName:
       name: name
       in: path
@@ -1006,6 +1222,16 @@ components:
   responses:
     Error:
       description: Error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    FileEntry:
+      description: The file after the change, at its new path after a move.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/FileEntry" }
+    FileNotFound:
+      description: No such file, or no such pod or container on this node. The pod may be on another node.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -1110,6 +1336,23 @@ components:
         pid: { type: integer, description: Main process, in the node's PID namespace. Left out when not running. }
         cgroup: { type: string, examples: ["/kubepods.slice/kubepods-burstable.slice/.../cri-containerd-<id>.scope"] }
         started: { type: string, format: date-time, description: Last start. Left out when not running. }
+
+    FileEntry:
+      type: object
+      required: [name, type, size_bytes, mode, uid, gid, modified]
+      properties:
+        name: { type: string, description: "Base name, `/` for the root directory." }
+        type: { type: string, enum: [file, directory, symlink, fifo, socket, char_device, block_device, unknown] }
+        size_bytes: { type: integer, minimum: 0 }
+        mode: { type: string, description: Permissions in octal, with setuid, setgid and sticky bits, examples: ["0644"] }
+        uid: { type: integer, minimum: 0, description: As seen in the container. 65534 if its user namespace does not map the owner. }
+        gid: { type: integer, minimum: 0, description: As seen in the container. 65534 if its user namespace does not map the group. }
+        modified: { type: string, format: date-time }
+        link_target: { type: string, description: Target of a symlink, as stored. }
+        entries:
+          type: array
+          description: "For a directory read with `Accept: application/json`, its files sorted by name. Symlinks are not followed."
+          items: { $ref: "#/components/schemas/FileEntry" }
 
     Service:
       type: object
