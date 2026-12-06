@@ -1,6 +1,6 @@
 ---
 name: teletap
-description: "Observe Kubernetes pods to find out why they misbehave: connections, resource use, CPU profiles, events, packet captures. Inject faults into network, DNS, CPU, memory, disk and syscalls to test how applications handle failures. Uses teletap."
+description: "Observe Kubernetes pods to find out why they misbehave: connections, resource use, CPU profiles, events, packet captures, files in containers without a shell. Inject faults into network, DNS, CPU, memory, disk and syscalls to test how applications handle failures. Uses teletap."
 ---
 
 # teletap
@@ -20,6 +20,7 @@ This file covers the session, selectors, the fault API and inspection. Read the 
 | [references/profiles.md](references/profiles.md) | CPU profiles |
 | [references/events.md](references/events.md) | `events()`: TCP, drop, container, process, syscall and threshold events |
 | [references/pcap.md](references/pcap.md) | packet captures, TLS keys, reading them with tshark (also read events.md) |
+| [references/files.md](references/files.md) | listing, reading, writing, copying, moving and removing files in containers, also those without a shell |
 
 ## Start a session
 
@@ -110,4 +111,4 @@ tt.conntrack("shop/app=web", flush=True)             # delete: next packets load
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/profile`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration_s`, `frequency_hz`, `top`, each repeatable. All responses are JSON. Each daemon serves its OpenAPI spec at `GET /openapi.yaml`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/profile`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`, `/pods/{namespace}/{pod}/containers/{container}/files?path=`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration_s`, `frequency_hz`, `top`, each repeatable. Responses are JSON except the streams of `/events` and `/pcap` and file content. Each daemon serves its OpenAPI spec at `GET /openapi.yaml`.

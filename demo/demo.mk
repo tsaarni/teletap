@@ -16,4 +16,4 @@ demo:
 
 # Runs the demo scripts, each checking what it shows. Stops at the first that fails.
 demo-test:
-	for s in network cgroup capture; do python3 demo/$$s.py || exit 1; done
+	for s in network cgroup files capture; do python3 demo/$$s.py || exit 1; done

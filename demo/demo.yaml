@@ -47,6 +47,8 @@ spec:
           value: /certs/tls.key
         - name: SSLKEYLOGFILE
           value: /tmp/tls-keys.log
+        - name: SERVE # files that demo/files.py copies in with teletap
+          value: /static/=/tmp/static
         volumeMounts:
         - name: certs
           mountPath: /certs

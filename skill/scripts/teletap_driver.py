@@ -3,10 +3,13 @@ from __future__ import annotations
 import concurrent.futures as _futures
 import contextlib as _contextlib
 import inspect as _inspect
+import io as _io
 import json as _json
+import os as _os
 import socket as _socket
 import struct as _struct
 import subprocess as _subprocess
+import tarfile as _tarfile
 import threading as _threading
 import time as _time
 import urllib.error as _urlerror
@@ -142,6 +145,11 @@ STATS_COLUMNS: tuple[Column, ...] = (
     ("RETRANS", lambda r: _get(r, "network", "retransmits")),
     ("DROPS", lambda r: _drops(_get(r, "network", "drops") or {})),
     ("NODE", "node"),
+)  # fmt: skip
+FILE_COLUMNS: tuple[Column, ...] = (
+    ("MODE", "mode"), ("UID", "uid"), ("GID", "gid"), ("SIZE", "size_bytes"),
+    ("MODIFIED", "modified"), ("TYPE", "type"),
+    ("NAME", lambda r: r["name"] + (f" -> {r['link_target']}" if r.get("link_target") else "")),
 )  # fmt: skip
 
 
@@ -588,14 +596,18 @@ class Node:
         return f"<Node {self.name} {self.url}>"
 
     def open(self, method: str, path: str, body: Any = None, params: Any = None,
-             timeout: float | None = 30) -> Any:  # fmt: skip
+             timeout: float | None = 30, headers: dict | None = None) -> Any:  # fmt: skip
         url = self.url + path
         if params:
             url += "?" + _urlparse.urlencode([(k, v) for k, v in params if v is not None])
-        data = _json.dumps(body).encode() if body is not None else None
+        data, ctype = body, "application/octet-stream"
+        if body is not None and not isinstance(body, bytes):
+            data, ctype = _json.dumps(body).encode(), "application/json"
         req = _urlrequest.Request(url, data=data, method=method)
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
         try:
             return _urlrequest.urlopen(req, timeout=timeout)
         except _urlerror.HTTPError as e:
@@ -963,6 +975,146 @@ class Teletap:
         names = self.ip_names() if resolve else {}
         return Events(self.nodes, params, names)
 
+    def _pod_file(self, pod: str, container: str | None) -> tuple[Node, str]:
+        """The node of the one pod that pod selects, and the URL path of its container's files."""
+        found = [(n, p) for n, ps in self._each("GET", "/pods", params=_params(pods=pod))
+                 for p in ps]  # fmt: skip
+        if not found:
+            raise TeletapError(f"no pod matching {pod!r} on any node", 404)
+        if len(found) > 1:
+            names = [f"{p['namespace']}/{p['name']}" for _, p in found]
+            raise TeletapError(f"{pod!r} matches {len(found)} pods: {names}")
+        node, p = found[0]
+        names = [c["name"] for c in p["containers"]]
+        if container is None:
+            if len(names) != 1:
+                raise TeletapError(f"{pod!r} has several containers, give one: {names}")
+            container = names[0]
+        q = _urlparse.quote
+        return node, f"/pods/{q(p['namespace'])}/{q(p['name'])}/containers/{q(container)}/files"
+
+    def _file(self, method: str, pod: str, path: str, container: str | None, body: Any = None,
+              headers: dict | None = None, **params: Any) -> Any:  # fmt: skip
+        if not path.startswith("/"):
+            raise TeletapError(f"path {path!r}: want an absolute path")
+        node, url = self._pod_file(pod, container)
+        q = _params(path=path, **params)
+        return node.open(method, url, body, q, timeout=300, headers=headers)
+
+    def _file_row(self, method: str, pod: str, path: str, container: str | None,
+                  body: Any = None, headers: dict | None = None,
+                  **params: Any) -> Table:  # fmt: skip
+        with self._file(method, pod, path, container, body, headers, **params) as resp:
+            return Table([_json.load(resp)], FILE_COLUMNS)
+
+    def files(self, pod: str, path: str = "/", *, container: str | None = None,
+              follow: bool = True) -> Table:  # fmt: skip
+        """Lists directory path in a container of one pod, or describes the file at path.
+
+        Works in containers without a shell or ls. container is needed if the pod has several.
+        follow=False describes a symlink at path itself."""
+        accept = {"Accept": "application/json"}
+        follow_param = None if follow else "false"
+        with self._file("GET", pod, path, container, headers=accept, follow=follow_param) as resp:
+            e = _json.load(resp)
+        return Table(e.get("entries", [e]), FILE_COLUMNS)
+
+    def read_file(self, pod: str, path: str, *, container: str | None = None) -> bytes:
+        """Returns the content of regular file path in a container of one pod."""
+        accept = {"Accept": "application/octet-stream"}
+        with self._file("GET", pod, path, container, headers=accept) as resp:
+            return resp.read()
+
+    def write_file(self, pod: str, path: str, data: bytes | str, *, container: str | None = None,
+                   mode: int | None = None, uid: int | None = None,
+                   gid: int | None = None) -> Table:  # fmt: skip
+        """Writes data to file path in a container of one pod, creating missing directories.
+
+        A new file gets mode (default 0o644) and owner uid:gid (default root); an existing file
+        keeps its own unless they are given."""
+        if isinstance(data, str):
+            data = data.encode()
+        return self._file_row("PUT", pod, path, container, data, type="file",
+                              **_file_attrs(mode, uid, gid))  # fmt: skip
+
+    def mkdir(self, pod: str, path: str, *, container: str | None = None, mode: int | None = None,
+              uid: int | None = None, gid: int | None = None) -> Table:  # fmt: skip
+        """Creates directory path with its parents, like mkdir -p. An existing one is fine."""
+        return self._file_row("PUT", pod, path, container, type="directory",
+                              **_file_attrs(mode, uid, gid))  # fmt: skip
+
+    def symlink(self, pod: str, path: str, target: str, *, container: str | None = None,
+                uid: int | None = None, gid: int | None = None) -> Table:  # fmt: skip
+        """Creates symlink path pointing to target, replacing a file or symlink there."""
+        return self._file_row("PUT", pod, path, container, target=target,
+                              **_file_attrs(None, uid, gid))  # fmt: skip
+
+    def chmod(self, pod: str, path: str, mode: int, *, container: str | None = None,
+              recursive: bool = False) -> Table:  # fmt: skip
+        """Sets the mode of path, such as 0o640. A symlink at path is not followed."""
+        return self._patch(pod, path, container, recursive, {"mode": f"{mode:04o}"})
+
+    def chown(self, pod: str, path: str, uid: int | None = None, gid: int | None = None, *,
+              container: str | None = None, recursive: bool = False) -> Table:  # fmt: skip
+        """Sets the owner of path, IDs as seen in the container. A symlink is not followed."""
+        body = {k: v for k, v in (("uid", uid), ("gid", gid)) if v is not None}
+        return self._patch(pod, path, container, recursive, body)
+
+    def _patch(self, pod: str, path: str, container: str | None, recursive: bool,
+               body: dict) -> Table:  # fmt: skip
+        return self._file_row("PATCH", pod, path, container, body,
+                              recursive="true" if recursive else None)  # fmt: skip
+
+    def move(self, pod: str, path: str, to: str, *, container: str | None = None) -> Table:
+        """Renames path to to in a container, like mv on one filesystem."""
+        return self._patch(pod, path, container, False, {"path": to})
+
+    def remove(self, pod: str, path: str, *, container: str | None = None,
+               recursive: bool = False) -> Table:  # fmt: skip
+        """Removes a file, symlink or empty directory; with recursive, a directory tree.
+
+        Returns what was removed."""
+        return self._file_row("DELETE", pod, path, container,
+                              recursive="true" if recursive else None)  # fmt: skip
+
+    def copy_from(self, pod: str, path: str, dest: str, *, container: str | None = None) -> str:
+        """Copies file or directory path from a container of one pod to local path dest.
+
+        A file goes to dest, or into dest if it is a directory. The entries of a directory go into
+        directory dest, which is created. Returns the local path written."""
+        with self._file("GET", pod, path, container) as resp:
+            if resp.headers.get("Content-Type") == "application/x-tar":
+                _os.makedirs(dest, exist_ok=True)
+                with _tarfile.open(fileobj=resp, mode="r|") as tar:
+                    tar.extractall(dest, filter="tar")
+                return dest
+            if _os.path.isdir(dest):
+                dest = _os.path.join(dest, _os.path.basename(path.rstrip("/")))
+            with open(dest, "wb") as f:
+                while chunk := resp.read1(1 << 16):
+                    f.write(chunk)
+            return dest
+
+    def copy_to(self, pod: str, src: str, path: str, *, container: str | None = None,
+                mode: int | None = None, uid: int | None = None,
+                gid: int | None = None) -> Table:  # fmt: skip
+        """Copies local file or directory src to path in a container of one pod.
+
+        A file is written as in write_file. The entries of a directory go into directory path,
+        with their local modes and owner uid:gid (default root); mode is then for path itself."""
+        if not _os.path.isdir(src):
+            with open(src, "rb") as f:
+                data = f.read()
+            return self.write_file(pod, path, data, container=container, mode=mode, uid=uid,
+                                   gid=gid)  # fmt: skip
+        buf = _io.BytesIO()
+        with _tarfile.open(fileobj=buf, mode="w", format=_tarfile.PAX_FORMAT) as tar:
+            for name in sorted(_os.listdir(src)):
+                tar.add(_os.path.join(src, name), arcname=name)
+        tar_type = {"Content-Type": "application/x-tar"}
+        return self._file_row("PUT", pod, path, container, buf.getvalue(), tar_type,
+                              **_file_attrs(mode, uid, gid))  # fmt: skip
+
     def pcap(self, pod: str, path: str, peers: Any = None, ports: Any = None,
              proto: str | None = None, duration_s: float = 60, count: int | None = None,
              format: str = "pcapng", snaplen: int | None = None,
@@ -987,6 +1139,10 @@ def _wait_port(node: Node, timeout: float = 15) -> None:
 def _feature(info: dict, name: str) -> str:
     f = info["features"]
     return "yes" if f.get(name) else f"no: {f.get(name + '_error', '')}"
+
+
+def _file_attrs(mode: int | None, uid: int | None, gid: int | None) -> dict[str, Any]:
+    return {"mode": None if mode is None else f"{mode:04o}", "uid": uid, "gid": gid}
 
 
 def _params(**kw: Any) -> list[tuple[str, Any]]:

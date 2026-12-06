@@ -4,13 +4,13 @@ teletap lets an AI agent look inside Kubernetes pods and break them on purpose. 
 
 teletap has two separate uses.
 
-**Observe.** Find out what pods do and why they misbehave. teletap lists connections and the processes that own them. It reports CPU, memory, I/O and network stats per container and process, and profiles CPU use. It streams TCP events, kernel packet drops with the reason, container exits and OOM kills, and started programs. It captures packets for Wireshark, with TLS keys to decrypt them. Ask for example: "Why do the web pods get connection resets from the API?"
+**Observe.** Find out what pods do and why they misbehave. teletap lists connections and the processes that own them. It reports CPU, memory, I/O and network stats per container and process, and profiles CPU use. It streams TCP events, kernel packet drops with the reason, container exits and OOM kills, and started programs. It captures packets for Wireshark, with TLS keys to decrypt them. It lists, copies and changes files in containers, also those without a shell or `tar`. Ask for example: "Why do the web pods get connection resets from the API?"
 
 **Inject faults.** Test how applications handle failures. teletap adds latency and packet loss, refuses or resets connections, and fails DNS lookups. It freezes containers, limits their CPU, memory and disk I/O, and makes system calls fail or hang. Injected faults follow pods through restarts and rollouts until they are removed. Ask for example: "Add 300 ms latency from the web pods to the API and show how request times change."
 
 teletap runs as a privileged DaemonSet. It uses eBPF, netem, nftables, cgroups and ptrace.
 
-teletap has no authentication and is reached with `kubectl port-forward` (the driver does this). Whoever can port-forward to it can inject faults, capture traffic, and see file sizes on the node, outside the containers. Use it only in test clusters.
+teletap has no authentication and is reached with `kubectl port-forward` (the driver does this). Whoever can port-forward to it can inject faults, capture traffic, read and write any file in the containers, and see file sizes on the node, outside the containers. Use it only in test clusters.
 
 ## Install
 
@@ -30,6 +30,6 @@ teletap has a REST API on each node ([API reference](https://editor.swagger.io/?
 make cluster deploy demo
 ```
 
-This creates a kind cluster with teletap and a small demo application. The scripts in [demo/](demo/) show the features step by step: run `python3 demo/network.py`, `demo/cgroup.py` or `demo/capture.py`.
+This creates a kind cluster with teletap and a small demo application. The scripts in [demo/](demo/) show the features step by step: run `python3 demo/network.py`, `demo/cgroup.py`, `demo/files.py` or `demo/capture.py`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development.

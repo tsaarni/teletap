@@ -1,4 +1,4 @@
-// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack, stats, recordings and trace events.
+// Package api is the HTTP interface of the agent: pods, faults, captures, sockets, conntrack, stats, recordings, trace events and container files.
 package api
 
 import (
@@ -85,6 +85,11 @@ func (s *Server) routes() map[string]http.HandlerFunc {
 		"DELETE /recordings/{name}":      s.deleteRecording,
 		"GET /recordings/{name}/samples": s.listSamples,
 		"GET /recordings/{name}/summary": s.getSummary,
+
+		"GET " + filesPath:    s.getFile,
+		"PUT " + filesPath:    s.putFile,
+		"PATCH " + filesPath:  s.patchFile,
+		"DELETE " + filesPath: s.deleteFile,
 	}
 }
 
@@ -140,6 +145,17 @@ func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 500, err)
 		return
+	}
+	if sel := r.URL.Query()["pods"]; len(sel) > 0 {
+		sels, err := pods.ParseSelectors(sel)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if ps, err = s.Pods.Local(r.Context(), sels, ps); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
 	}
 	writeJSON(w, 200, ps)
 }
