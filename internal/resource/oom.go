@@ -15,8 +15,9 @@ type OOMWatcher struct {
 	fd     int
 	onKill func(pod, container string)
 
-	mu      sync.Mutex
-	byWD    map[int32]*oomWatch
+	mu   sync.Mutex
+	byWD map[int32]*oomWatch
+	// byID keeps an entry for a container that exited while NRI was disconnected: Remove never comes for it.
 	byID    map[string]*oomWatch
 	parents map[string]*oomParent
 }
@@ -31,8 +32,8 @@ type oomWatch struct {
 	reported       uint64
 }
 
-// oomParent is the pod's cgroup. Its memory.events also counts the kills in its containers, and stays when
-// a container's cgroup is removed before its kills are read.
+// oomParent is the pod's cgroup: its memory.events counts its containers' kills, also of a removed
+// container cgroup. Two containers killed within milliseconds can have one kill counted twice.
 type oomParent struct {
 	dir   string
 	kills uint64 // at the first Add, plus those reported since

@@ -138,6 +138,8 @@ A cgroup fault writes cgroup v2 files of the pods' running containers, and of co
 | `memory_max_bytes=` | `memory.max` | Hard limit: the OOM killer runs above it. Below the current usage it kills at once. |
 | `io_max=dict(...)` | `io.max` | `read_bytes_per_s`, `write_bytes_per_s`, `read_operations_per_s`, `write_operations_per_s`, on every disk of the node, or with `mountpoints=` on the disks of those paths in the container. |
 
+teletap restores the original values when the fault goes or teletap stops, but not after a crash: then the container stays frozen or limited until it restarts (`kubectl delete pod`), or until you write the file back on the node.
+
 ```python
 tt.set("hang",  "demo/app=client", freeze=True, ttl_s=10)                  # 10 s pause
 tt.set("slow",  "demo/echo", containers="echo", cpu_max_cores=0.1)         # CPU starved, see cpu.throttled_pct

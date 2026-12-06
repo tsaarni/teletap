@@ -39,9 +39,11 @@ info:
     | `10.0.0.5`, `10.0.0.0/16` | Addresses (peers only) |
 
     A selector matching no pods on this node is not an error: they may run on
-    another node. Pods with `host_network` are skipped by network faults, kill
-    and network inspection, and included in stats, profiles, recordings,
-    `cgroup` and `syscall` faults.
+    another node. A bare name (`demo/echo`) that is neither a Service nor a Pod
+    yet is a 400: use a label selector for pods that are still to come. Pods
+    with `host_network` are skipped by network faults, kill and network
+    inspection, and included in stats, profiles, recordings, `cgroup` and
+    `syscall` faults.
 
     ## Names and units
 
@@ -77,7 +79,9 @@ tags:
       Kubernetes selector watches (with a 2-second safety-net resync), so faults
       are installed before new pod containers launch and follow restarts,
       rollouts, label edits, and IP changes. They are removed when teletap stops,
-      and `cgroup` faults then restore the values they changed.
+      and `cgroup` faults then restore the values they changed. If teletap
+      crashes instead, the changed cgroup values stay as they are (a frozen
+      container stays frozen) until the container restarts.
   - name: inspection
   - name: recordings
     description: |
@@ -381,7 +385,10 @@ paths:
           explode: true
         - name: files
           in: query
-          description: Add the sizes of files matching these patterns in the container (`*`, `**`).
+          description: |
+            Add the sizes of files matching these patterns in the container (`*`,
+            `**`). An absolute symlink in the container is followed on the node,
+            not in the container.
           schema: { type: array, items: { type: string } }
           explode: true
         - $ref: "#/components/parameters/fields"
@@ -567,7 +574,8 @@ paths:
       summary: Samples of a recording
       description: |
         The samples in time order, each in the form of `GET /stats` with
-        `window_s` the time since the previous sample.
+        `window_s` the time since the previous sample. `pods` matches pods that
+        are gone only by name (`namespace/name`), not by labels.
       operationId: listSamples
       parameters:
         - $ref: "#/components/parameters/from"
@@ -598,7 +606,9 @@ paths:
         `{min, avg, max, p95, last}` and each cumulative field its change over the
         window, `{delta}`. Rows are per pod and container so that results from
         several nodes can be merged; processes are matched by pid, threads by
-        tid. Without `from`, `to` or `last_s`, the whole recording.
+        tid. Without `from`, `to` or `last_s`, the whole recording. `pods`
+        matches pods that are gone only by name (`namespace/name`), not by
+        labels.
       operationId: getSummary
       parameters:
         - $ref: "#/components/parameters/from"
@@ -1330,8 +1340,9 @@ components:
       type: object
       description: |
         Change the cgroup v2 settings of the containers. teletap restores the
-        values it found when the fault is removed or teletap stops. Applies to
-        containers that start later too.
+        values it found when the fault is removed or teletap stops, but not after
+        a crash: the values are kept only in its memory. Applies to containers
+        that start later too.
       minProperties: 1
       properties:
         freeze:
@@ -1374,8 +1385,8 @@ components:
               description: |
                 Paths in the container whose disks to limit. An overlay mount, such
                 as the container's root, is on the disk of its upperdir. A path
-                without a disk (tmpfs, NFS) is an error. Default every disk of the
-                node (not loop, ram or zram devices).
+                without a block device (tmpfs, NFS, btrfs) is an error. Default
+                every disk of the node (not loop, ram or zram devices).
             read_bytes_per_s: { type: integer, minimum: 1 }
             write_bytes_per_s: { type: integer, minimum: 1 }
             read_operations_per_s: { type: integer, minimum: 1 }

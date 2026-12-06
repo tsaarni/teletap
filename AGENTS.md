@@ -11,11 +11,15 @@ Prefer clean design over compatibility: break the API freely. Keep no aliases, d
 - Build and test only with make: `make build`, `make test`, `make lint`, `make fmt`, `make bpf`.
 - After a change, run `make lint-diff`. Fix its errors. Lines marked `hint:` may be false positives: judge each and change the code only where it makes it better.
 - On macOS: the code is Linux-only, so use `GOOS=linux` for `go build`/`go vet`.
+- Give every new feature a step in one of `demo/network.py`, `cgroup.py` or `capture.py`, with a `check()` of its result. `demo/common.py` holds only helpers unrelated to teletap. If a driver call is clumsy, improve the driver, not a demo helper.
 
 ## Try changes in the kind cluster
 
 - Use the Python driver (`skill/SKILL.md`), in a [pysess](https://github.com/tsaarni/pysess) session or with `PYTHONPATH=skill/scripts python3`.
 - When working on pcaps, check captures with `python3 demo/capture.py`. After a change, `make demo-test` runs all the demo scripts.
+
+## Demo scripts
+
 
 ## Writing
 

@@ -25,6 +25,8 @@ from teletap_driver import Teletap
 # Grows a string by 1 MiB every 0.1 s until the OOM killer stops it.
 RAMP = 'BEGIN { while (1) { s = s sprintf("%1048576s", ""); system("sleep 0.1") } }'
 
+# awk briefly holds two copies of its string, so the OOM kill comes at about 50% of the
+# limit as sampled.
 MEM_THRESHOLD = dict(name="mem", metric="memory.limit_utilization_pct", above=30)
 EXPECTED = ("fault.active", "fault.installed", "fault.removed", "threshold.crossed",
             "container.oom_kill", "container.exit", "container.start", "process.exec",

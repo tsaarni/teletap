@@ -121,7 +121,8 @@ func (s *Sampler) Round(targets []Target, network map[string]NetworkStats) []Pod
 	return rows
 }
 
-// cumulative are the stats fields that only grow, by the last two elements of their JSON path.
+// cumulative are the stats fields that only grow, by the last two elements of their JSON path. A field
+// missing here is summarized as a gauge, and thresholds accept it.
 var cumulative = map[string]bool{
 	"cpu.time_s": true, "cpu.user_s": true, "cpu.system_s": true, "cpu.throttled_s": true,
 	"cpu.wait_s": true, "cpu.migrations": true,

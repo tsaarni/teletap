@@ -20,7 +20,7 @@ teletap can:
 
 You choose pods and peers by Service name, by labels or by IP address. teletap tracks local pods through NRI (Node Resource Interface) and watches Services and remote pods through the Kubernetes API. An injected fault stays on a pod when the pod restarts or moves, and is installed before new pod containers launch.
 
-teletap listens on localhost by default and does not implement authentication.
+teletap listens on localhost by default and does not implement authentication. It is meant for test clusters: for example, `GET /stats` with `files` or `mountpoints` follows an absolute symlink in a container on the node, so it can report sizes of the node's files.
 
 ## Install
 
