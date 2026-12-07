@@ -8,7 +8,7 @@ ev = tt.events("shop/app=web", event_names=["tcp.connect", "tcp.retransmit", "sk
 ev.wait(event_name="tcp.connect", timeout=10)  # until a matching event arrives
 ev                                   # <Events running: 7 {'skb.drop:QDISC_DROP': 3, 'tcp.retransmit': 2, ...}>
 ev.where(event_name="skb.drop")      # rows: the fields below, as in captures, and node, destination_name
-ev.stop()
+ev.stop()                           # or with tt.events(...) as ev: stopped at the end of the block
 tt.events("shop/app=web", containers="web", event_names=["container.exit", "container.oom_kill"])
 tt.events("shop/app=web", event_names=["process.exec", "process.exit"])   # programs run and how they ended
 tt.events("shop/app=web", event_names="syscall.error", syscalls=["connect", "openat"])  # opt-in, see below
@@ -37,4 +37,4 @@ For socket events the source is the pod's end. A socket that has not bound a por
 
 A node that cannot send an event named in `event_names` (no tracing, or no process events: see `tt.info()`) refuses the stream with 501; its reason is in `ev.errors` and the other nodes stream.
 
-`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.
+`syscall.error` traces the end of every syscall on the node while a stream asks for it. Narrow it with `syscalls` (names of the node's architecture: arm64 has `openat`, no `open`; on x86_64 musl and busybox call `open`) and `errnos` (`ENOENT`, `ECONNREFUSED`, ...). Without `errnos`, all but `EAGAIN`, `EINTR`, `EINPROGRESS` and `ERESTART*`, except errors of syscall faults. `futex` failing with `ETIMEDOUT` (timed waits of Go, Java and C++ runtimes, many a second) only when `futex` or `ETIMEDOUT` is listed. Errors not returned by a syscall are not seen: a non-blocking `connect` returns `EINPROGRESS` and a refusal shows only in `getsockopt`.

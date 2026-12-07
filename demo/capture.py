@@ -8,6 +8,7 @@ SSLKEYLOGFILE, so Wireshark decrypts it. During it:
   restarts, and the process events show awk's start and its end by SIGKILL,
 - half of its connections are reset after 1750 bytes, from 5 s to 10 s.
 The events in the file are printed with tshark and the teletap Wireshark plugin.
+A second, 5 s capture of java-client has the TLS keys that a Java agent writes to SSLKEYLOGFILE.
 """
 
 import argparse
@@ -15,12 +16,11 @@ import collections
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 
-from common import CONTEXT, ROOT, check, done, start_in, step, wait_ready
-from teletap_driver import Teletap
+from common import CONTEXT, check, done, start_in, step, wait_ready
+from teletap_driver import Capture, Teletap
 
 # Grows a string by 1 MiB every 0.1 s until the OOM killer stops it.
 RAMP = 'BEGIN { while (1) { s = s sprintf("%1048576s", ""); system("sleep 0.1") } }'
@@ -67,7 +67,18 @@ def main() -> int:
         ok = not cap.errors and cap.bytes > 0
         check("capture written without errors", ok, cap.errors or path)
 
-    events = capture_events(path)
+        step("capture java-client 5 s, with the TLS keys of its Java agent")
+        java_path = os.path.splitext(path)[0] + "-java.pcapng"
+        # A capture left running, as after an exception: the next capture to its file stops it.
+        left = tt.pcap("demo/app=java-client", java_path, duration_s=0)
+        with tt.pcap("demo/app=java-client", java_path, duration_s=5, tls_keys=True) as java:
+            check("a new capture to the same file stops the running one", not left.running)
+            java.wait(30)
+        print(java)
+        ok = not java.errors and java.bytes > 0
+        check("java-client capture written without errors", ok, java.errors or java_path)
+
+    events = capture_events(cap)
     if events is not None:
         found = collections.Counter(name for name, _ in events)
         print("events:", dict(found.most_common()))
@@ -85,44 +96,47 @@ def main() -> int:
         killed = [m for n, m in events if n == "process.exit" and m.startswith("process exit awk ")]
         check("capture has awk killed by SIGKILL", any(m.endswith("by SIGKILL") for m in killed))
 
-        summary = tshark_fields(
-            path, 'teletap.event_name == "capture.stop"', "teletap.stop_summary"
-        )
-        keys = next((line for line in summary if line.startswith("tls keys: ")), "")
-        print(" ", keys)
-        m = re.match(r"tls keys: (\d+) handshakes seen, (\d+) with keys \((\d+) from Go", keys)
-        seen, with_keys, from_go = map(int, m.groups()) if m else (0, 0, 0)
-        check("every handshake has keys from Go", seen > 0 and with_keys == seen == from_go, keys)
-        requests = tshark_fields(path, "http2.headers.method", "http2.headers.method")
+        seen, with_keys, sources = tls_keys(cap)
+        check("every handshake has keys from Go", seen > 0 and with_keys == seen == sources["Go"])
+        requests = tshark_fields(cap, "http2.headers.method", "http2.headers.method")
         check("capture decrypts tls-client's HTTP/2 requests", len(requests) > 0)
+
+        seen, with_keys, sources = tls_keys(java)
+        ok = seen > 0 and with_keys == seen == sources["SSLKEYLOGFILE"]
+        check("every java-client handshake has keys from SSLKEYLOGFILE", ok)
+        requests = tshark_fields(java, "http2.headers.method", "http2.headers.method")
+        check("capture decrypts java-client's HTTP/2 requests", len(requests) > 0)
     return done()
 
 
-def tshark(path: str) -> list[str]:
-    """A tshark command reading path, with the teletap Wireshark plugin."""
-    cmd = [shutil.which("tshark"), "-r", path]
-    plugins = subprocess.run([cmd[0], "-G", "plugins"], capture_output=True, text=True).stdout
-    if "teletap.lua" not in plugins:
-        cmd += ["-X", "lua_script:" + os.path.join(ROOT, "skill", "wireshark", "teletap.lua")]
-    return cmd
-
-
-def tshark_fields(path: str, display_filter: str, field: str) -> list[str]:
+def tshark_fields(cap: Capture, display_filter: str, field: str) -> list[str]:
     """The values of a field in the packets matching a display filter."""
-    cmd = tshark(path) + ["-Y", display_filter, "-T", "fields", "-e", field]
-    cmd += ["-E", "occurrence=a", "-E", "aggregator=|"]
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    out = cap.tshark("-Y", display_filter, "-T", "fields", "-e", field,
+                     "-E", "occurrence=a", "-E", "aggregator=|")  # fmt: skip
     return [v for line in out.splitlines() for v in line.split("|") if v]
 
 
-def capture_events(path: str) -> list[tuple[str, str]] | None:
+def tls_keys(cap: Capture) -> tuple[int, int, dict[str, int]]:
+    """The handshakes seen and with keys in a capture's stop summary, and the keys per source."""
+    summary = tshark_fields(cap, 'teletap.event_name == "capture.stop"', "teletap.stop_summary")
+    line = next((x for x in summary if x.startswith("tls keys: ")), "")
+    print(" ", line)
+    m = re.match(r"tls keys: (\d+) handshakes seen, (\d+) with keys \((.*)\)", line)
+    if not m:
+        return 0, 0, collections.Counter()
+    sources = collections.Counter(
+        {src: int(n) for n, src in re.findall(r"(\d+) from (\w+)", m.group(3))}
+    )
+    return int(m.group(1)), int(m.group(2)), sources
+
+
+def capture_events(cap: Capture) -> list[tuple[str, str]] | None:
     """The events in the capture, read with tshark and the teletap Wireshark plugin, or None."""
     if not shutil.which("tshark"):
         print("no tshark: open the file in Wireshark with skill/wireshark/teletap.lua")
         return None
-    cmd = tshark(path) + ["-Y", "teletap.event_name", "-T", "fields"]
-    cmd += ["-e", "teletap.event_name", "-e", "teletap.message"]
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    out = cap.tshark("-Y", "teletap.event_name", "-T", "fields",
+                     "-e", "teletap.event_name", "-e", "teletap.message")  # fmt: skip
     return [tuple(line.split("\t", 1)) for line in out.splitlines() if "\t" in line]
 
 

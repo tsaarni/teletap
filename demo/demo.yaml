@@ -6,9 +6,12 @@
 #   hog        a sidecar of tls-client that idles under a memory limit, with an
 #              emptyDir at /data; the demo scripts run memory, CPU and disk
 #              load in it.
+#   java-client -> Service echo:443 (HTTPS with HTTP/2, a new connection per
+#                 request)
 # echoserver writes its TLS session keys to $SSLKEYLOGFILE; the file grows
 # without limit: demo only. tls-client has none: teletap takes the keys of Go
-# programs from crypto/tls itself. The server certificate is the Secret
+# programs from crypto/tls itself. java-client's keys come from a Java agent
+# through SSLKEYLOGFILE. The server certificate is the Secret
 # echo-cert, created by make demo.
 apiVersion: v1
 kind: Namespace
@@ -142,3 +145,31 @@ spec:
       volumes:
       - name: data
         emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: java-client
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: java-client
+  template:
+    metadata:
+      labels:
+        app: java-client
+    spec:
+      containers:
+      - name: java-client
+        image: teletap-demo-java-client:latest
+        imagePullPolicy: Never
+        args: ["https://echo/"]
+        env:
+        # JSSE writes no key log: the agent writes it, and SSLKEYLOGFILE
+        # (the same path) tells teletap where to read it.
+        - name: JAVA_TOOL_OPTIONS
+          value: -javaagent:/opt/extract-tls-secrets.jar=/tmp/tls-keys.log
+        - name: SSLKEYLOGFILE
+          value: /tmp/tls-keys.log

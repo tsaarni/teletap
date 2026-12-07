@@ -15,7 +15,7 @@ tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only
 - `cpu.usage_cores` and `throttled_pct` are over the window; `pressure.*_pct` is the share of the window in which some (`_some_`) or all (`_full_`) tasks waited for CPU, memory or I/O.
 - `memory.working_set_bytes` (usage less inactive page cache) is what the limit and eviction compare to; `limit_utilization_pct` is it against `memory.max`. `oom_kills` counts processes killed in the container, which may keep running.
 - `network` is the pod's TCP event totals since teletap started (connects, retransmits, resets, drops by reason), from tracing; left out without it and for `host_network` pods. Stats include `host_network` pods.
-- `processes` and `threads` match `comm` (15 characters) with `*` patterns. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
+- `processes` and `threads` match the command (`comm`, 15 characters) with `*` patterns. Rows of `r["processes"]` have `pid`, `command`, and nested `cpu` (`time_s`, `usage_cores`), `memory` (`usage_bytes`, `virtual_bytes`), `thread_count`, `file_descriptor_count`. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
 - With `mountpoints` (paths in the container, or `"*"` for every directory mount on a disk), rows have the filesystems with their `device`, and the table adds a FILESYSTEMS column: `path=device use%`, `-` for no disk.
 
 ## Recordings: stats over time

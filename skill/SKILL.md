@@ -40,7 +40,7 @@ EOF
 - One `Teletap` is all nodes: each node's daemon acts only on its own pods, and the driver calls every node in parallel. Faults and kills go to all nodes, so they apply wherever the selected pods run (also after they move). Results are merged: rows carry `node`, faults their status per node.
 - `Teletap(context, nodes=[...])` limits to some nodes; `urls=[...]` talks to daemons directly.
 - Nodes are found as the running pods with label `app=teletap` in namespace `teletap`, port 9050. For a customized deployment: `Teletap(context, namespace="tools", selector="app.kubernetes.io/name=teletap", port=9051)`.
-- The port-forwards reconnect by themselves after a redeploy, and stop when the session ends. `tt.close()` stops them now.
+- The port-forwards reconnect by themselves after a redeploy, and stop when the session ends. `tt.close()` stops them now, with the event streams and captures of `tt`.
 - A pysess session exits after an hour without use: start it again with the same commands. Faults and recordings stay on the nodes.
 - Tables (`pods`, `stats`, `sockets`, `conntrack`, `kill`, events, packets) print aligned as the last expression of a step, and are lists of dicts for code: `t.where(state="ESTABLISHED")`, `t[0]["tcp"]`.
 - Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected); tables print them as `ip:port`.

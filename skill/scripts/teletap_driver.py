@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import concurrent.futures as _futures
 import contextlib as _contextlib
+import functools as _functools
 import inspect as _inspect
 import io as _io
 import json as _json
 import os as _os
+import shutil as _shutil
 import socket as _socket
 import struct as _struct
 import subprocess as _subprocess
+import sys as _sys
 import tarfile as _tarfile
 import threading as _threading
 import time as _time
@@ -17,7 +20,7 @@ import urllib.parse as _urlparse
 import urllib.request as _urlrequest
 from collections import Counter as _Counter
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, TypeVar
 
 NETEM_KEYS = (
     "delay_ms", "jitter_ms", "loss_pct", "loss_burst", "duplicate_pct",
@@ -403,7 +406,10 @@ class Fault(dict):
 
     def __exit__(self, *exc: Any) -> None:
         if self._tt:
-            self._tt.delete(self["name"])
+            # Kept so that counters() still answers after the with block.
+            final = self._tt.delete(self["name"])
+            self.clear()
+            self.update(final)
 
 
 class Recording(dict):
@@ -645,15 +651,27 @@ class Teletap:
         self.context, self.only, self.urls, self.namespace = context, nodes, urls, namespace
         self.selector, self.port = selector, port
         self.nodes: list[Node] = []
+        self._streams: list[_Stream] = []
         self._connect()
 
     def __repr__(self) -> str:
         return f"<Teletap {self.context or '(current context)'}: {[n.name for n in self.nodes]}>"
 
     def close(self) -> None:
+        """Stops the running event streams and captures of this Teletap, and the port-forwards."""
+        for s in self._streams:
+            s._stop()
+        self._streams = []
+        self._close_nodes()
+
+    def _close_nodes(self) -> None:
         for n in self.nodes:
             n.close()
         self.nodes = []
+
+    def _track(self, stream: _S) -> _S:
+        self._streams = [s for s in self._streams if s.running] + [stream]
+        return stream
 
     def __enter__(self) -> Teletap:
         return self
@@ -666,7 +684,7 @@ class Teletap:
                 "-n", self.namespace]  # fmt: skip
 
     def _connect(self) -> None:
-        self.close()
+        self._close_nodes()
         if self.urls:
             self.nodes = [Node(u, u) for u in self.urls]
             return
@@ -973,7 +991,7 @@ class Teletap:
                          event_names=event_names, syscalls=syscalls, errnos=errnos,
                          duration_s=duration_s)  # fmt: skip
         names = self.ip_names() if resolve else {}
-        return Events(self.nodes, params, names)
+        return self._track(Events(self.nodes, params, names))
 
     def _pod_file(self, pod: str, container: str | None) -> tuple[Node, str]:
         """The node of the one pod that pod selects, and the URL path of its container's files."""
@@ -1122,7 +1140,14 @@ class Teletap:
         params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration_s=duration_s,
                          count=count, format=format, snaplen=snaplen,
                          tls_keys="true" if tls_keys else None)  # fmt: skip
-        return Capture(self.nodes, pod, path, params)
+        # Two writers would interleave their blocks in one file.
+        real = _os.path.realpath(path)
+        old = _captures.get(real)
+        if old is not None and old.running:
+            print(f"teletap_driver: stopping {old!r}", file=_sys.stderr)
+            old.stop()
+        cap = _captures[real] = self._track(Capture(self.nodes, pod, path, params))
+        return cap
 
 
 def _wait_port(node: Node, timeout: float = 15) -> None:
@@ -1155,6 +1180,9 @@ def _as_list(v: Any) -> list:
     return list(v) if isinstance(v, (list, tuple)) else [v]
 
 
+_S = TypeVar("_S", bound="_Stream")
+
+
 class _Stream:
     def __init__(self) -> None:
         self._lock = _threading.Lock()
@@ -1174,6 +1202,15 @@ class _Stream:
         except Exception as e:  # noqa: BLE001
             if not self._stopped:
                 self.errors.append(str(e))
+
+    def stop(self) -> Any:
+        raise NotImplementedError
+
+    def __enter__(self: _S) -> _S:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
 
     def _keep(self, resp: Any) -> Any:
         with self._lock:
@@ -1306,11 +1343,40 @@ class Capture(_Stream):
         self._stop()
         return self
 
+    def tshark(self, *args: str) -> str:
+        """Runs tshark on the file with args and returns its output, with the teletap plugin loaded
+        and Community ID on, so that communityid.hash joins packets with teletap.community_id.
+
+        Raises TeletapError when tshark is missing or fails."""
+        tshark = _shutil.which("tshark")
+        if tshark is None:
+            raise TeletapError("tshark not found")
+        cmd = [tshark, "-r", self.path, "--enable-protocol", "communityid"]
+        if not _tshark_has_plugin(tshark):
+            cmd += ["-X", "lua_script:" + _PLUGIN]
+        out = _subprocess.run([*cmd, *args], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise TeletapError(f"tshark: {out.stderr.strip()}")
+        return out.stdout
+
     def __repr__(self) -> str:
         state = "running" if self.running else "done"
         err = f" errors={self.errors}" if self.errors else ""
         where = f"{self.pod} on {self.node or '?'} -> {self.path}"
         return f"<Capture {where}: {state}, {self.bytes} bytes{err}>"
+
+
+_PLUGIN = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "wireshark",
+                       "teletap.lua")  # fmt: skip
+# The running or last capture to each file, by real path.
+_captures: dict[str, Capture] = {}
+
+
+@_functools.cache
+def _tshark_has_plugin(tshark: str) -> bool:
+    # Loading the plugin with -X when Wireshark has it installed fails with a duplicate.
+    out = _subprocess.run([tshark, "-G", "plugins"], capture_output=True, text=True).stdout
+    return "teletap.lua" in out
 
 
 def _whole_blocks(buf: bytes, pcapng: bool | None, start: bool) -> int:

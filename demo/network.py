@@ -66,10 +66,11 @@ def main() -> int:
             check("fault redirected connections", redirected > 0, redirected)
 
         step("close fin: close client's connections to echo cleanly, again and again")
-        with tt.set("demo-fin", "demo/app=client", "demo/echo", close="fin"):
+        with tt.set("demo-fin", "demo/app=client", "demo/echo", close="fin") as f:
             time.sleep(3)
-            closed = tt.get("demo-fin").counters()["connections"]
-            check("fault closed connections", closed > 0, closed)
+        # The fault keeps its final counters after the with block deletes it.
+        closed = f.counters()["connections"]
+        check("fault closed connections", closed > 0, closed)
 
         step("TCP events of client during the demo")
         events.stop()

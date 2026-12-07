@@ -8,16 +8,26 @@ tt.pcap("shop/app=web", "/tmp/h.pcapng", snaplen=128)                 # headers 
 tt.pcap("shop/app=web", "/tmp/x.pcap", format="pcap")                 # legacy pcap: packets only
 tt.pcap("shop/app=web", "/tmp/t.pcapng", tls_keys=True)               # with TLS keys: tshark decrypts, treat the file as secret
 cap.wait(); cap.stop()
+with tt.pcap("shop/app=web", "/tmp/x.pcapng", duration_s=0) as cap:   # stopped at the end of the block, also on an exception
+    ...
+cap.tshark("-Y", "teletap.event_name", "-T", "fields", "-e", "teletap.message")  # tshark's output, with the plugin
+# A timeline per connection: owner and DNAT comments, teletap events and decrypted requests, joined by Community ID
+cap.tshark("-Y", "frame.comment or teletap or http2.headers", "-T", "fields",
+           "-E", "occurrence=a", "-e", "frame.time_relative", "-e", "communityid.hash", "-e", "teletap.community_id",
+           "-e", "frame.comment", "-e", "teletap.message", "-e", "http2.headers.method", "-e", "http2.headers.path",
+           "-e", "http2.headers.status")
 ```
 
-Read captures with tshark and the Wireshark plugin `wireshark/teletap.lua` in the skill's directory. If `tshark -G plugins` does not list it, add `-X lua_script:<skill-dir>/wireshark/teletap.lua` (both at once fail with a duplicate registration). The driver writes whole blocks only, so a running capture can be read.
+- A new capture to the file of a running capture stops the running one, as two would mix their blocks. `tt.close()` stops the captures and event streams of `tt`.
+- Read captures with `cap.tshark(*args)`: it reads the file, turns on Community ID (`communityid.hash`) and adds the Wireshark plugin `wireshark/teletap.lua` in the skill's directory when `tshark -G plugins` does not list it (both at once fail with a duplicate registration). Without the plugin, tshark rejects `teletap.*` fields. In Wireshark, copy the plugin to its plugins folder. The driver writes whole blocks only, so a running capture can be read.
 
 The pcapng file holds:
 
 - Packets of the pod's eth0. Egress is captured after netem, so packets an egress fault drops never show; ingress faults act on the host veth, before eth0. Names of pod and Service IPs (`tshark -N n`).
 - Comments on the first packet of each TCP/UDP flow: `Service DNAT: api.shop.svc:80 -> api-x.shop.pod 10.244.1.7:8080` (often on the SYN-ACK: kube-proxy's NAT entry comes after the SYN), `SNAT: peer sees source ip:port`, `socket owner: curl pid 123 (container web)`.
 - Events as systemd journal entries between the packets: the pod's TCP events, container and process events, threshold events of recordings (see [events.md](events.md)), the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
-- TLS keys (`tls_keys=True`) for handshakes in the capture: from Go programs (Go 1.18+, stripped binaries too) with no setup, taken from `crypto/tls` by a uprobe set when the capture starts or the process starts; from other programs through the `SSLKEYLOGFILE` (absolute path) of the process owning the socket. The `tls keys:` line of the stop summary counts the handshakes with keys per source and says why the others have none; Go binaries that could not be probed are listed with the reason.
+- TLS keys (`tls_keys=True`) for handshakes in the capture: from Go programs (Go 1.18+, stripped binaries too) with no setup, taken from `crypto/tls` by a uprobe set when the capture starts or the process starts; from other programs through the `SSLKEYLOGFILE` (absolute path) of the process owning the socket. Java (JSSE) writes no key log: start the JVM with the agent [extract-tls-secrets](https://github.com/neykov/extract-tls-secrets) (tested with 4.0.0), `-javaagent:/path/extract-tls-secrets-4.0.0.jar=/tmp/keys.log`, and set `SSLKEYLOGFILE=/tmp/keys.log` to the same path for teletap; with the agent attached to a running JVM there is no `SSLKEYLOGFILE`. The `tls keys:` line of the stop summary counts the handshakes with keys per source and says why the others have none; Go binaries that could not be probed are listed with the reason.
+- tshark and Wireshark automatically decrypt TLS on any port with the keys in the file.
 
 Plugin fields are `teletap.` and the journal field name in lower case without `TELETAP_`. A field without a value is left out.
 
