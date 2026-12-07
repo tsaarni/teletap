@@ -6,7 +6,7 @@ A syscall fault fails, delays or holds syscalls of the processes in the pods' co
 
 | Key | Effect |
 |---|---|
-| `syscalls=` | Syscall names of the node's architecture (arm64 has `openat`, no `open`). Required. |
+| `syscalls=` | Syscall names of the node's architecture (arm64 has `openat`, no `open`; on x86_64 musl and busybox call `open`). Required. |
 | `errno=` | The call does not run and returns this error, such as `"EIO"`, `"ENOSPC"`, `"ECONNREFUSED"`. |
 | `delay_ms=` | Hold the thread this long before the call runs. With `errno` too: delay, then fail. |
 | `hold=True` | Hold the thread before the call until the fault is removed, disabled or expires, then run the call. Not with `errno` or `delay_ms`. |

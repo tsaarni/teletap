@@ -36,10 +36,14 @@ def main() -> int:
         device = row.get("filesystems", [{}])[0].get("device")
         check("/data is on a disk", device is not None, device)
 
+        # musl opens files with open on x86_64 and with openat on arm64, which has no open.
+        arch = run_in("tls-client", "hog", "uname", "-m").stdout.strip()
+        opens = ["open", "openat"] if arch == "x86_64" else ["openat"]
+
         step("trace a command in hog: its exec, exit and failed syscalls")
         names = ["process.exec", "process.exit", "syscall.error"]
         events = tt.events(
-            "demo/app=tls-client", containers="hog", event_names=names, syscalls="openat"
+            "demo/app=tls-client", containers="hog", event_names=names, syscalls=opens
         )
         run_in("tls-client", "hog", "cat", "/no/such/file")
         exits = events.wait(event_name="process.exit", command="cat")
@@ -52,17 +56,17 @@ def main() -> int:
             any(e.get("args") == ["cat", "/no/such/file"] for e in execs),
         )
         check("cat exits with code 1", any(e.get("exit_code") == 1 for e in exits))
-        check("cat's openat fails with ENOENT", any(e.get("errno") == "ENOENT" for e in failed))
+        check("cat's open fails with ENOENT", any(e.get("errno") == "ENOENT" for e in failed))
 
         # teletap finds the processes of a container every 2 s: sh sleeps first, so that it is
         # traced before it runs a command, and its commands are traced from their start.
         step("fail opening files in hog's /data with EIO")
         run_in("tls-client", "hog", "sh", "-c", "echo hi > /data/f")
         events = tt.events(
-            "demo/app=tls-client", containers="hog", event_names="syscall.error", syscalls="openat"
+            "demo/app=tls-client", containers="hog", event_names="syscall.error", syscalls=opens
         )
         with tt.set("demo-eio", "demo/app=tls-client", containers="hog",
-                    syscall=dict(syscalls="openat", paths="/data/**", errno="EIO")):  # fmt: skip
+                    syscall=dict(syscalls=opens, paths="/data/**", errno="EIO")):  # fmt: skip
             out = run_in("tls-client", "hog", "sh", "-c", "sleep 3; cat /data/f")
             traced = tt.get("demo-eio").syscalls()
         events.stop()
@@ -71,7 +75,7 @@ def main() -> int:
         print(events.items)
         check("cat fails with an I/O error", out.returncode != 0 and "I/O error" in out.stderr)
         injected = events.where(event_name="syscall.error", command="cat", fault_name="demo-eio")
-        check("the failed openat is an event of the fault", len(injected) > 0)
+        check("the failed open is an event of the fault", len(injected) > 0)
         check("the fault counts it", sum(r["failed"] for r in traced) > 0)
 
         step("delay fsync of hog's /data by 500 ms")
