@@ -37,7 +37,8 @@ func TestSpecValidate(t *testing.T) {
 		{"redirect to service", nil, Action{Redirect: "demo/echo-broken"}, ""},
 		{"redirect to service port", &PacketMatch{ConnectionsPct: 5}, Action{Redirect: "demo/echo:8080"}, ""},
 		{"redirect to address", nil, Action{Redirect: "10.0.0.5:9999"}, ""},
-		{"redirect to labels", nil, Action{Redirect: "demo/app=x"}, "not labels"},
+		{"redirect to labels", nil, Action{Redirect: "demo/app=x"}, "want a Service, a Pod or an address"},
+		{"redirect to namespace", nil, Action{Redirect: "demo"}, "want a Service, a Pod or an address"},
 		{"redirect bad port", nil, Action{Redirect: "demo/echo:http"}, "invalid port"},
 		{"redirect after bytes", &PacketMatch{AfterBytes: 5}, Action{Redirect: "demo/echo"}, "only connections_pct"},
 	}

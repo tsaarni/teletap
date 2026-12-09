@@ -773,14 +773,12 @@ class Teletap:
     def info(self) -> Table:
         return Table((r for _, r in self._each("GET", "/")), INFO_COLUMNS)
 
-    def pods(self, namespace: str | None = None) -> Table:
-        rows = self._rows("GET", "/pods")
-        rows = [p for p in rows if namespace is None or p["namespace"] == namespace]
+    def pods(self, pods: Any = None) -> Table:
+        rows = self._rows("GET", "/pods", params=_params(pods=pods))
         return Table(sorted(rows, key=lambda p: (p["namespace"], p["name"])), POD_COLUMNS)
 
-    def services(self, namespace: str | None = None) -> Table:
-        params = _params(namespace=namespace) if namespace is not None else None
-        rows = self._one("GET", "/services", params=params)
+    def services(self, services: Any = None) -> Table:
+        rows = self._one("GET", "/services", params=_params(services=services))
         return Table(rows, SERVICE_COLUMNS)
 
     def ip_names(self) -> dict[str, str]:

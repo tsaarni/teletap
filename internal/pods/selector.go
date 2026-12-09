@@ -10,18 +10,27 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-// Selector picks pods, or addresses when Net is set. It is written as an IP, a CIDR, namespace/name, or namespace/key=value,... The namespace defaults to "default".
+// Selector picks pods, or addresses when Net is set. Exactly one of Name, Labels and Net is set.
 type Selector struct {
-	Raw       string
+	Raw string
+	// Namespace is empty for all namespaces (*/labels) and for addresses.
 	Namespace string
-	Name      string
-	Labels    map[string]string
-	Net       *net.IPNet
+	// Name is a Service, or a Pod if no Service has the name.
+	Name string
+	// Labels is labels.Everything() for a whole namespace.
+	Labels labels.Selector
+	Net    *net.IPNet
 }
 
-// ParseSelector parses one selector string.
+const selectorForms = "want namespace, namespace/name, namespace/labels, */labels, IP or CIDR"
+
+// ParseSelector parses a namespace (all its pods), namespace/name (a Service, else a Pod),
+// namespace/labels or */labels, an IP or a CIDR. "shop/canary" is a name, not a label key.
 func ParseSelector(s string) (Selector, error) {
 	sel := Selector{Raw: s}
 	if ip := net.ParseIP(s); ip != nil {
@@ -33,24 +42,35 @@ func ParseSelector(s string) (Selector, error) {
 		sel.Net = n
 		return sel, nil
 	}
-	sel.Namespace, sel.Name = "default", s
-	if ns, rest, ok := strings.Cut(s, "/"); ok {
-		sel.Namespace, sel.Name = ns, rest
+	invalid := func(why string) (Selector, error) {
+		return sel, fmt.Errorf("invalid selector %q: %s; %s", s, why, selectorForms)
 	}
-	if sel.Namespace == "" || sel.Name == "" {
-		return sel, fmt.Errorf("invalid selector %q: want namespace/name or namespace/key=value", s)
-	}
-	if strings.Contains(sel.Name, "=") {
-		sel.Labels = map[string]string{}
-		for kv := range strings.SplitSeq(sel.Name, ",") {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok || k == "" {
-				return sel, fmt.Errorf("invalid label selector in %q", s)
-			}
-			sel.Labels[k] = v
+	ns, rest, hasRest := strings.Cut(s, "/")
+	if ns != "*" {
+		if len(validation.IsDNS1123Label(ns)) > 0 {
+			return invalid(fmt.Sprintf("%q is not a namespace", ns))
 		}
-		sel.Name = ""
+		sel.Namespace = ns
 	}
+	isName := len(validation.IsDNS1123Subdomain(rest)) == 0
+	switch {
+	case ns == "*" && (!hasRest || isName):
+		return invalid("* needs labels")
+	case !hasRest:
+		sel.Labels = labels.Everything()
+		return sel, nil
+	case isName:
+		sel.Name = rest
+		return sel, nil
+	}
+	l, err := labels.Parse(rest)
+	if err != nil {
+		return invalid(err.Error())
+	}
+	if l.Empty() {
+		return invalid("empty label selector")
+	}
+	sel.Labels = l
 	return sel, nil
 }
 
@@ -67,28 +87,26 @@ func ParseSelectors(ss []string) ([]Selector, error) {
 	return out, nil
 }
 
-func (sel Selector) labelString() string {
-	var parts []string
-	for k, v := range sel.Labels {
-		parts = append(parts, k+"="+v)
-	}
-	sort.Strings(parts)
-	return strings.Join(parts, ",")
+// matches reports whether a label selector selects an object with these labels in namespace ns.
+func (sel Selector) matches(ns string, lbls map[string]string) bool {
+	return (sel.Namespace == "" || ns == sel.Namespace) && sel.Labels.Matches(labels.Set(lbls))
 }
 
-func (sel Selector) matchesLabels(p *Pod) bool {
-	if p.Namespace != sel.Namespace {
-		return false
+// checkNamespace returns an error if the selector names a namespace that does not exist.
+func (r *Resolver) checkNamespace(ctx context.Context, sel Selector) error {
+	if r.kube == nil || sel.Namespace == "" {
+		return nil
 	}
-	for k, v := range sel.Labels {
-		if p.Labels[k] != v {
-			return false
-		}
+	err := r.kube.namespace(ctx, sel.Namespace)
+	if errors.Is(err, errNotFound) {
+		return fmt.Errorf("%s: no such namespace %s", sel.Raw, sel.Namespace)
 	}
-	return true
+	return err
 }
 
-// Local returns the pods from the list that the selectors select, sorted by name. A Service name selects its backing pods. Address selectors are ignored.
+// Local returns the pods from the list that the selectors select, sorted by name. A Service name
+// selects its backing pods. Address selectors are ignored. A namespace that does not exist, or a
+// name that is neither a Service nor a Pod, is an error.
 func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*Pod, error) {
 	set := map[*Pod]bool{}
 	for _, sel := range sels {
@@ -96,9 +114,15 @@ func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*
 		case sel.Net != nil:
 			continue
 		case sel.Labels != nil:
+			found := false
 			for _, p := range pods {
-				if sel.matchesLabels(p) {
-					set[p] = true
+				if sel.matches(p.Namespace, p.Labels) {
+					set[p], found = true, true
+				}
+			}
+			if !found {
+				if err := r.checkNamespace(ctx, sel); err != nil {
+					return nil, err
 				}
 			}
 		default:
@@ -114,9 +138,9 @@ func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*
 			svc, err := r.kube.service(ctx, sel.Namespace, sel.Name)
 			if err == nil {
 				if len(svc.Selector) > 0 {
-					bySvc := Selector{Namespace: sel.Namespace, Labels: svc.Selector}
+					bySvc := Selector{Namespace: sel.Namespace, Labels: labels.SelectorFromSet(svc.Selector)}
 					for _, p := range pods {
-						if bySvc.matchesLabels(p) {
+						if bySvc.matches(p.Namespace, p.Labels) {
 							set[p] = true
 						}
 					}
@@ -267,9 +291,14 @@ func (r *Resolver) Peers(ctx context.Context, sels []Selector, ports []uint16) (
 			return Match{}, fmt.Errorf("%s: kube API unavailable, give peers as IPs", sel.Raw)
 		}
 		if sel.Labels != nil {
-			pods, err := r.kube.podsBySelector(ctx, sel.Namespace, sel.labelString())
+			pods, err := r.kube.podsBySelector(ctx, sel.Namespace, sel.Labels.String())
 			if err != nil {
 				return Match{}, err
+			}
+			if len(pods) == 0 {
+				if err := r.checkNamespace(ctx, sel); err != nil {
+					return Match{}, err
+				}
 			}
 			for _, p := range pods {
 				addIPs(p.ips())

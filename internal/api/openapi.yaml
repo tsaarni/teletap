@@ -29,18 +29,22 @@ info:
       Service, its port and targetPort are both matched.
 
     Each is a list of selectors. JSON bodies also take one selector as a
-    string. Repeat a query parameter for several selectors.
+    string. Repeat a query parameter for several selectors. The namespace is
+    always given:
 
     | Selector | Means |
     |---|---|
+    | `demo` | All pods in namespace `demo` |
     | `demo/echo` | Service `echo` in namespace `demo`: its pods, and as a peer its ClusterIPs and endpoints, so traffic matches before and after kube-proxy NAT. A Pod of that name if no Service has it. |
-    | `demo/app=client,tier=x` | Pods with these labels |
-    | `echo`, `app=client` | Same, in namespace `default` |
+    | `demo/app=client,tier!=x` | Pods in `demo` matching a Kubernetes label selector: `=`, `==`, `!=`, `in (a,b)`, `notin (a,b)`, `key`, `!key` |
+    | `*/app=client` | Pods in all namespaces matching a label selector |
     | `10.0.0.5`, `10.0.0.0/16` | Addresses (peers only) |
 
-    A selector matching no pods on this node is not an error: they may run on
-    another node. A bare name (`demo/echo`) that is neither a Service nor a Pod
-    yet is a 400: use a label selector for pods that are still to come. Pods
+    `demo/echo` is a name, not the label key `echo`. A selector matching no
+    pods on this node is not an error: they may run on another node. A
+    namespace that does not exist, or a name (`demo/echo`) that is neither a
+    Service nor a Pod yet, is a 400: use a label selector for pods that are
+    still to come. Pods
     with `host_network` are skipped by network faults, kill and network
     inspection, and included in stats, profiles, recordings, `cgroup` and
     `syscall` faults.
@@ -168,10 +172,13 @@ paths:
         port mappings. Identical on every node.
       operationId: listServices
       parameters:
-        - name: namespace
+        - name: services
           in: query
-          description: Filter to Services in this namespace.
-          schema: { type: string }
+          description: |
+            Only these Services (selectors): a namespace selects its Services,
+            a name one Service, labels match Service labels. Default all.
+          schema: { type: array, items: { type: string } }
+          explode: true
       responses:
         "200":
           description: Services.
@@ -1359,6 +1366,7 @@ components:
       properties:
         namespace: { type: string }
         name: { type: string }
+        labels: { type: object, additionalProperties: { type: string } }
         type: { type: string, examples: ["ClusterIP"] }
         cluster_ips: { type: array, items: { type: string } }
         endpoints: { type: array, items: { type: string } }

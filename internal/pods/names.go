@@ -100,7 +100,7 @@ func (r *Resolver) loadNames(ctx context.Context) (map[netip.Addr]string, error)
 	if err != nil {
 		return nil, err
 	}
-	svcs, err := r.Services(ctx, "")
+	svcs, err := r.Services(ctx, nil)
 	if err != nil {
 		return nil, err
 	}

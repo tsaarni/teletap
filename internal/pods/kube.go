@@ -77,9 +77,10 @@ type watchedSelector struct {
 	stopCh chan struct{}
 	synced []cache.InformerSynced
 
-	pods   cache.Store
-	svcs   cache.Store
-	slices cache.Store
+	pods       cache.Store
+	svcs       cache.Store
+	slices     cache.Store
+	namespaces cache.Store
 }
 
 func (w *watchedSelector) isSynced() bool {
@@ -99,7 +100,10 @@ func (k *KubeClient) SyncSelectors(ctx context.Context, sels []Selector) {
 			continue
 		}
 		if sel.Labels != nil {
-			want[watchKey{kind: "label", ns: sel.Namespace, key: sel.labelString()}] = true
+			want[watchKey{kind: "label", ns: sel.Namespace, key: sel.Labels.String()}] = true
+			if sel.Namespace != "" {
+				want[watchKey{kind: "namespace", key: sel.Namespace}] = true
+			}
 		} else if sel.Name != "" {
 			want[watchKey{kind: "name", ns: sel.Namespace, key: sel.Name}] = true
 		}
@@ -277,6 +281,10 @@ func (k *KubeClient) startWatch(key watchKey) *watchedSelector {
 		w.pods = start(coreREST, "pods", &corev1.Pod{}, func(o *metav1.ListOptions) {
 			o.FieldSelector = "metadata.name=" + key.key
 		}, podHandler)
+	case "namespace":
+		w.namespaces = start(coreREST, "namespaces", &corev1.Namespace{}, func(o *metav1.ListOptions) {
+			o.FieldSelector = "metadata.name=" + key.key
+		}, anyHandler)
 	}
 	return w
 }
@@ -329,6 +337,20 @@ func (k *KubeClient) pod(ctx context.Context, ns, name string) (*kubePod, error)
 		return nil, err
 	}
 	return &kubePod{name: p.Name, addr: podIPStrings(p)}, nil
+}
+
+func (k *KubeClient) namespace(ctx context.Context, name string) error {
+	if w := k.getWatch(watchKey{kind: "namespace", key: name}); w != nil {
+		if len(w.namespaces.List()) == 0 {
+			return errNotFound
+		}
+		return nil
+	}
+	_, err := k.cs.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return errNotFound
+	}
+	return err
 }
 
 func (k *KubeClient) podsBySelector(ctx context.Context, ns, selector string) ([]kubePod, error) {
@@ -442,12 +464,13 @@ func buildServiceInfo(svc *corev1.Service, slicesList []*discoveryv1.EndpointSli
 
 // Service is a Kubernetes Service with its ClusterIPs and endpoint addresses.
 type Service struct {
-	Namespace  string        `json:"namespace"`
-	Name       string        `json:"name"`
-	Type       string        `json:"type"`
-	ClusterIPs []string      `json:"cluster_ips"`
-	Endpoints  []string      `json:"endpoints"`
-	Ports      []ServicePort `json:"ports"`
+	Namespace  string            `json:"namespace"`
+	Name       string            `json:"name"`
+	Labels     map[string]string `json:"labels"`
+	Type       string            `json:"type"`
+	ClusterIPs []string          `json:"cluster_ips"`
+	Endpoints  []string          `json:"endpoints"`
+	Ports      []ServicePort     `json:"ports"`
 }
 
 // ServicePort is a Service port with the port that the endpoints listen on.
@@ -458,12 +481,12 @@ type ServicePort struct {
 	TargetPort uint16 `json:"target_port,omitempty"`
 }
 
-func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Service, error) {
-	svcList, err := k.cs.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{})
+func (k *KubeClient) listServices(ctx context.Context) ([]Service, error) {
+	svcList, err := k.cs.CoreV1().Services("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
-	sliceList, err := k.cs.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{})
+	sliceList, err := k.cs.DiscoveryV1().EndpointSlices("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -484,11 +507,13 @@ func (k *KubeClient) listServices(ctx context.Context, namespace string) ([]Serv
 		svc := Service{
 			Namespace:  item.Namespace,
 			Name:       item.Name,
+			Labels:     map[string]string{},
 			Type:       string(item.Spec.Type),
 			ClusterIPs: []string{},
 			Endpoints:  []string{},
 			Ports:      []ServicePort{},
 		}
+		maps.Copy(svc.Labels, item.Labels)
 		for _, ip := range item.Spec.ClusterIPs {
 			if ip != "" && ip != "None" {
 				svc.ClusterIPs = append(svc.ClusterIPs, ip)

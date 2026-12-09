@@ -10,7 +10,7 @@ func TestParseTarget(t *testing.T) {
 	}{
 		{"demo/echo", "demo/echo", 0, false},
 		{"demo/echo:8080", "demo/echo", 8080, false},
-		{"echo", "echo", 0, false},
+		{"echo", "", 0, true},
 		{"10.0.0.5", "10.0.0.5", 0, false},
 		{"10.0.0.5:80", "10.0.0.5", 80, false},
 		{"fd00::5", "fd00::5", 0, false},

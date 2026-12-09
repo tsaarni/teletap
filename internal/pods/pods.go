@@ -59,12 +59,47 @@ func NewResolver(node string, kube *KubeClient) *Resolver {
 
 func (r *Resolver) SetNRI(n *NRI) { r.nri = n }
 
-// Services lists Services in a namespace, or in all namespaces if it is empty. It returns ErrKubeUnavailable without a Kubernetes client.
-func (r *Resolver) Services(ctx context.Context, namespace string) ([]Service, error) {
+// Services lists the Services that the selectors select, all without selectors. A namespace selects
+// its Services, labels match Service labels. It returns ErrKubeUnavailable without a Kubernetes client.
+func (r *Resolver) Services(ctx context.Context, sels []Selector) ([]Service, error) {
 	if r.kube == nil {
 		return nil, ErrKubeUnavailable
 	}
-	return r.kube.listServices(ctx, namespace)
+	for _, sel := range sels {
+		if sel.Net != nil {
+			return nil, fmt.Errorf("services %q: must select Services, not addresses", sel.Raw)
+		}
+	}
+	all, err := r.kube.listServices(ctx)
+	if err != nil || len(sels) == 0 {
+		return all, err
+	}
+	out := []Service{}
+	matched := make([]bool, len(sels))
+	for _, s := range all {
+		hit := false
+		for i, sel := range sels {
+			if sel.Name == s.Name && sel.Namespace == s.Namespace ||
+				sel.Labels != nil && sel.matches(s.Namespace, s.Labels) {
+				matched[i], hit = true, true
+			}
+		}
+		if hit {
+			out = append(out, s)
+		}
+	}
+	for i, sel := range sels {
+		switch {
+		case matched[i]:
+		case sel.Name != "":
+			return nil, fmt.Errorf("%s: no such Service", sel.Raw)
+		default:
+			if err := r.checkNamespace(ctx, sel); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 // SyncSelectors starts Kubernetes watches for the selectors and stops the ones no longer needed.

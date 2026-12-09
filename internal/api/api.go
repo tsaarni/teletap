@@ -161,9 +161,14 @@ func (s *Server) listPods(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
-	svcs, err := s.Pods.Services(r.Context(), r.URL.Query().Get("namespace"))
+	sels, err := pods.ParseSelectors(r.URL.Query()["services"])
 	if err != nil {
-		code := 500
+		writeErr(w, 400, err)
+		return
+	}
+	svcs, err := s.Pods.Services(r.Context(), sels)
+	if err != nil {
+		code := 400
 		if errors.Is(err, pods.ErrKubeUnavailable) {
 			code = 501
 		}

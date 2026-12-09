@@ -10,7 +10,7 @@ import sys
 import time
 
 from common import CONTEXT, check, done, run_in, step, wait_ready
-from teletap_driver import Teletap
+from teletap_driver import Teletap, TeletapError
 
 
 def curl(url: str, *args: str):
@@ -21,6 +21,25 @@ def main() -> int:
     wait_ready()
     with Teletap(CONTEXT) as tt:
         events = tt.events("demo/app=client")
+
+        step("selectors: the same strings in every call, pods and Services too")
+        ns = tt.pods("demo")
+        print(ns)
+        check("a namespace selects all its pods", len(ns) >= 4)
+        apps = {p["labels"]["app"] for p in tt.pods("demo/app in (client,tls-client)")}
+        check("label selector in kubectl syntax", apps == {"client", "tls-client"}, apps)
+        dns = tt.pods("*/k8s-app=kube-dns")
+        check(
+            "*/labels selects in all namespaces", {p["namespace"] for p in dns} == {"kube-system"}
+        )
+        svcs = tt.services("demo/echo")
+        check("services takes selectors", [s["name"] for s in svcs] == ["echo"], svcs)
+        for bad, want in (("nosuch", "no such namespace"), ("app=client", "not a namespace")):
+            try:
+                tt.pods(bad)
+                check(f"{bad!r} is an error", False)
+            except TeletapError as e:
+                check(f"{bad!r} is an error", want in str(e), e)
 
         step("sockets of client to echo, with the owning process")
         socks = tt.sockets("demo/app=client", "demo/echo", states="ESTABLISHED")

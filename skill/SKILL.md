@@ -32,7 +32,7 @@ pysess exec tt -t 30 <<'EOF'
 api()                                   # the driver API, one line per call; details: help(name)
 tt = Teletap("<context>")               # kubectl context; port-forwards to every node's teletap
 tt.info()                               # nodes: version, kernel, which of tracing, socket owners, process events, profiling work and why not
-tt.pods("shop")
+tt.pods("shop")                         # selectors, as for every call: "shop/app=web", ["shop/api", "shop/app=db"]
 tt.services("shop")                     # ClusterIPs, endpoints, ports
 EOF
 ```
@@ -54,14 +54,20 @@ Every call selects traffic the same way, from the point of view of local pods:
 - `peers`: the other end; any peer if not given.
 - `ports`: a port on either end; any port if not given.
 
-The calls take `pods` and `peers` as their first two arguments. Each is one string or a list of selectors:
+`pods`, `peers` and the first argument of `tt.pods()` and `tt.services()` are one selector or a list of them. The namespace is always given:
 
 | Selector | Means |
 |---|---|
+| `shop` | All pods in namespace `shop` |
 | `shop/api` | Service `api` in `shop`: its pods; as a peer its ClusterIPs and endpoints, so traffic matches before and after kube-proxy NAT. A Pod of that name if no Service has it. |
-| `shop/app=web,tier=x` | Pods with these labels |
-| `api`, `app=web` | Same, in namespace `default` |
+| `shop/app=web,tier!=x` | Pods in `shop` matching a label selector, kubectl syntax: `=`, `==`, `!=`, `in (a,b)`, `notin (a,b)`, `key`, `!key` |
+| `*/app=web` | Pods in all namespaces matching a label selector |
 | `10.0.0.5`, `10.0.0.0/16` | Addresses (peers only) |
+
+- `shop/canary` is the Service or Pod `canary`, not the label key `canary`. Write a label selector with an operator, as `shop/canary=true`.
+- A namespace that does not exist, or a name that is neither a Service nor a Pod, is an error. A label selector matching no pods is not: the pods may come later.
+- In `tt.services()`, a namespace selects its Services, a name one Service, labels the Service labels.
+- `files`, `pcap` and the other calls taking `pod` take one selector that matches exactly one pod.
 
 For a Service, port and targetPort are both matched (`ports=80` also matches 8080).
 
@@ -111,4 +117,4 @@ tt.conntrack("shop/app=web", flush=True)             # delete: next packets load
 
 ## REST API
 
-The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/profile`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`, `/pods/{namespace}/{pod}/containers/{container}/files?path=`); query parameters `pods`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration_s`, `frequency_hz`, `top`, each repeatable. Responses are JSON except the streams of `/events` and `/pcap` and file content. Each daemon serves its OpenAPI spec at `GET /openapi.yaml`.
+The driver wraps each node's REST API (`GET /` info, `/pods`, `/faults[/{name}]`, `POST /kill`, `/stats`, `/profile`, `/recordings[/{name}[/samples|/summary]]`, `/sockets`, `/conntrack`, `/events`, `/pcap`, `/pods/{namespace}/{pod}/containers/{container}/files?path=`); query parameters `pods`, `services`, `containers`, `peers`, `ports`, `proto`, `states`, `event_names`, `duration_s`, `frequency_hz`, `top`, each repeatable. Responses are JSON except the streams of `/events` and `/pcap` and file content. Each daemon serves its OpenAPI spec at `GET /openapi.yaml`.

@@ -36,7 +36,7 @@ func ParseTarget(s string) (addr string, port uint16, err error) {
 		return "", 0, fmt.Errorf("redirect target: %w", err)
 	}
 	if sel.Labels != nil {
-		return "", 0, fmt.Errorf("redirect target %q: want a Service, a Pod or an address, not labels", s)
+		return "", 0, fmt.Errorf("redirect target %q: want a Service, a Pod or an address", s)
 	}
 	return addr, port, nil
 }
