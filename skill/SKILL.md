@@ -16,7 +16,7 @@ This file covers the session, selectors, the fault API and inspection. Read the 
 | [references/network-faults.md](references/network-faults.md) | delay, loss, rate, reject, DNS answers, redirect, closing or resetting connections, `kill`, match conditions (`tcp_flags`, `after_bytes`, `after_s`, `connections_pct`, `dns_names`) |
 | [references/cgroup-faults.md](references/cgroup-faults.md) | freezing containers, CPU, memory and disk I/O limits |
 | [references/syscall-faults.md](references/syscall-faults.md) | failing, delaying or holding syscalls |
-| [references/stats.md](references/stats.md) | `stats()`, recordings of stats over time, `compare`, thresholds |
+| [references/stats.md](references/stats.md) | `stats()`, recordings of stats over time, `ttd.compare`, thresholds |
 | [references/profiles.md](references/profiles.md) | CPU profiles |
 | [references/events.md](references/events.md) | `events()`: TCP, drop, container, process, syscall and threshold events |
 | [references/pcap.md](references/pcap.md) | packet captures, TLS keys, reading them with tshark (also read events.md) |
@@ -25,12 +25,12 @@ This file covers the session, selectors, the fault API and inspection. Read the 
 ## Start a session
 
 Run the driver in a [pysess](https://github.com/tsaarni/pysess) session. Stdlib only.
+The driver is imported as module `ttd`; use its names as `ttd.Name` (e.g. `ttd.Teletap`); `help(ttd.Name)` shows the details.
 
 ```bash
-pysess new -n tt -c 'pysess.import_file("<skill-dir>/scripts/teletap_driver.py")'
+pysess new -n tt -c 'pysess.import_file("<skill-dir>/scripts/teletap_driver.py", name="ttd")'
 pysess exec tt -t 30 <<'EOF'
-api()                                   # the driver API, one line per call; details: help(name)
-tt = Teletap("<context>")               # kubectl context; port-forwards to every node's teletap
+tt = ttd.Teletap("<context>")           # kubectl context; port-forwards to every node's teletap
 tt.info()                               # nodes: version, kernel, which of tracing, socket owners, process events, profiling work and why not
 tt.pods("shop")                         # selectors, as for every call: "shop/app=web", ["shop/api", "shop/app=db"]
 tt.services("shop")                     # ClusterIPs, endpoints, ports
@@ -38,8 +38,8 @@ EOF
 ```
 
 - One `Teletap` is all nodes: each node's daemon acts only on its own pods, and the driver calls every node in parallel. Faults and kills go to all nodes, so they apply wherever the selected pods run (also after they move). Results are merged: rows carry `node`, faults their status per node.
-- `Teletap(context, nodes=[...])` limits to some nodes; `urls=[...]` talks to daemons directly.
-- Nodes are found as the running pods with label `app=teletap` in namespace `teletap`, port 9050. For a customized deployment: `Teletap(context, namespace="tools", selector="app.kubernetes.io/name=teletap", port=9051)`.
+- `ttd.Teletap(context, nodes=[...])` limits to some nodes; `urls=[...]` talks to daemons directly.
+- Nodes are found as the running pods with label `app=teletap` in namespace `teletap`, port 9050. For a customized deployment: `ttd.Teletap(context, namespace="tools", selector="app.kubernetes.io/name=teletap", port=9051)`.
 - The port-forwards reconnect by themselves after a redeploy, and stop when the session ends. `tt.close()` stops them now, with the event streams and captures of `tt`.
 - A pysess session exits after an hour without use: start it again with the same commands. Faults and recordings stay on the nodes.
 - Tables (`pods`, `stats`, `sockets`, `conntrack`, `kill`, events, packets) print aligned as the last expression of a step, and are lists of dicts for code: `t.where(state="ESTABLISHED")`, `t[0]["tcp"]`.
@@ -104,7 +104,7 @@ For all of them:
 - Faults are ordered: where two faults act on the same packet, file or syscall, the first one in order acts and the later one does not. Each reference says how that shows.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
 - `set()` raises if a node cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
-- `fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `containers`, `direction`, `match`, `action`); `apply` also takes that nested form.
+- `ttd.fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `containers`, `direction`, `match`, `action`); `apply` also takes that nested form.
 
 ## Inspection
 

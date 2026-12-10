@@ -3,7 +3,6 @@ from __future__ import annotations
 import concurrent.futures as _futures
 import contextlib as _contextlib
 import functools as _functools
-import inspect as _inspect
 import io as _io
 import json as _json
 import os as _os
@@ -1399,36 +1398,14 @@ def _whole_blocks(buf: bytes, pcapng: bool | None, start: bool) -> int:
         off += n
 
 
-_API = (Teletap, fault_spec, Fault, Recording, compare, Events, Capture, Table, TeletapError)
-__all__ = [o.__name__ for o in _API] + ["api"]
-
-
-def _summary(obj: Any) -> str:
-    return ((_inspect.getdoc(obj) or "").splitlines() or [""])[0]
-
-
-def _signature(obj: Any) -> str:
-    try:
-        sig = _inspect.signature(obj)
-    except (TypeError, ValueError):
-        return "(...)"
-    params = [
-        p.replace(annotation=_inspect.Parameter.empty)
-        for p in sig.parameters.values()
-        if p.name not in ("self", "cls")
-    ]
-    return str(sig.replace(parameters=params, return_annotation=_inspect.Signature.empty))
-
-
-def api(name: Any = None) -> None:
-    for obj in [name] if name is not None else _API:
-        print(f"{obj.__name__}{_signature(obj)}  # {_summary(obj)}")
-        if not isinstance(obj, type):
-            continue
-        for attr, member in vars(obj).items():
-            if attr.startswith("_"):
-                continue
-            if isinstance(member, property):
-                print(f"  .{attr}  # {_summary(member)}")
-            elif callable(member):
-                print(f"  .{attr}{_signature(member)}  # {_summary(member)}")
+__all__ = [
+    "Teletap",
+    "fault_spec",
+    "Fault",
+    "Recording",
+    "compare",
+    "Events",
+    "Capture",
+    "Table",
+    "TeletapError",
+]
