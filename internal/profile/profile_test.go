@@ -179,8 +179,19 @@ func TestVDSO(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("no clock_gettime in %v", e.syms)
 	}
-	// The image is mapped from its start: the symbol's address is its offset in the mapping.
-	if name, ok := e.name(e.syms[i].addr - e.loads[0].Vaddr + e.loads[0].Off); !ok || name != e.syms[i].name {
+	// The image is mapped from its start: the symbol's address is its offset in the mapping. An alias
+	// at the same address may name it.
+	if name, ok := e.name(e.syms[i].addr - e.loads[0].Vaddr + e.loads[0].Off); !ok || !strings.HasSuffix(name, "clock_gettime") {
 		t.Errorf("name at %s = %q, %v", e.syms[i].name, name, ok)
+	}
+}
+
+func TestSymbolAliases(t *testing.T) {
+	syms := symbols{{addr: 0x20, name: "next"}, {addr: 0x10, name: "__vdso_clock_gettime"}, {addr: 0x10, name: "clock_gettime"}}.sorted()
+	if name, _ := syms.lookup(0x10); name != "clock_gettime" {
+		t.Errorf("lookup at the start = %q, want the shortest alias", name)
+	}
+	if name, _ := syms.lookup(0x18); name != "clock_gettime" {
+		t.Errorf("lookup inside = %q, want the shortest alias", name)
 	}
 }

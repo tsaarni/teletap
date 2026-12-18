@@ -219,8 +219,8 @@ func TestRemoveAndMove(t *testing.T) {
 	if _, err := r.Lstat("/new"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a failed move created directories: %v", err)
 	}
-	must(t, r.Move("/etc/app/config", "/moved/config"))
-	if got := readAll(t, r, "/moved/config"); got != "a=1\n" {
+	must(t, r.Move("/etc/app/config", "/etc/config"))
+	if got := readAll(t, r, "/etc/config"); got != "a=1\n" {
 		t.Errorf("moved file: got %q", got)
 	}
 	if err := r.Move("/etc/up", "/../../escaped"); err != nil {
@@ -236,6 +236,19 @@ func TestRemoveAndMove(t *testing.T) {
 	must(t, r.Remove("/etc", true))
 	if _, err := r.Lstat("/etc"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("recursive remove: got %v", err)
+	}
+}
+
+func TestMoveCreatesDirectories(t *testing.T) {
+	// New directories belong to root of the container.
+	needRoot(t)
+	r, _ := testRoot(t)
+	must(t, r.Move("/etc/app/config", "/moved/config"))
+	if got := readAll(t, r, "/moved/config"); got != "a=1\n" {
+		t.Errorf("moved file: got %q", got)
+	}
+	if e := lstat(t, r, "/moved"); e.Type != "directory" || e.Mode != "0755" || e.UID != 0 {
+		t.Errorf("created directory: got %+v", e)
 	}
 }
 

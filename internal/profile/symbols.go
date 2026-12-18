@@ -25,14 +25,21 @@ type symbol struct {
 // symbols is a table of functions by start address.
 type symbols []symbol
 
+// sorted sorts by address. Of aliases at one address, the shortest name comes first, which lookup
+// returns: clock_gettime rather than __vdso_clock_gettime.
 func (t symbols) sorted() symbols {
-	slices.SortFunc(t, func(a, b symbol) int { return cmp.Compare(a.addr, b.addr) })
+	slices.SortFunc(t, func(a, b symbol) int {
+		return cmp.Or(cmp.Compare(a.addr, b.addr), cmp.Compare(len(a.name), len(b.name)), cmp.Compare(a.name, b.name))
+	})
 	return t
 }
 
 func (t symbols) lookup(addr uint64) (string, bool) {
 	i, found := slices.BinarySearchFunc(t, addr, func(s symbol, a uint64) int { return cmp.Compare(s.addr, a) })
 	if !found {
+		i--
+	}
+	for i > 0 && t[i-1].addr == t[i].addr {
 		i--
 	}
 	if i < 0 || (t[i].size > 0 && addr >= t[i].addr+t[i].size) {
