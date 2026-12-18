@@ -422,6 +422,12 @@ paths:
             not in the container.
           schema: { type: array, items: { type: string } }
           explode: true
+        - name: perf
+          in: query
+          description: |
+            Add hardware counters (`perf`): instructions and CPU cycles over the
+            window. Needs `window_s` above 0.
+          schema: { type: boolean, default: false }
         - $ref: "#/components/parameters/fields"
       responses:
         "200":
@@ -2099,6 +2105,28 @@ components:
               disk_usage_bytes: { type: integer, description: Blocks allocated. }
               truncated: { type: boolean, description: The walk stopped after 100000 entries. }
               error: { type: string }
+        perf:
+          type: object
+          description: |
+            Hardware counters (`perf_event_open`, per cgroup, on every CPU), with
+            `perf`. Cumulative from the first read of the request or recording, so
+            over the window in `GET /stats`; `cpu.time_s` counts from the
+            container's start. Instructions retired do not change with the CPU's
+            frequency or with waiting for a CPU, which makes them a steadier
+            measure of work than CPU time; cycles per `cpu.time_s` is the mean
+            frequency.
+          properties:
+            instructions: { type: integer, description: Instructions retired. Cumulative. }
+            cycles: { type: integer, description: CPU cycles. Cumulative. }
+            running_pct:
+              type: number
+              description: |
+                Share of the window the counters ran while the container did.
+                Below 100 when other users (`perf` on the host) took turns with
+                them: the counts then miss the rest.
+            error:
+              type: string
+              description: Why the counters could not be read, such as a VM without them. The other fields are then left out.
         processes:
           type: array
           items: { $ref: "#/components/schemas/ProcessStats" }
@@ -2307,6 +2335,9 @@ components:
         threads: { $ref: "#/components/schemas/Selectors" }
         mountpoints: { $ref: "#/components/schemas/Selectors" }
         files: { $ref: "#/components/schemas/Selectors" }
+        perf:
+          type: boolean
+          description: As in `GET /stats`. Counts from the first sample of each container.
         thresholds:
           type: array
           items: { $ref: "#/components/schemas/Threshold" }

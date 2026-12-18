@@ -36,6 +36,7 @@ type Spec struct {
 	Threads     pods.StrList `json:"threads,omitempty"`
 	Mountpoints pods.StrList `json:"mountpoints,omitempty"`
 	Files       pods.StrList `json:"files,omitempty"`
+	Perf        bool         `json:"perf,omitempty"`
 	Thresholds  []Threshold  `json:"thresholds,omitempty"`
 }
 
@@ -52,7 +53,7 @@ type Threshold struct {
 func (s *Spec) options() resource.Options {
 	return resource.Options{
 		Processes: s.Processes, Smaps: s.Smaps, Threads: s.Threads,
-		Mountpoints: s.Mountpoints, Files: s.Files,
+		Mountpoints: s.Mountpoints, Files: s.Files, Perf: s.Perf,
 	}
 }
 
@@ -263,6 +264,7 @@ func (m *Manager) Rounds(name string) ([]Round, bool) {
 // run samples until ctx ends or the recording expires.
 func (m *Manager) run(ctx context.Context, e *entry) {
 	sampler := resource.Sampler{Options: e.spec.options(), Node: m.pods.Node}
+	defer sampler.Close()
 	tick := time.NewTicker(e.spec.interval())
 	defer tick.Stop()
 	for {

@@ -164,9 +164,38 @@ def main() -> int:
         after = tt.stats("demo/app=tls-client", "hog", window_s=0)[0]["cpu"]["cpus"]
         check("hog runs on all CPUs again", after == all_cpus, f"{all_cpus} -> {pinned} -> {after}")
 
-        step("wait for hog's CPU burn to end with a threshold held for 2 s")
-        # The burn of the step before may still run.
+        step("count the instructions of a fixed loop in hog, free and pinned to 0.2 cores of CPU 0")
+        # The burn of the CPU limit step may still run.
         run_in("tls-client", "hog", "pkill", "-f", "while :")
+
+        def loop_work() -> tuple[float, int]:
+            """The seconds and instructions of a million rounds of a shell loop in hog."""
+            loop = "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done"
+            with tt.record("demo-perf", "demo/app=tls-client", "hog", interval_s=0.5, ttl_s=60,
+                           perf=True) as r:  # fmt: skip
+                time.sleep(1)
+                start = time.monotonic()
+                run_in("tls-client", "hog", "sh", "-c", loop)
+                secs = time.monotonic() - start
+                time.sleep(1)
+                perf = r.summary(fields=["perf"])[0]["perf"]
+            print(perf)
+            return secs, perf["instructions"]["delta"]
+
+        free_s, free = loop_work()
+        with (
+            tt.set("demo-pin", "demo/app=tls-client", containers="hog", cpuset_cpus="0"),
+            tt.set("demo-cpu", "demo/app=tls-client", containers="hog", cpu_max_cores=0.2),
+        ):
+            slow_s, slow = loop_work()
+        check(
+            "the loop takes 3 times longer", slow_s > 3 * free_s, f"{free_s:.1f} -> {slow_s:.1f} s"
+        )
+        change = abs(slow - free) / free * 100
+        check("it retires the same instructions", change < 5,
+              f"{free / 1e9:.2f}G -> {slow / 1e9:.2f}G, {change:.1f}%")  # fmt: skip
+
+        step("wait for hog's CPU burn to end with a threshold held for 2 s")
         busy = dict(name="busy", metric="cpu.usage_cores", above=0.5, for_s=2)
         events = tt.events("demo/app=tls-client", containers="hog",
                            event_names=["threshold.crossed", "threshold.cleared"])  # fmt: skip

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -24,9 +25,17 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	o := statsOptions(q)
+	o, err := statsOptions(q)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	if err := o.Validate(); err != nil {
 		writeErr(w, 400, err)
+		return
+	}
+	if o.Perf && window == 0 {
+		writeErr(w, 400, errors.New("perf needs window_s above 0: it counts over the window"))
 		return
 	}
 	targets, err := resource.Targets(r.Context(), s.Pods, q["pods"], q["containers"])
@@ -35,6 +44,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sampler := resource.Sampler{Options: o, Node: s.Pods.Node}
+	defer sampler.Close()
 	rows := sampler.Round(targets, s.Network())
 	if window > 0 {
 		select {
@@ -51,11 +61,12 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 
-func statsOptions(q url.Values) resource.Options {
+func statsOptions(q url.Values) (resource.Options, error) {
+	perf, err := boolParam(q, "perf")
 	return resource.Options{
 		Processes: q["processes"], Smaps: q.Get("smaps"), Threads: q["threads"],
-		Mountpoints: q["mountpoints"], Files: q["files"],
-	}
+		Mountpoints: q["mountpoints"], Files: q["files"], Perf: perf,
+	}, err
 }
 
 // Network returns the tracing totals by pod, or nil without tracing.

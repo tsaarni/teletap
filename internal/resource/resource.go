@@ -19,6 +19,7 @@ type Options struct {
 	Threads     []string // name patterns of the threads to read, of the processes
 	Mountpoints []string // paths in the container; "*" for the directory mounts on a disk
 	Files       []string // patterns of paths in the container, with ** for any directories
+	Perf        bool     // hardware counters, counted from the first read of a Sampler
 }
 
 // Validate checks the patterns and that process details come with Processes.
@@ -51,13 +52,15 @@ func (o Options) Validate() error {
 
 // Sample is the raw state of one container at one time. Stats turns two of them into rates.
 type Sample struct {
-	At    time.Time
-	name  string
-	pid   int
-	cg    cgroupSample
-	procs map[int]*procSample
-	fs    []Filesystem
-	files []Files
+	At      time.Time
+	name    string
+	pid     int
+	cg      cgroupSample
+	procs   map[int]*procSample
+	fs      []Filesystem
+	files   []Files
+	perf    *perfReading
+	perfErr string
 }
 
 // Read reads a container from its cgroup, relative to /sys/fs/cgroup, and main process pid. It fails only
@@ -93,6 +96,7 @@ func Stats(prev, cur *Sample) ContainerStats {
 		pcg = &prev.cg
 	}
 	cur.cg.stats(pcg, window, &st)
+	st.Perf = perfStats(prev, cur)
 	for _, pid := range sortedPIDs(cur.procs) {
 		var pp *procSample
 		if prev != nil {
@@ -116,7 +120,31 @@ type ContainerStats struct {
 	Disk        *Disk          `json:"disk,omitempty"`
 	Filesystems []Filesystem   `json:"filesystems,omitempty"`
 	Files       []Files        `json:"files,omitempty"`
+	Perf        *Perf          `json:"perf,omitempty"`
 	Processes   []ProcessStats `json:"processes,omitempty"`
+}
+
+// Perf is the hardware counts of a container on all CPUs, since a Sampler first read it. RunningPct
+// below 100 means others shared the counters.
+type Perf struct {
+	Instructions *uint64  `json:"instructions,omitempty"`
+	Cycles       *uint64  `json:"cycles,omitempty"`
+	RunningPct   *float64 `json:"running_pct,omitempty"`
+	Error        string   `json:"error,omitempty"`
+}
+
+func perfStats(prev, cur *Sample) *Perf {
+	switch {
+	case cur.perfErr != "":
+		return &Perf{Error: cur.perfErr}
+	case cur.perf == nil:
+		return nil
+	}
+	p := &Perf{Instructions: new(cur.perf.instructions), Cycles: new(cur.perf.cycles)}
+	if prev != nil && prev.perf != nil {
+		p.RunningPct = pct(float64(delta(cur.perf.running, prev.perf.running)), float64(delta(cur.perf.enabled, prev.perf.enabled)))
+	}
+	return p
 }
 
 // CPU is the CPU use of a container. Rates need two reads.

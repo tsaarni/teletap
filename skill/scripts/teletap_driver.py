@@ -149,6 +149,11 @@ STATS_COLUMNS: tuple[Column, ...] = (
     ("DROPS", lambda r: _drops(_get(r, "network", "drops") or {})),
     ("NODE", "node"),
 )  # fmt: skip
+PERF_COLUMNS: tuple[Column, ...] = (
+    ("INSTR_G", lambda r: _giga(_get(r, "perf", "instructions"))),
+    ("CYCLES_G", lambda r: _giga(_get(r, "perf", "cycles"))),
+    ("PERF_ERROR", lambda r: _get(r, "perf", "error")),
+)  # fmt: skip
 FILE_COLUMNS: tuple[Column, ...] = (
     ("MODE", "mode"), ("UID", "uid"), ("GID", "gid"), ("SIZE", "size_bytes"),
     ("MODIFIED", "modified"), ("TYPE", "type"),
@@ -199,6 +204,10 @@ def _get(row: dict, *path: str) -> Any:
 
 def _mib(v: Any) -> Any:
     return None if v is None else round(v / 2**20, 1)
+
+
+def _giga(v: Any) -> Any:
+    return None if v is None else round(v / 1e9, 3)
 
 
 SAMPLE_COLUMNS: tuple[Column, ...] = (("TIME", lambda r: r["timestamp"][11:23]),) + STATS_COLUMNS
@@ -855,14 +864,15 @@ class Teletap:
     def record(self, name: str, pods: Any, containers: Any = None, *, interval_s: float = 1,
                ttl_s: float | None = None, processes: Any = None, smaps: str | None = None,
                threads: Any = None, mountpoints: Any = None, files: Any = None,
-               thresholds: list[dict] | None = None) -> Recording:  # fmt: skip
+               perf: bool = False, thresholds: list[dict] | None = None) -> Recording:  # fmt: skip
         """Start (or replace) sampling stats every interval_s on every node.
 
         thresholds: [dict(name, metric, above|below, for_s)]."""
         spec = {"name": name, "pods": _as_list(pods), "containers": _as_list(containers),
                 "interval_s": interval_s, "ttl_s": ttl_s, "processes": _as_list(processes),
                 "smaps": smaps, "threads": _as_list(threads), "mountpoints": _as_list(mountpoints),
-                "files": _as_list(files), "thresholds": thresholds}  # fmt: skip
+                "files": _as_list(files), "perf": perf or None,
+                "thresholds": thresholds}  # fmt: skip
         spec = {k: v for k, v in spec.items() if v not in (None, [])}
         path = "/recordings/" + _urlparse.quote(name, safe="")
         return self._recordings((n, [r]) for n, r in self._each("PUT", path, spec))[0]
@@ -919,13 +929,14 @@ class Teletap:
 
     def stats(self, pods: Any = None, containers: Any = None, *, window_s: float = 1,
               processes: Any = None, smaps: str | None = None, threads: Any = None,
-              mountpoints: Any = None, files: Any = None, fields: Any = None) -> Table:  # fmt: skip
+              mountpoints: Any = None, files: Any = None, perf: bool = False,
+              fields: Any = None) -> Table:  # fmt: skip
         """Resource stats per container over window_s (0 = one read, no rates).
 
-        cpu, memory, pressure, pids, disk, network."""
+        cpu, memory, pressure, pids, disk, network; perf: instructions and cycles."""
         params = _params(pods=pods, containers=containers, window_s=window_s, processes=processes,
                          smaps=smaps, threads=threads, mountpoints=mountpoints, files=files,
-                         fields=fields)  # fmt: skip
+                         perf="true" if perf else None, fields=fields)  # fmt: skip
         rows = []
         for p in self._rows("GET", "/stats", params=params, timeout=window_s + 30):
             for c in p["containers"]:
@@ -937,6 +948,8 @@ class Teletap:
         cols = STATS_COLUMNS
         if mountpoints:
             cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
+        if perf:
+            cols = (*cols[:-1], *PERF_COLUMNS, cols[-1])
         return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), cols)
 
     def wait_running(self, pods: Any, containers: Any = None, timeout: float = 30) -> None:

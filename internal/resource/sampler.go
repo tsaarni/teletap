@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -81,11 +82,42 @@ func ValidatePatterns(patterns []string) error {
 }
 
 // Sampler reads containers in rounds and computes rates against the previous round. A container is
-// matched by its ID, so a restarted container starts without rates.
+// matched by its ID: a restarted one starts without rates. Close releases the perf counters.
 type Sampler struct {
 	Options Options
 	Node    string
 	prev    map[string]*Sample
+	perf    map[string]*perfCounter // by container ID
+}
+
+// Close stops the hardware counters.
+func (s *Sampler) Close() {
+	for id, p := range s.perf {
+		p.close()
+		delete(s.perf, id)
+	}
+}
+
+// readPerf counts the container from its first round, and keeps the counter for the next.
+func (s *Sampler) readPerf(c pods.Container, sample *Sample) {
+	p := s.perf[c.ID]
+	if p == nil {
+		var err error
+		if p, err = openPerf(filepath.Join(cgroupRoot, c.Cgroup)); err != nil {
+			sample.perfErr = err.Error()
+			return
+		}
+		if s.perf == nil {
+			s.perf = map[string]*perfCounter{}
+		}
+		s.perf[c.ID] = p
+	}
+	r, err := p.read()
+	if err != nil {
+		sample.perfErr = err.Error()
+		return
+	}
+	sample.perf = &r
 }
 
 // Round reads the targets and returns a row per pod with containers. network holds the network totals by
@@ -109,6 +141,9 @@ func (s *Sampler) Round(targets []Target, network map[string]NetworkStats) []Pod
 				continue
 			}
 			cur[c.ID] = sample
+			if s.Options.Perf {
+				s.readPerf(c, sample)
+			}
 			prev := s.prev[c.ID]
 			if prev != nil {
 				row.WindowS = Round(sample.At.Sub(prev.At).Seconds(), 3)
@@ -118,6 +153,13 @@ func (s *Sampler) Round(targets []Target, network map[string]NetworkStats) []Pod
 		rows = append(rows, row)
 	}
 	s.prev = cur
+	// Containers gone or restarted: their cgroups are left, or new.
+	for id, p := range s.perf {
+		if cur[id] == nil {
+			p.close()
+			delete(s.perf, id)
+		}
+	}
 	return rows
 }
 
@@ -127,6 +169,7 @@ var cumulative = map[string]bool{
 	"cpu.time_s": true, "cpu.user_s": true, "cpu.system_s": true, "cpu.throttled_s": true,
 	"cpu.wait_s": true, "cpu.migrations": true,
 	"memory.oom_kills": true, "memory.high_events": true,
+	"perf.instructions": true, "perf.cycles": true,
 }
 
 // cumulativeGroups are the objects whose fields all only grow.

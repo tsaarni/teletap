@@ -8,6 +8,7 @@ tt.stats("shop/api", window_s=0)                        # one read, at once: no 
 tt.stats("shop/api", "api", processes="*", smaps="rollup", threads="*")  # per process and thread
 tt.stats("shop/app=db", mountpoints="/var/lib/postgresql/data", files="/var/lib/postgresql/data/**/*.conf")  # filesystem use and disk, file sizes
 tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only these fields
+tt.stats("shop/api", perf=True)                                            # hardware counters: instructions, cycles
 ```
 
 - Rows are containers (the pause container never), with `pod`, `node`, `timestamp`, `window_s`, and the stats nested: `r["cpu"]["usage_cores"]`, `r["memory"]["limit_utilization_pct"]`, `r["pressure"]["memory_some_pct"]`, `r["network"]["retransmits"]`.
@@ -17,6 +18,7 @@ tt.stats(fields=["cpu.usage_cores", "memory.working_set_bytes"])          # only
 - `network` is the pod's TCP event totals since teletap started (connects, retransmits, resets, drops by reason), from tracing; left out without it and for `host_network` pods. Stats include `host_network` pods.
 - `processes` and `threads` match the command (`comm`, 15 characters) with `*` patterns. Rows of `r["processes"]` have `pid`, `command`, and nested `cpu` (`time_s`, `usage_cores`), `memory` (`usage_bytes`, `virtual_bytes`), `thread_count`, `file_descriptor_count`. Process times and sizes are from `/proc`, `smaps` from `smaps_rollup` or, with `smaps="mappings"`, summed per mapped path.
 - With `mountpoints` (paths in the container, or `"*"` for every directory mount on a disk), rows have the filesystems with their `device`, and the table adds a FILESYSTEMS column: `path=device use%`, `-` for no disk.
+- With `perf` (also on `record`), rows have `perf`: `instructions` and `cycles` from the CPU's counters, on every CPU (P- and E-cores summed), counted from the first read of the call or recording, so over the window in `stats` (`window_s` must be above 0). Instructions retired stay the same when the CPU is slower, throttled or shared, unlike `cpu.time_s`: compare versions of a program by them. `cycles / cpu.time_s` is the mean clock. `running_pct` below 100 means other perf users took turns with the counters and the counts miss the rest; `perf.error` says why there are none, such as a VM without them.
 
 ## Recordings: stats over time
 
