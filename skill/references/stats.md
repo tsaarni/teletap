@@ -33,10 +33,11 @@ with tt.record("r", ["shop/app=web", "shop/api"], interval_s=1, ttl_s=600) as r:
 r.samples(last_s=5)                                    # the samples, as stats() rows with TIME
 r.summary(fields=["cpu.usage_cores", "network.retransmits"])
 tt.record("m", "shop/api", thresholds=[dict(name="mem", metric="memory.limit_utilization_pct", above=90)])
+tt.record("w", "shop/api", thresholds=[dict(name="busy", metric="cpu.usage_cores", above=0.05, for_s=5)])
 tt.recording("m"); tt.recordings(); tt.delete_recording("m"); tt.clear_recordings()
 ```
 
 - A recording samples every node's matching containers every `interval_s` (default 1, minimum 0.1) and keeps the last 3600 rounds. It follows pods as they come and go, and ends at `ttl_s`, on `delete`, at the end of a `with` block, or when teletap stops. `record` with the same spec (only `ttl_s` changed) keeps the samples; another spec starts over.
 - Windows: `last_s`, or `from_`/`to` as datetimes, epoch seconds or RFC 3339. Node clocks decide what is in the window.
 - `summary` rows are per pod and container, so nodes merge. Cumulative fields become `{delta}` over the window, counting a restart of the counter (a container restart) as from zero. `ttd.compare` turns deltas into `_per_s` rates, so windows of different lengths compare.
-- `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. Crossing and coming back send `threshold.crossed` and `threshold.cleared` to `tt.events()` and captures. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.
+- `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. Crossing and coming back send `threshold.crossed` and `threshold.cleared` to `tt.events()` and captures. With `for_s`, both come only after the container stays over (or back) that long, so a short spike or dip sends nothing: `threshold.cleared` of `busy` above marks work that has ended. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.

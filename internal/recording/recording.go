@@ -40,12 +40,13 @@ type Spec struct {
 }
 
 // Threshold is a limit on a gauge field of the containers, checked on every sample. Exactly one of Above
-// and Below is set.
+// and Below is set. ForS: how long a change must hold.
 type Threshold struct {
 	Name   string   `json:"name"`
 	Metric string   `json:"metric"`
 	Above  *float64 `json:"above,omitempty"`
 	Below  *float64 `json:"below,omitempty"`
+	ForS   float64  `json:"for_s,omitempty"`
 }
 
 func (s *Spec) options() resource.Options {
@@ -95,6 +96,8 @@ func (s *Spec) validate() error {
 			return fmt.Errorf("threshold %s: %s is cumulative, not a gauge", t.Name, t.Metric)
 		case (t.Above == nil) == (t.Below == nil):
 			return fmt.Errorf("threshold %s: give one of above and below", t.Name)
+		case !(t.ForS >= 0):
+			return fmt.Errorf("threshold %s: for_s must not be negative", t.Name)
 		}
 		names[t.Name] = true
 	}
@@ -141,7 +144,8 @@ type entry struct {
 	mu      sync.Mutex
 	rounds  []Round
 	late    int
-	crossed map[string]check // by "<threshold>:<pod>/<container>"
+	crossed map[string]check     // by "<threshold>:<pod>/<container>"
+	pending map[string]time.Time // when a container's change of state began, of thresholds with for_s
 	err     string
 }
 
@@ -168,7 +172,8 @@ func (m *Manager) Put(spec Spec) (*Recording, error) {
 		old.stop()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &entry{spec: spec, created: time.Now().UTC(), expires: expiry(spec), stop: cancel, crossed: map[string]check{}}
+	e := &entry{spec: spec, created: time.Now().UTC(), expires: expiry(spec), stop: cancel,
+		crossed: map[string]check{}, pending: map[string]time.Time{}}
 	m.recs[spec.Name] = e
 	go m.run(ctx, e)
 	return e.view(m.pods.Node), nil
@@ -310,7 +315,7 @@ func (m *Manager) sample(ctx context.Context, e *entry, sampler *resource.Sample
 	for _, t := range targets {
 		sampled[t.Pod.Ref()] = true
 	}
-	e.crossed, events = crossings(e.crossed, checks, sampled)
+	e.crossed, e.pending, events = crossings(e.crossed, e.pending, checks, sampled, start)
 	if len(e.rounds) == maxRounds {
 		e.rounds = slices.Delete(e.rounds, 0, 1)
 	}
@@ -330,6 +335,7 @@ type check struct {
 	threshold, metric, pod, container string
 	value, limit                      float64
 	hasValue, over                    bool
+	hold                              time.Duration // for_s
 }
 
 func (c check) event(name string) *event.Event {
@@ -339,13 +345,17 @@ func (c check) event(name string) *event.Event {
 	}
 }
 
-// crossings returns the thresholds crossed now and the events since crossed. A container without a value
-// keeps its state while its pod is sampled (it may restart), then goes silently.
-func crossings(crossed, checks map[string]check, sampled map[string]bool) (map[string]check, []*event.Event) {
-	now := map[string]check{}
+// crossings returns the thresholds crossed now, the pending changes of state and the events since
+// crossed. A change takes effect once it has held for the threshold's for_s.
+func crossings(crossed map[string]check, pending map[string]time.Time, checks map[string]check,
+	sampled map[string]bool, now time.Time) (map[string]check, map[string]time.Time, []*event.Event) {
+	nowCrossed := map[string]check{}
+	nowPending := map[string]time.Time{}
+	// A container without a value keeps its state while its pod is sampled (it may restart), then goes
+	// silently. Its pending change starts over.
 	for k, c := range crossed {
 		if !checks[k].hasValue && sampled[c.pod] {
-			now[k] = c
+			nowCrossed[k] = c
 		}
 	}
 	var events []*event.Event
@@ -354,18 +364,32 @@ func crossings(crossed, checks map[string]check, sampled map[string]bool) (map[s
 		if !c.hasValue {
 			continue
 		}
-		_, was := crossed[k]
-		switch {
-		case c.over:
-			now[k] = c
-			if !was {
-				events = append(events, c.event(event.ThresholdCrossed))
+		old, was := crossed[k]
+		if c.over == was {
+			if was {
+				nowCrossed[k] = c
 			}
-		case was:
+			continue
+		}
+		since, ok := pending[k]
+		if !ok {
+			since = now
+		}
+		if now.Sub(since) < c.hold {
+			nowPending[k] = since
+			if was {
+				nowCrossed[k] = old
+			}
+			continue
+		}
+		if c.over {
+			nowCrossed[k] = c
+			events = append(events, c.event(event.ThresholdCrossed))
+		} else {
 			events = append(events, c.event(event.ThresholdCleared))
 		}
 	}
-	return now, events
+	return nowCrossed, nowPending, events
 }
 
 // thresholds checks every threshold on every container in rows, by "<threshold>:<pod>/<container>".
@@ -382,7 +406,8 @@ func (e *entry) thresholds(rows []resource.PodStats) map[string]check {
 			}
 			name, _ := m["name"].(string)
 			for _, t := range e.spec.Thresholds {
-				ck := check{threshold: t.Name, metric: t.Metric, pod: row.Pod, container: name}
+				ck := check{threshold: t.Name, metric: t.Metric, pod: row.Pod, container: name,
+					hold: time.Duration(t.ForS * float64(time.Second))}
 				ck.value, ck.hasValue = lookup(m, strings.Split(t.Metric, "."))
 				if t.Above != nil {
 					ck.limit, ck.over = *t.Above, ck.hasValue && ck.value > *t.Above

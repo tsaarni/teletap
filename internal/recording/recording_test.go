@@ -92,6 +92,7 @@ func TestSpecValidate(t *testing.T) {
 		{Name: "r", Pods: []string{"x"}, Smaps: "rollup"},
 		{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "cpu.time_s", Above: new(1.0)}}},
 		{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "cpu.usage_cores"}}},
+		{Name: "r", Pods: []string{"x"}, Thresholds: []Threshold{{Name: "t", Metric: "cpu.usage_cores", Above: new(1.0), ForS: -1}}},
 	} {
 		if s.validate() == nil {
 			t.Errorf("validate(%+v) = nil, want an error", s)
@@ -131,30 +132,84 @@ func TestCrossings(t *testing.T) {
 	under.value, under.over = 0.1, false
 	k := "busy:demo/a/app"
 	pod := map[string]bool{"demo/a": true}
+	now := time.Now()
+	cross := func(crossed, checks map[string]check, sampled map[string]bool) (map[string]check, []*event.Event) {
+		c, _, events := crossings(crossed, map[string]time.Time{}, checks, sampled, now)
+		return c, events
+	}
 
-	crossed, events := crossings(map[string]check{}, map[string]check{k: over}, pod)
+	crossed, events := cross(map[string]check{}, map[string]check{k: over}, pod)
 	if len(crossed) != 1 || len(events) != 1 || events[0].EventName != event.ThresholdCrossed ||
 		*events[0].MetricValue != 0.5 || *events[0].ThresholdValue != 0.4 || events[0].Container != "app" {
 		t.Fatalf("crossed = %v, events = %+v", crossed, events)
 	}
-	if _, events = crossings(crossed, map[string]check{k: over}, pod); len(events) != 0 {
+	if _, events = cross(crossed, map[string]check{k: over}, pod); len(events) != 0 {
 		t.Errorf("still over: events = %+v", events)
 	}
 	// The container restarts: it stays crossed until a sample with a value is back under.
-	stopped, events := crossings(crossed, map[string]check{}, pod)
+	stopped, events := cross(crossed, map[string]check{}, pod)
 	if len(stopped) != 1 || len(events) != 0 {
 		t.Errorf("container stopped: crossed = %v, events = %+v", stopped, events)
 	}
 	noValue := check{threshold: "busy", pod: "demo/a", container: "app"}
-	if stopped, events = crossings(stopped, map[string]check{k: noValue}, pod); len(stopped) != 1 || len(events) != 0 {
+	if stopped, events = cross(stopped, map[string]check{k: noValue}, pod); len(stopped) != 1 || len(events) != 0 {
 		t.Errorf("first sample without rates: crossed = %v, events = %+v", stopped, events)
 	}
-	cleared, events := crossings(stopped, map[string]check{k: under}, pod)
+	cleared, events := cross(stopped, map[string]check{k: under}, pod)
 	if len(cleared) != 0 || len(events) != 1 || events[0].EventName != event.ThresholdCleared || *events[0].MetricValue != 0.1 {
 		t.Errorf("back under: crossed = %v, events = %+v", cleared, events)
 	}
 	// The pod went away: no longer crossed, but not cleared either.
-	if gone, events := crossings(crossed, map[string]check{}, map[string]bool{}); len(gone) != 0 || len(events) != 0 {
+	if gone, events := cross(crossed, map[string]check{}, map[string]bool{}); len(gone) != 0 || len(events) != 0 {
 		t.Errorf("pod gone: crossed = %v, events = %+v", gone, events)
+	}
+}
+
+func TestCrossingsFor(t *testing.T) {
+	over := check{threshold: "busy", pod: "demo/a", container: "app", value: 0.5, limit: 0.4, hasValue: true, over: true, hold: 2 * time.Second}
+	under := over
+	under.value, under.over = 0.1, false
+	k := "busy:demo/a/app"
+	pod := map[string]bool{"demo/a": true}
+	t0 := time.Now()
+	at := func(s float64) time.Time { return t0.Add(time.Duration(s * float64(time.Second))) }
+
+	type step struct {
+		at      float64
+		c       check
+		crossed bool
+		event   string
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"a spike shorter than for_s", []step{
+			{0, over, false, ""}, {1, over, false, ""}, {1.5, under, false, ""}, {3, under, false, ""},
+		}},
+		{"crossed after for_s, cleared after for_s", []step{
+			{0, over, false, ""}, {1, over, false, ""}, {2, over, true, event.ThresholdCrossed},
+			{3, under, true, ""}, {4, over, true, ""}, {5, under, true, ""}, {7, under, false, event.ThresholdCleared},
+		}},
+		{"a sample without a value starts the wait over", []step{
+			{0, over, false, ""}, {1, check{threshold: "busy", pod: "demo/a", container: "app"}, false, ""},
+			{2, over, false, ""}, {3.5, over, false, ""}, {4, over, true, event.ThresholdCrossed},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			crossed, pending := map[string]check{}, map[string]time.Time{}
+			for _, s := range tc.steps {
+				var events []*event.Event
+				crossed, pending, events = crossings(crossed, pending, map[string]check{k: s.c}, pod, at(s.at))
+				_, is := crossed[k]
+				got := ""
+				if len(events) == 1 {
+					got = events[0].EventName
+				}
+				if is != s.crossed || got != s.event || len(events) > 1 {
+					t.Fatalf("at %gs: crossed %v, events %+v; want crossed %v, event %q", s.at, is, events, s.crossed, s.event)
+				}
+			}
+		})
 	}
 }

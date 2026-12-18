@@ -857,7 +857,7 @@ class Teletap:
                thresholds: list[dict] | None = None) -> Recording:  # fmt: skip
         """Start (or replace) sampling stats every interval_s on every node.
 
-        thresholds: [dict(name, metric, above|below)]."""
+        thresholds: [dict(name, metric, above|below, for_s)]."""
         spec = {"name": name, "pods": _as_list(pods), "containers": _as_list(containers),
                 "interval_s": interval_s, "ttl_s": ttl_s, "processes": _as_list(processes),
                 "smaps": smaps, "threads": _as_list(threads), "mountpoints": _as_list(mountpoints),

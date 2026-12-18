@@ -2314,8 +2314,16 @@ components:
           examples: [memory.limit_utilization_pct, cpu.throttled_pct, pressure.memory_some_pct]
         above: { type: number }
         below: { type: number }
+        for_s:
+          type: number
+          minimum: 0
+          default: 0
+          description: |
+            Cross or clear only after the container stays over (or back) this
+            long, from the first sample that shows it. A sample without the
+            metric starts the wait over.
       minProperties: 3
-      maxProperties: 3
+      maxProperties: 4
 
     Recording:
       description: A recording spec with its state on this node.

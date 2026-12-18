@@ -155,6 +155,31 @@ def main() -> int:
         restored = tt.stats("demo/app=tls-client", "hog", window_s=0)[0]["cpu"]
         check("cpu.max is restored", "limit_cores" not in restored)
 
+        step("wait for hog's CPU burn to end with a threshold held for 2 s")
+        # The burn of the step before may still run.
+        run_in("tls-client", "hog", "pkill", "-f", "while :")
+        busy = dict(name="busy", metric="cpu.usage_cores", above=0.5, for_s=2)
+        events = tt.events("demo/app=tls-client", containers="hog",
+                           event_names=["threshold.crossed", "threshold.cleared"])  # fmt: skip
+        with tt.record("demo-busy", "demo/app=tls-client", "hog", interval_s=0.5, ttl_s=60,
+                       thresholds=[busy]):  # fmt: skip
+            time.sleep(1)
+            run_in("tls-client", "hog", "timeout", "1", "sh", "-c", "while :; do :; done")
+            spike = events.wait(event_name="threshold.crossed", timeout=3)
+            start = time.monotonic()
+            start_in("tls-client", "hog", "timeout", "5", "sh", "-c", "while :; do :; done")
+            crossed = events.wait(event_name="threshold.crossed", timeout=10)
+            crossed_s = time.monotonic() - start
+            cleared = events.wait(event_name="threshold.cleared", timeout=15)
+            cleared_s = time.monotonic() - start
+        events.stop()
+        print(events.items)
+        check("a 1 s burn does not cross", len(spike) == 0, spike)
+        check("a 5 s burn crosses after 2 s", len(crossed) == 1 and crossed_s >= 2,
+              f"{crossed_s:.1f} s")  # fmt: skip
+        check("it clears 2 s after the burn ends", len(cleared) == 1 and cleared_s >= 7,
+              f"{cleared_s:.1f} s")  # fmt: skip
+
         step("limit writes to hog's /data to 1 MiB/s")
         before = write_mib_per_s()
         with tt.set("demo-io", "demo/app=tls-client", containers="hog",
