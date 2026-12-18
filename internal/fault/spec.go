@@ -49,6 +49,7 @@ type Action struct {
 type Cgroup struct {
 	Freeze          bool    `json:"freeze,omitempty"`
 	CPUMaxCores     float64 `json:"cpu_max_cores,omitempty"`
+	CPUSetCPUs      string  `json:"cpuset_cpus,omitempty"`
 	MemoryHighBytes uint64  `json:"memory_high_bytes,omitempty"`
 	MemoryMaxBytes  uint64  `json:"memory_max_bytes,omitempty"`
 	IOMax           *IOMax  `json:"io_max,omitempty"`

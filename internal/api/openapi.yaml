@@ -1608,6 +1608,18 @@ components:
           description: |
             CPU limit in cores (`cpu.max`, period 100 ms), as a Kubernetes limit.
             The container is throttled above it.
+        cpuset_cpus:
+          type: string
+          description: |
+            The CPUs the container runs on (`cpuset.cpus`), as a kernel CPU list.
+            They must be within the pod's and node's CPUs (`cpu.cpus` in
+            `GET /stats`), otherwise the kernel uses those and the status has an
+            error. Hyperthread siblings share a core: pick one per core
+            (`/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`). An
+            empty original comes back as all CPUs of the node, as the kernel does
+            not let a cgroup with tasks go back to empty; the container gets the
+            same CPUs.
+          examples: ["0,2", "0-3"]
         memory_high_bytes:
           type: integer
           minimum: 1
@@ -1761,7 +1773,7 @@ components:
       properties:
         pod: { type: string }
         container: { type: string }
-        file: { type: string, description: The cgroup file written., examples: [cpu.max, memory.high, cgroup.freeze, io.max] }
+        file: { type: string, description: The cgroup file written., examples: [cpu.max, cpuset.cpus, memory.high, cgroup.freeze, io.max] }
         device: { type: string, description: "For `io.max`: the disk, as major:minor. Each disk is a setting of its own.", examples: ["253:16"] }
         mountpoints:
           type: array

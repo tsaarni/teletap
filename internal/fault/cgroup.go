@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,12 +26,17 @@ var (
 const cpuPeriod = 100000
 
 func (c *Cgroup) validate() error {
-	if !c.Freeze && c.CPUMaxCores == 0 && c.MemoryHighBytes == 0 && c.MemoryMaxBytes == 0 && c.IOMax == nil {
-		return errors.New("needs at least one of freeze, cpu_max_cores, memory_high_bytes, memory_max_bytes or io_max")
+	if !c.Freeze && c.CPUMaxCores == 0 && c.CPUSetCPUs == "" && c.MemoryHighBytes == 0 && c.MemoryMaxBytes == 0 && c.IOMax == nil {
+		return errors.New("needs at least one of freeze, cpu_max_cores, cpuset_cpus, memory_high_bytes, memory_max_bytes or io_max")
 	}
 	// The kernel's minimum quota is 1 ms per period.
 	if c.CPUMaxCores != 0 && (math.IsNaN(c.CPUMaxCores) || c.CPUMaxCores < 0.01 || c.CPUMaxCores > 1e6) {
 		return errors.New("cpu_max_cores must be within 0.01..1000000")
+	}
+	if c.CPUSetCPUs != "" {
+		if _, err := resource.ParseCPUList(c.CPUSetCPUs); err != nil {
+			return fmt.Errorf("cpuset_cpus: %w", err)
+		}
 	}
 	if m := c.IOMax; m != nil {
 		if m.keys() == "" {
@@ -52,6 +58,9 @@ func (c *Cgroup) summary() string {
 	}
 	if c.CPUMaxCores > 0 {
 		fmt.Fprintf(&b, " cpu_max_cores %g", c.CPUMaxCores)
+	}
+	if c.CPUSetCPUs != "" {
+		b.WriteString(" cpuset_cpus " + c.CPUSetCPUs)
 	}
 	if c.MemoryHighBytes > 0 {
 		fmt.Fprintf(&b, " memory_high_bytes %d", c.MemoryHighBytes)
@@ -95,6 +104,9 @@ func (c *Cgroup) settings() []cgroupSetting {
 	add := func(file, value string) { out = append(out, cgroupSetting{file: file, value: value}) }
 	if c.CPUMaxCores > 0 {
 		add("cpu.max", fmt.Sprintf("%d %d", int64(math.Round(c.CPUMaxCores*cpuPeriod)), cpuPeriod))
+	}
+	if c.CPUSetCPUs != "" {
+		add("cpuset.cpus", c.CPUSetCPUs)
 	}
 	if c.MemoryHighBytes > 0 {
 		add("memory.high", strconv.FormatUint(c.MemoryHighBytes, 10))
@@ -235,6 +247,9 @@ func (m *Manager) syncCgroups(want []cgroupWant) (map[string][]CgroupInstall, ma
 			delete(owner, k)
 			continue
 		}
+		if err == nil && w.file == "cpuset.cpus" {
+			err = checkEffectiveCPUs(w.dir, w.value)
+		}
 		if err != nil {
 			slog.Warn("setting cgroup file failed", "fault", w.fault, "pod", w.pod, "container", w.container,
 				"file", w.file, "err", err)
@@ -292,12 +307,39 @@ func (m *Manager) applyCgroup(w cgroupWant) (*cgroupFile, error) {
 // restore writes the original value back. A cgroup that is gone, as its container ended, is not an error.
 func (f *cgroupFile) restore() error {
 	v := f.original
-	if f.device != "" && v == "" {
+	switch {
+	case f.device != "" && v == "":
 		// io.max lists only the devices with limits.
 		v = f.device + " rbps=max wbps=max riops=max wiops=max"
+	case f.file == "cpuset.cpus" && v == "":
+		// A cgroup with tasks cannot go back to empty (ENOSPC), but all node CPUs give the same
+		// CPUs. An empty file was not written.
+		if cur, err := readCgroupFile(f.dir, f.file, ""); err == nil && cur == "" {
+			return nil
+		}
+		all, err := readCgroupFile(cgroupRoot, "cpuset.cpus.effective", "")
+		if err != nil {
+			return err
+		}
+		v = all
 	}
 	if err := writeCgroupFile(f.dir, f.file, v); !cgroupGone(f.dir, err) {
 		return err
+	}
+	return nil
+}
+
+// checkEffectiveCPUs reports CPUs of cpuset.cpus that the container does not get. The kernel takes
+// CPUs outside the parent's set, but uses the parent's set instead.
+func checkEffectiveCPUs(dir, want string) error {
+	eff, err := readCgroupFile(dir, "cpuset.cpus.effective", "")
+	if err != nil {
+		return err
+	}
+	w, _ := resource.ParseCPUList(want)
+	e, err := resource.ParseCPUList(eff)
+	if err != nil || !slices.Equal(w, e) {
+		return fmt.Errorf("the container runs on CPUs %s: cpuset_cpus must be within the pod's and node's CPUs", eff)
 	}
 	return nil
 }

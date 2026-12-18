@@ -13,18 +13,6 @@ import (
 	"github.com/tsaarni/teletap/internal/resource"
 )
 
-func TestParseCPUList(t *testing.T) {
-	got, err := parseCPUList("0-2,5,7-8")
-	if err != nil || !slices.Equal(got, []int{0, 1, 2, 5, 7, 8}) {
-		t.Errorf("got %v, %v", got, err)
-	}
-	for _, bad := range []string{"", "a", "3-1", "1-"} {
-		if _, err := parseCPUList(bad); err == nil {
-			t.Errorf("%q: no error", bad)
-		}
-	}
-}
-
 func TestKallsyms(t *testing.T) {
 	syms := parseKallsyms(strings.NewReader(`ffffffff81000200 T do_syscall_64
 ffffffff81000000 T _stext

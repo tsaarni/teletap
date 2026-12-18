@@ -155,6 +155,15 @@ def main() -> int:
         restored = tt.stats("demo/app=tls-client", "hog", window_s=0)[0]["cpu"]
         check("cpu.max is restored", "limit_cores" not in restored)
 
+        step("pin hog to CPU 0")
+        all_cpus = restored["cpus"]
+        with tt.set("demo-pin", "demo/app=tls-client", containers="hog", cpuset_cpus="0") as f:
+            print(f)
+            pinned = tt.stats("demo/app=tls-client", "hog", window_s=0)[0]["cpu"]["cpus"]
+        check("hog runs on CPU 0 only", pinned == "0", pinned)
+        after = tt.stats("demo/app=tls-client", "hog", window_s=0)[0]["cpu"]["cpus"]
+        check("hog runs on all CPUs again", after == all_cpus, f"{all_cpus} -> {pinned} -> {after}")
+
         step("wait for hog's CPU burn to end with a threshold held for 2 s")
         # The burn of the step before may still run.
         run_in("tls-client", "hog", "pkill", "-f", "while :")

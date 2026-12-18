@@ -26,7 +26,8 @@ NETEM_KEYS = (
     "corrupt_pct", "reorder_pct", "rate_kbit", "limit",
 )  # fmt: skip
 MATCH_KEYS = ("tcp_flags", "after_bytes", "after_s", "connections_pct", "dns_names")
-CGROUP_KEYS = ("freeze", "cpu_max_cores", "memory_high_bytes", "memory_max_bytes", "io_max")
+CGROUP_KEYS = ("freeze", "cpu_max_cores", "cpuset_cpus", "memory_high_bytes", "memory_max_bytes",
+               "io_max")  # fmt: skip
 DIRECTIONS = ("egress", "ingress", "both")
 
 

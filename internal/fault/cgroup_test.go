@@ -178,3 +178,43 @@ func TestIOMaxValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestCPUSet(t *testing.T) {
+	root := t.TempDir()
+	cgroupRoot = root
+	t.Cleanup(func() { cgroupRoot = "/sys/fs/cgroup" })
+	writeFile(t, filepath.Join(root, "cpuset.cpus.effective"), "0-7\n")
+	app := filepath.Join(root, "pod1", "app")
+	writeFile(t, filepath.Join(app, "cpuset.cpus"), "\n")
+	writeFile(t, filepath.Join(app, "cpuset.cpus.effective"), "0,2\n")
+	writeFile(t, filepath.Join(app, "cgroup.events"), "populated 1\n")
+	p := &pods.Pod{Namespace: "demo", Name: "p", Sandbox: "sb", Containers: []pods.Container{{Name: "app", PID: 10, Cgroup: "/pod1/app"}}}
+	e := &faultEntry{spec: Spec{Name: "pin", Action: Action{Cgroup: &Cgroup{CPUSetCPUs: "0,2"}}}}
+	want, _ := cgroupWants(e, []install{{pod: p}}, map[string]*pods.Pod{"sb": p})
+	m := New(nil, nil)
+
+	ins, errs := m.syncCgroups(want)
+	if len(errs) > 0 || readFile(t, filepath.Join(app, "cpuset.cpus")) != "0,2" {
+		t.Fatalf("errors %v, installs %+v", errs, ins)
+	}
+	// The kernel took the CPUs but gives the container others.
+	writeFile(t, filepath.Join(app, "cpuset.cpus.effective"), "0-7\n")
+	if _, errs = m.syncCgroups(want); len(errs["pin"]) != 1 || !strings.Contains(errs["pin"][0], "runs on CPUs 0-7") {
+		t.Errorf("errors for other effective CPUs: %v", errs)
+	}
+	// An empty original comes back as all CPUs of the node.
+	m.syncCgroups(nil)
+	if got := readFile(t, filepath.Join(app, "cpuset.cpus")); got != "0-7" {
+		t.Errorf("cpuset.cpus restored = %q", got)
+	}
+	// A write that failed left the original: it is not written back.
+	writeFile(t, filepath.Join(app, "cpuset.cpus"), "\n")
+	m.cgroups["x"] = &cgroupFile{dir: app, file: "cpuset.cpus"}
+	m.syncCgroups(nil)
+	if got := readFile(t, filepath.Join(app, "cpuset.cpus")); got != "" {
+		t.Errorf("cpuset.cpus unchanged, restored = %q", got)
+	}
+	if err := (&Cgroup{CPUSetCPUs: "0-"}).validate(); err == nil || !strings.Contains(err.Error(), "cpuset_cpus") {
+		t.Errorf("invalid cpuset_cpus: %v", err)
+	}
+}

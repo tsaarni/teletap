@@ -214,3 +214,15 @@ func TestKeepNetwork(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCPUList(t *testing.T) {
+	got, err := ParseCPUList("0-2,5,7-8")
+	if err != nil || !reflect.DeepEqual(got, []int{0, 1, 2, 5, 7, 8}) {
+		t.Errorf("got %v, %v", got, err)
+	}
+	for _, bad := range []string{"", "a", "3-1", "1-", "-1", "0,,2"} {
+		if _, err := ParseCPUList(bad); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+}
