@@ -43,3 +43,40 @@ tt.recording("m"); tt.recordings(); tt.delete_recording("m"); tt.clear_recording
 - Windows: `last_s`, or `from_`/`to` as datetimes, epoch seconds or RFC 3339. Node clocks decide what is in the window.
 - `summary` rows are per pod and container, so nodes merge. Cumulative fields become `{delta}` over the window, counting a restart of the counter (a container restart) as from zero. `ttd.compare` turns deltas into `_per_s` rates, so windows of different lengths compare. It matches rows by container name, and also by pod when both summaries have the same pods, so two runs of a workload compare after a redeploy; `by_pod=` forces either.
 - `thresholds` take a gauge as a JSON path and `above` or `below`; the status shows those crossed now as `<threshold>:<pod>/<container>`. Crossing and coming back send `threshold.crossed` and `threshold.cleared` to `tt.events()` and captures. With `for_s`, both come only after the container stays over (or back) that long, so a short spike or dip sends nothing: `threshold.cleared` of `busy` above marks work that has ended. This holds both ways: a burst shorter than `for_s` does not clear an `idle` threshold (`below`), so it does not cross again either; make `for_s` shorter than the bursts you wait for. `late` counts samples that took longer than `interval_s` to read: collect less, or raise it.
+
+## Comparing versions of a workload
+
+To compare the CPU cost of two versions of a program, count the instructions of a known piece of work, not the CPU time of the whole run: instructions do not change with the clock, the core type or other load.
+
+```python
+import datetime as dt
+import time
+
+def run(version: str) -> dict:
+    """One run: settle, then the counters over a known workload."""
+    busy = dict(name="busy", metric="cpu.usage_cores", above=0.05, for_s=5)
+    with tt.set("pin", "shop/app=api", cpuset_cpus="0,2"), \
+         tt.record("ab", "shop/app=api", interval_s=0.5, perf=True, thresholds=[busy]) as r:
+        ev = tt.events("shop/app=api", event_names="threshold.cleared")
+        deploy(version)                                  # start it; its startup is not measured
+        ev.wait(event_name="threshold.cleared", timeout=300)   # idle for 5 s: settled
+        start = dt.datetime.now(dt.UTC)
+        time.sleep(1)                                    # a sample before the work: deltas start there
+        apply_workload()                                 # the same work in every run
+        ev.wait(n=2, event_name="threshold.cleared", timeout=600)
+        ev.stop()
+        s = r.summary(from_=start, fields=["perf", "cpu.time_s", "pressure.cpu_some_pct"])[0]
+    return s
+
+runs = {"a": [], "b": []}
+for _ in range(5):
+    for v in runs:                                       # interleaved: drift hits both alike
+        runs[v].append(run(v))
+```
+
+- Compare the medians of `s["perf"]["instructions"]["delta"]`. Runs of the same version still differ, by 1-2% for a Go program in our tests (garbage collection, idle threads): a smaller difference between versions is noise. The window ends `for_s` after the work, and that idle time counts alike in every run.
+- Discard a run whose `pressure.cpu_some_pct` max is high (it waited for a CPU) or whose `perf.running_pct` min is below 100 (the counts are incomplete).
+- `cpu.time_s` of the same window shows the cost in time on this machine; it changes with the clock and the core type.
+- `cpuset_cpus` keeps every run on the same core type. Pick one hyperthread per physical core (`/sys/devices/system/cpu/cpu0/topology/thread_siblings_list`).
+- Set `for_s` longer than any pause inside the workload, or its end is found too early, and the threshold's `above` higher than the program's idle use. A start that never goes over `above` sends no `threshold.cleared`.
+- To compare two summaries field by field, `ttd.compare(a, b)` matches the rows by container name across pods of other names.
