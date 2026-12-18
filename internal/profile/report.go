@@ -10,9 +10,9 @@ import (
 	"github.com/tsaarni/teletap/internal/resource"
 )
 
-// PodProfile is the CPU profile of one pod over [Timestamp - DurationS, Timestamp].
+// PodProfile is the CPU profile of one pod over [Time - DurationS, Time].
 type PodProfile struct {
-	Timestamp   time.Time          `json:"timestamp"`
+	Time        time.Time          `json:"time"`
 	DurationS   float64            `json:"duration_s"`
 	FrequencyHz int                `json:"frequency_hz"`
 	Pod         string             `json:"pod"`
@@ -23,7 +23,7 @@ type PodProfile struct {
 
 // ContainerProfile holds the processes of one container that were sampled.
 type ContainerProfile struct {
-	Name      string           `json:"name"`
+	Name      string           `json:"container"`
 	Processes []ProcessProfile `json:"processes,omitempty"`
 }
 
@@ -109,7 +109,7 @@ func (p *Profiler) report(r *resolver, targets []resource.Target, owners map[uin
 	rows := make([]PodProfile, len(targets))
 	for i, t := range targets {
 		rows[i] = PodProfile{
-			Timestamp: end, DurationS: resource.Round(seconds, 3), FrequencyHz: o.FrequencyHz,
+			Time: end, DurationS: resource.Round(seconds, 3), FrequencyHz: o.FrequencyHz,
 			Pod: t.Pod.Ref(), Node: p.node, Containers: []ContainerProfile{},
 		}
 		for _, c := range t.Containers {

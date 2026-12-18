@@ -406,7 +406,7 @@ func (e *entry) thresholds(rows []resource.PodStats) map[string]check {
 			if err != nil {
 				continue
 			}
-			name, _ := m["name"].(string)
+			name, _ := m["container"].(string)
 			for _, t := range e.spec.Thresholds {
 				ck := check{threshold: t.Name, metric: t.Metric, pod: row.Pod, container: name,
 					hold: time.Duration(t.ForS * float64(time.Second))}

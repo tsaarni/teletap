@@ -88,7 +88,7 @@ func (s *cgroupSample) stats(prev *cgroupSample, window float64, st *ContainerSt
 	mem := &Memory{
 		UsageBytes:      s.memory,
 		WorkingSetBytes: ws,
-		RSSBytes:        ms["anon"],
+		AnonBytes:       ms["anon"],
 		FileBytes:       ms["file"],
 		ShmemBytes:      ms["shmem"],
 		PeakBytes:       s.memPeak,

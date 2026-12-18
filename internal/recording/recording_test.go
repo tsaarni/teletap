@@ -11,7 +11,7 @@ import (
 
 func row(t0 time.Time, i int, usage, timeS float64, procs []resource.ProcessStats) resource.PodStats {
 	return resource.PodStats{
-		Timestamp: t0.Add(time.Duration(i) * time.Second), WindowS: 1, Pod: "demo/a", Node: "n",
+		Time: t0.Add(time.Duration(i) * time.Second), WindowS: 1, Pod: "demo/a", Node: "n",
 		Network: resource.NetworkStats{Retransmits: uint64(10 * i)},
 		Containers: []any{resource.ContainerStats{
 			Name:      "app",
@@ -51,8 +51,8 @@ func TestSummarize(t *testing.T) {
 	if d := cpu["time_s"].(map[string]any)["delta"]; d != 3.0 {
 		t.Errorf("time_s delta = %v, want 1 + 2 after the restart", d)
 	}
-	if c["name"] != "app" {
-		t.Errorf("name = %v", c["name"])
+	if c["container"] != "app" {
+		t.Errorf("container = %v", c["container"])
 	}
 	procs := c["processes"].([]any)
 	if len(procs) != 2 || procs[0].(map[string]any)["pid"] != 1.0 {

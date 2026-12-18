@@ -37,7 +37,7 @@ type Delta struct {
 }
 
 // identity are the fields that name an object rather than measure it: they are kept as their last value.
-var identity = map[string]bool{"name": true, "pid": true, "tid": true, "command": true, "path": true, "mountpoint": true, "device": true, "pattern": true, "error": true}
+var identity = map[string]bool{"container": true, "name": true, "pid": true, "tid": true, "command": true, "path": true, "mountpoint": true, "device": true, "pattern": true, "error": true}
 
 // Summarize summarizes rows, in time order, per pod and container. fields limits the fields as
 // resource.KeepFields and resource.KeepNetwork do.
@@ -53,11 +53,11 @@ func Summarize(rows []resource.PodStats, fields []string) ([]PodSummary, error) 
 	for _, row := range rows {
 		ps, ok := byPod[row.Pod]
 		if !ok {
-			ps = &podSeries{sum: PodSummary{Pod: row.Pod, Node: row.Node, From: row.Timestamp}, containers: map[string][]any{}}
+			ps = &podSeries{sum: PodSummary{Pod: row.Pod, Node: row.Node, From: row.Time}, containers: map[string][]any{}}
 			byPod[row.Pod] = ps
 			order = append(order, row.Pod)
 		}
-		ps.sum.To = row.Timestamp
+		ps.sum.To = row.Time
 		ps.sum.Samples++
 		n, err := resource.KeepNetwork(row.Network, fields)
 		if err != nil {
@@ -75,7 +75,7 @@ func Summarize(rows []resource.PodStats, fields []string) ([]PodSummary, error) 
 			if err != nil {
 				return nil, err
 			}
-			name := fmt.Sprint(m["name"])
+			name := fmt.Sprint(m["container"])
 			if _, ok := ps.containers[name]; !ok {
 				ps.names = append(ps.names, name)
 			}

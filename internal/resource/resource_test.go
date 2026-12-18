@@ -72,7 +72,7 @@ func TestStats(t *testing.T) {
 		t.Errorf("cpu = %+v", st.CPU)
 	}
 	m := st.Memory
-	if m.WorkingSetBytes != 700000 || m.RSSBytes != 600000 || *m.LimitBytes != 2000000 || m.HighBytes != nil {
+	if m.WorkingSetBytes != 700000 || m.AnonBytes != 600000 || *m.LimitBytes != 2000000 || m.HighBytes != nil {
 		t.Errorf("memory = %+v", m)
 	}
 	if *m.LimitUtilizationPct != 35 || m.OOMKills != 1 || m.HighEvents != 3 || *m.KernelBytes != 50000 {

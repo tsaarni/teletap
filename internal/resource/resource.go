@@ -109,7 +109,7 @@ func Stats(prev, cur *Sample) ContainerStats {
 
 // ContainerStats is the JSON form of a container's stats. Pointer fields are left out when unknown.
 type ContainerStats struct {
-	Name        string         `json:"name"`
+	Name        string         `json:"container"`
 	PID         int            `json:"pid,omitempty"`
 	Error       string         `json:"error,omitempty"`
 	CPU         *CPU           `json:"cpu,omitempty"`
@@ -163,7 +163,7 @@ type CPU struct {
 type Memory struct {
 	UsageBytes          uint64   `json:"usage_bytes"`
 	WorkingSetBytes     uint64   `json:"working_set_bytes"`
-	RSSBytes            uint64   `json:"rss_bytes"`
+	AnonBytes           uint64   `json:"anon_bytes"`
 	FileBytes           uint64   `json:"file_bytes"`
 	ShmemBytes          uint64   `json:"shmem_bytes"`
 	KernelBytes         *uint64  `json:"kernel_bytes,omitempty"`

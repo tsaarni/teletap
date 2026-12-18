@@ -12,10 +12,10 @@ import (
 	"github.com/tsaarni/teletap/internal/pods"
 )
 
-// PodStats is the stats of one pod over [Timestamp - WindowS, Timestamp]. Network holds NetworkStats and
+// PodStats is the stats of one pod over [Time - WindowS, Time]. Network holds NetworkStats and
 // Containers ContainerStats, or maps after KeepNetwork and KeepFields.
 type PodStats struct {
-	Timestamp  time.Time `json:"timestamp"`
+	Time       time.Time `json:"time"`
 	WindowS    float64   `json:"window_s"`
 	Pod        string    `json:"pod"`
 	Node       string    `json:"node"`
@@ -130,7 +130,7 @@ func (s *Sampler) Round(targets []Target, network map[string]NetworkStats) []Pod
 		if len(t.Containers) == 0 {
 			continue
 		}
-		row := PodStats{Timestamp: now, Pod: t.Pod.Ref(), Node: s.Node, Containers: []any{}}
+		row := PodStats{Time: now, Pod: t.Pod.Ref(), Node: s.Node, Containers: []any{}}
 		if n, ok := network[row.Pod]; ok && !t.Pod.HostNetwork {
 			row.Network = n
 		}
@@ -210,7 +210,7 @@ func KeepFields(v any, fields []string) (map[string]any, error) {
 		}
 		return out
 	}
-	out := keep(m, "name", "pid", "error")
+	out := keep(m, "container", "pid", "error")
 	if procs, ok := m["processes"].([]any); ok {
 		kept := make([]any, 0, len(procs))
 		found := false

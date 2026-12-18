@@ -133,7 +133,7 @@ INFO_COLUMNS: tuple[Column, ...] = (
     ("PROFILE", lambda r: _feature(r, "profile")),
 )  # fmt: skip
 STATS_COLUMNS: tuple[Column, ...] = (
-    ("POD", "pod"), ("CONTAINER", "name"),
+    ("POD", "pod"), ("CONTAINER", "container"),
     ("CPU", lambda r: _get(r, "cpu", "usage_cores")),
     ("LIMIT", lambda r: _get(r, "cpu", "limit_cores")),
     ("THROTTLED%", lambda r: _get(r, "cpu", "throttled_pct")),
@@ -210,9 +210,9 @@ def _giga(v: Any) -> Any:
     return None if v is None else round(v / 1e9, 3)
 
 
-SAMPLE_COLUMNS: tuple[Column, ...] = (("TIME", lambda r: r["timestamp"][11:23]),) + STATS_COLUMNS
+SAMPLE_COLUMNS: tuple[Column, ...] = (("TIME", lambda r: r["time"][11:23]),) + STATS_COLUMNS
 SUMMARY_COLUMNS: tuple[Column, ...] = (
-    ("POD", "pod"), ("CONTAINER", "name"), ("SAMPLES", "samples"),
+    ("POD", "pod"), ("CONTAINER", "container"), ("SAMPLES", "samples"),
     ("CPU_AVG", lambda r: _get(r, "cpu", "usage_cores", "avg")),
     ("CPU_P95", lambda r: _get(r, "cpu", "usage_cores", "p95")),
     ("CPU_MAX", lambda r: _get(r, "cpu", "usage_cores", "max")),
@@ -469,14 +469,14 @@ class Recording(dict):
         The window is last_s or from_/to (datetime or RFC 3339)."""
         rows = self._query("/samples", last_s, from_, to, pods, containers, fields)
         return Table(
-            sorted(rows, key=lambda r: (r["timestamp"], r["pod"], r["name"])), SAMPLE_COLUMNS
+            sorted(rows, key=lambda r: (r["time"], r["pod"], r["container"])), SAMPLE_COLUMNS
         )
 
     def summary(self, last_s: float | None = None, from_: Any = None, to: Any = None,
                 pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
         """Per container over the window: gauges as {min, avg, max, p95, last}, counters {delta}."""
         rows = self._query("/summary", last_s, from_, to, pods, containers, fields)
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), SUMMARY_COLUMNS)
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["container"])), SUMMARY_COLUMNS)
 
     def refresh(self) -> Recording:
         """The recording as it is now."""
@@ -496,8 +496,11 @@ class Recording(dict):
                 self.delete()
 
 
-def compare(before: Table, after: Table, fields: Any = None) -> Table:
-    """Compare two summaries per container: gauges by avg, cumulative fields as a rate per s."""
+def compare(before: Table, after: Table, fields: Any = None, by_pod: bool | None = None) -> Table:
+    """Compare two summaries per container: gauges by avg, cumulative fields as a rate per s.
+
+    Rows match by container name, and also by pod when both sides have the same pods (by_pod None),
+    so that runs in pods of another name, as after a redeploy, compare."""
 
     def leaves(row: dict) -> dict[str, float]:
         secs = max(_seconds(row["to"]) - _seconds(row["from"]), 1e-9)
@@ -512,15 +515,23 @@ def compare(before: Table, after: Table, fields: Any = None) -> Table:
                 for k, x in v.items():
                     walk(x, f"{path}.{k}" if path else k)
 
-        for k in ("cpu", "memory", "paging", "pressure", "pids", "disk", "network"):
+        for k in ("cpu", "memory", "paging", "pressure", "pids", "disk", "network", "perf"):
             walk(row.get(k), k)
         return out
 
     want = _as_list(fields)
-    old = {(r["pod"], r["name"]): leaves(r) for r in before}
+    if by_pod is None:
+        by_pod = {r["pod"] for r in before} == {r["pod"] for r in after}
+
+    def key(r: dict) -> tuple:
+        return (r["pod"], r["container"]) if by_pod else (r["container"],)
+
+    old = {key(r): leaves(r) for r in before}
+    if not by_pod and len(old) < len(before):
+        raise TeletapError("several pods have the same container name: compare one pod per side")
     rows = []
     for r in after:
-        a = old.get((r["pod"], r["name"]))
+        a = old.get(key(r))
         if a is None:
             continue
         b = leaves(r)
@@ -535,7 +546,7 @@ def compare(before: Table, after: Table, fields: Any = None) -> Table:
             change = None if a[field] == 0 else round(100 * (v - a[field]) / abs(a[field]), 1)
             if not want and (change is None or abs(change) < 10) and not (a[field] == 0 and v):
                 continue
-            rows.append({"pod": r["pod"], "container": r["name"], "field": field,
+            rows.append({"pod": r["pod"], "container": r["container"], "field": field,
                          "before": a[field], "after": v, "change_pct": change})  # fmt: skip
     return Table(rows, COMPARE_COLUMNS)
 
@@ -940,7 +951,7 @@ class Teletap:
         rows = []
         for p in self._rows("GET", "/stats", params=params, timeout=window_s + 30):
             for c in p["containers"]:
-                row = {"pod": p["pod"], "node": p["node"], "timestamp": p["timestamp"],
+                row = {"pod": p["pod"], "node": p["node"], "time": p["time"],
                        "window_s": p["window_s"], **c}  # fmt: skip
                 if "network" in p:
                     row["network"] = p["network"]
@@ -950,7 +961,7 @@ class Teletap:
             cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
         if perf:
             cols = (*cols[:-1], *PERF_COLUMNS, cols[-1])
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["name"])), cols)
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["container"])), cols)
 
     def wait_running(self, pods: Any, containers: Any = None, timeout: float = 30) -> None:
         """Waits until teletap sees the named containers (or any container) of the pods running.
@@ -961,7 +972,7 @@ class Teletap:
         # Subscribed before the check, so a start between the two is not missed.
         events = self.events(pods, containers=containers, event_names="container.start")
         try:
-            seen = {r["name"] for r in self.stats(pods, containers, window_s=0, fields="pids")}
+            seen = {r["container"] for r in self.stats(pods, containers, window_s=0, fields="pids")}
             want = set(_as_list(containers))
             missing = want - seen if want else ({None} if not seen else set())
             for name in missing:
@@ -986,8 +997,8 @@ class Teletap:
         for p in self._rows("GET", "/profile", params=params, timeout=duration_s + 30):
             for c in p["containers"]:
                 for proc in c.get("processes", []):
-                    rows.append({"pod": p["pod"], "node": p["node"], "container": c["name"],
-                                 "timestamp": p["timestamp"], "duration_s": p["duration_s"],
+                    rows.append({"pod": p["pod"], "node": p["node"], "container": c["container"],
+                                 "time": p["time"], "duration_s": p["duration_s"],
                                  "lost": p["lost"], **proc,
                                  "functions": Table(proc["functions"], FUNCTION_COLUMNS),
                                  "stacks": Table(proc["stacks"], STACK_COLUMNS)})  # fmt: skip

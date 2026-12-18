@@ -377,7 +377,7 @@ paths:
       description: |
         Reads the stats of the selected pods twice, `window_s` apart, and returns
         the state at the end with rates over the window, like `kubectl top`
-        (`metrics.k8s.io`) over [timestamp - window, timestamp]. With
+        (`metrics.k8s.io`) over [time - window, time]. With
         `window_s=0` it reads once and returns at once: the fields that need a
         window are left out, and pressure is the kernel's 10-second average.
 
@@ -438,13 +438,13 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/PodStats" }
               example:
-                - timestamp: "2026-12-06T10:00:01Z"
+                - time: "2026-12-06T10:00:01Z"
                   window_s: 1
                   pod: demo/echo-5c9d-x2k4p
                   node: worker
                   network: { connects: 1203, retransmits: 4, resets_sent: 0, resets_received: 2, drops: { NO_SOCKET: 3 } }
                   containers:
-                    - name: echo
+                    - container: echo
                       cpu: { usage_cores: 0.42, time_s: 812.3, throttled_pct: 12, limit_cores: 1 }
                       memory: { usage_bytes: 73400320, working_set_bytes: 52428800, limit_bytes: 134217728, limit_utilization_pct: 39, oom_kills: 0 }
                       pressure: { cpu_some_pct: 4.1, memory_some_pct: 0, io_some_pct: 0.2 }
@@ -503,13 +503,13 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/PodProfile" }
               example:
-                - timestamp: "2026-12-06T10:00:05Z"
+                - time: "2026-12-06T10:00:05Z"
                   duration_s: 5
                   frequency_hz: 99
                   pod: demo/echo-5c9d-x2k4p
                   node: worker
                   containers:
-                    - name: echo
+                    - container: echo
                       processes:
                         - pid: 4120
                           command: echoserver
@@ -1987,9 +1987,9 @@ components:
 
     PodStats:
       type: object
-      description: The stats of one pod over [timestamp - window_s, timestamp].
+      description: The stats of one pod over [time - window_s, time].
       properties:
-        timestamp: { type: string, format: date-time }
+        time: { type: string, format: date-time }
         window_s: { type: number }
         pod: { type: string }
         node: { type: string }
@@ -2016,7 +2016,7 @@ components:
     ContainerStats:
       type: object
       properties:
-        name: { type: string }
+        container: { type: string }
         pid: { type: integer, description: Main process, in the node's PID namespace. }
         error: { type: string, description: Why the stats could not be read. The other fields are then left out. }
         cpu:
@@ -2035,7 +2035,7 @@ components:
           properties:
             usage_bytes: { type: integer, description: All memory, cache included (`memory.current`). }
             working_set_bytes: { type: integer, description: Usage less inactive file cache, what kubelet evicts and OOM limits compare to. }
-            rss_bytes: { type: integer, description: Anonymous memory. }
+            anon_bytes: { type: integer, description: "Anonymous memory (cgroup `anon`): heap and stacks, not file-backed pages. A process's `usage_bytes` (RSS) includes those." }
             file_bytes: { type: integer, description: Page cache, tmpfs included. }
             shmem_bytes: { type: integer }
             kernel_bytes: { type: integer }
@@ -2219,9 +2219,9 @@ components:
 
     PodProfile:
       type: object
-      description: The CPU profile of one pod over [timestamp - duration_s, timestamp].
+      description: The CPU profile of one pod over [time - duration_s, time].
       properties:
-        timestamp: { type: string, format: date-time }
+        time: { type: string, format: date-time }
         duration_s: { type: number }
         frequency_hz: { type: integer }
         pod: { type: string }
@@ -2236,7 +2236,7 @@ components:
           items:
             type: object
             properties:
-              name: { type: string }
+              container: { type: string }
               processes:
                 type: array
                 items: { $ref: "#/components/schemas/ProcessProfile" }
