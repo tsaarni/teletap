@@ -82,6 +82,8 @@ def main() -> int:
     if events is not None:
         found = collections.Counter(name for name, _ in events)
         print("events:", dict(found.most_common()))
+        tcp = found["tcp.connect"] + found["tcp.reset_sent"] + found["tcp.reset_received"]
+        check("capture has TCP events but no tcp.state", tcp > 0 and found["tcp.state"] == 0, found)
         # awk runs sleep 10 times a second: print only its own process events.
         for name, msg in events:
             if (

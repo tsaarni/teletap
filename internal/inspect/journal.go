@@ -12,7 +12,6 @@ const (
 	FieldDstPort     = "TELETAP_DESTINATION_PORT"
 	FieldCommunityID = "TELETAP_COMMUNITY_ID"
 	FieldTCPState    = "TELETAP_TCP_STATE"
-	FieldTCPOldState = "TELETAP_TCP_OLD_STATE"
 	// FieldDurationMs is for any timed event, not only connects.
 	FieldDurationMs = "TELETAP_DURATION_MS"
 	FieldDropReason = "TELETAP_DROP_REASON"
@@ -54,7 +53,7 @@ const (
 // knows them all. The plugin reads single-line values only.
 var journalFields = []string{
 	FieldEventName, FieldTransport, FieldSrcAddress, FieldSrcPort, FieldDstAddress, FieldDstPort,
-	FieldCommunityID, FieldTCPState, FieldTCPOldState, FieldDurationMs, FieldDropReason,
+	FieldCommunityID, FieldTCPState, FieldDurationMs, FieldDropReason,
 	FieldContainer, FieldPID, FieldParentPID, FieldCommand, FieldExecutable, FieldArgs, FieldExitCode, FieldSignal,
 	FieldReason,
 	FieldRecordingName, FieldThresholdName, FieldMetric, FieldMetricValue, FieldThresholdValue,

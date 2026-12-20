@@ -473,9 +473,10 @@ const eventsNote = "Container events (start, exit, OOM kill) and threshold event
 	"are systemd journal entries between the packets (Wireshark display filter: systemd_journal). " +
 	"Events are written as they arrive, so they can be slightly out of order with the packets."
 
-const tcpEventsNote = "TCP events (connects, state changes, retransmits, resets, kernel drops) " +
-	"are journal entries too. Their times are the kernel's monotonic clock, converted to wall " +
-	"clock when teletap started, and packet times the realtime clock: expect small skew."
+const tcpEventsNote = "TCP events (connects, retransmits, resets, kernel drops) are journal entries too. " +
+	"Other TCP state changes are left out: the TCP flags of the packets show them. Event times are the " +
+	"kernel's monotonic clock, converted to wall clock when teletap started, and packet times the " +
+	"realtime clock: expect small skew."
 
 func (s *Server) eventAnnotator(ref string) inspect.Annotator {
 	events := s.Events.Subscribe()
@@ -496,8 +497,9 @@ func (s *Server) eventAnnotator(ref string) inspect.Annotator {
 		},
 		Events: func(ctx context.Context, out chan<- inspect.Note) {
 			forward(ctx, events, out, func(e *event.Event) (inspect.Note, bool) {
-				// syscall.error events flow only while an /events stream asks for them.
-				if e.Pod != ref || e.EventName == event.SyscallError {
+				// syscall.error flows only while an /events stream asks for it.
+				// tcp.state is most TCP events, and the packets' TCP flags show it.
+				if e.Pod != ref || e.EventName == event.SyscallError || e.EventName == event.TCPState {
 					return inspect.Note{}, false
 				}
 				return eventNote(e), true
@@ -596,7 +598,6 @@ func eventNote(e *event.Event) inspect.Note {
 	add(inspect.FieldDstPort, port(e.DstPort))
 	add(inspect.FieldCommunityID, e.CommunityID)
 	add(inspect.FieldTCPState, e.TCPState)
-	add(inspect.FieldTCPOldState, e.TCPOldState)
 	if e.EventName == event.TCPConnect || e.EventName == event.ThreadResumed {
 		add(inspect.FieldDurationMs, strconv.FormatFloat(e.DurationMs, 'f', 3, 64))
 	}
@@ -655,8 +656,6 @@ func eventMessage(e *event.Event) string {
 	switch e.EventName {
 	case event.TCPConnect:
 		return "TCP connected " + conn + " in " + strconv.FormatFloat(e.DurationMs, 'f', 1, 64) + " ms"
-	case event.TCPState:
-		return "TCP state " + conn + ": " + e.TCPOldState + " -> " + e.TCPState
 	case event.TCPRetransmit:
 		return "TCP retransmit " + conn + inState(e.TCPState)
 	case event.TCPResetSent:

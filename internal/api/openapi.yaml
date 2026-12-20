@@ -791,7 +791,7 @@ paths:
           `injected fault slow installed: netem delay 50ms; egress` or `process
           exec curl pid 4120: /usr/bin/curl -s http://echo` or `thread held postgres
           tid 4133 at fsync /var/lib/postgresql/data/pg_wal/...`, and fields
-          `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.state`, `tcp.retransmit`,
+          `TELETAP_EVENT_NAME` (`tcp.connect`, `tcp.retransmit`,
           `tcp.reset_sent`, `tcp.reset_received`, `skb.drop`, `container.start`,
           `container.exit`, `container.oom_kill`, `process.exec`, `process.exit`, `thread.held`,
           `thread.resumed`, `threshold.crossed`,
@@ -800,7 +800,7 @@ paths:
           `fault.counters`, `capture.stop`), `TELETAP_NETWORK_TRANSPORT`, `TELETAP_SOURCE_ADDRESS`,
           `TELETAP_SOURCE_PORT`, `TELETAP_DESTINATION_ADDRESS`, `TELETAP_DESTINATION_PORT`,
           `TELETAP_COMMUNITY_ID` (Community ID flow hash), `TELETAP_TCP_STATE`,
-          `TELETAP_TCP_OLD_STATE`, `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
+          `TELETAP_DURATION_MS`, `TELETAP_DROP_REASON`,
           `TELETAP_CONTAINER`, `TELETAP_PID`, `TELETAP_TID`, `TELETAP_PARENT_PID`, `TELETAP_COMMAND`,
           `TELETAP_EXECUTABLE`, `TELETAP_ARGS` (repeated, one per argument), `TELETAP_EXIT_CODE`,
           `TELETAP_SIGNAL`, `TELETAP_SYSCALL`, `TELETAP_PATH`,

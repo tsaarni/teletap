@@ -25,7 +25,7 @@ The pcapng file holds:
 
 - Packets of the pod's eth0. Egress is captured after netem, so packets an egress fault drops never show; ingress faults act on the host veth, before eth0. Names of pod and Service IPs (`tshark -N n`).
 - Comments on the first packet of each TCP/UDP flow: `Service DNAT: api.shop.svc:80 -> api-x.shop.pod 10.244.1.7:8080` (often on the SYN-ACK: kube-proxy's NAT entry comes after the SYN), `SNAT: peer sees source ip:port`, `socket owner: curl pid 123 (container web)`.
-- Events as systemd journal entries between the packets: the pod's TCP events, container and process events, threshold events of recordings (see [events.md](events.md)), the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
+- Events as systemd journal entries between the packets: the pod's TCP events except `tcp.state` (the TCP flags of the packets show state changes; stream them with `tt.events()`), container and process events, threshold events of recordings (see [events.md](events.md)), the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
 - TLS keys (`tls_keys=True`) for handshakes in the capture: from Go programs (Go 1.18+, stripped binaries too) with no setup, taken from `crypto/tls` by a uprobe set when the capture starts or the process starts; from other programs through the `SSLKEYLOGFILE` (absolute path) of the process owning the socket. Java (JSSE) writes no key log: start the JVM with the agent [extract-tls-secrets](https://github.com/neykov/extract-tls-secrets) (tested with 4.0.0), `-javaagent:/path/extract-tls-secrets-4.0.0.jar=/tmp/keys.log`, and set `SSLKEYLOGFILE=/tmp/keys.log` to the same path for teletap; with the agent attached to a running JVM there is no `SSLKEYLOGFILE`. The `tls keys:` line of the stop summary counts the handshakes with keys per source and says why the others have none; Go binaries that could not be probed are listed with the reason.
 - tshark and Wireshark automatically decrypt TLS on any port with the keys in the file.
 
@@ -36,8 +36,8 @@ Plugin fields are `teletap.` and the journal field name in lower case without `T
 | `teletap.event_name` | the names in [events.md](events.md) except `syscall.error`, and `fault.active` (at start), `fault.installed`, `fault.updated`, `fault.removed`, `fault.expired`, `fault.counters` (at end), `capture.stop` |
 | `teletap.message` | one-line summary, also the Info column |
 | `teletap.source_address`, `.source_port`, `.destination_address`, `.destination_port`, `.network_transport` | the source of socket events is the pod's end; ports are numbers |
-| `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection; `CLOSE -> SYN_SENT` has none (no local port yet) |
-| `teletap.tcp_state`, `.tcp_old_state`, `.duration_ms`, `.drop_reason` | TCP state after and before, connect time, kernel drop reason |
+| `teletap.community_id` | [Community ID](https://github.com/corelight/community-id-spec) of the connection |
+| `teletap.tcp_state`, `.duration_ms`, `.drop_reason` | TCP state after the event, connect time, kernel drop reason |
 | `teletap.container`, `.pid`, `.command`, `.exit_code`, `.reason` | container events; `reason` as in the Kubernetes container status (`Completed`, `Error`, `OOMKilled`) |
 | `teletap.parent_pid`, `.executable`, `.args`, `.signal` | process events; `args` repeated, one per argument |
 | `teletap.tid`, `.syscall`, `.path` | held thread events, with `.fault_name` and, on `thread.resumed`, `.duration_ms` held |

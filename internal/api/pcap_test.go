@@ -79,13 +79,12 @@ func TestEventNote(t *testing.T) {
 			"EVENT_NAME=tcp.connect NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=10.0.0.1 SOURCE_PORT=40000 " +
 				"DESTINATION_ADDRESS=10.0.0.2 DESTINATION_PORT=80 COMMUNITY_ID=1:3k1SoWXs/FltHw2aBCgUTgbDQF4= " +
 				"TCP_STATE=ESTABLISHED DURATION_MS=1.234"},
-		{event.Event{EventName: event.TCPState, Transport: "tcp", SrcAddress: "fd00::1", SrcPort: 80,
-			DstAddress: "fd00::2", DstPort: 5000, CommunityID: "1:P8rC/OhoM9wI549ouPldUnZ5UzM=",
-			TCPState: "CLOSE_WAIT", TCPOldState: "ESTABLISHED"},
-			"TCP state [fd00::1]:80 -> [fd00::2]:5000: ESTABLISHED -> CLOSE_WAIT",
-			"EVENT_NAME=tcp.state NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=fd00::1 SOURCE_PORT=80 " +
+		{event.Event{EventName: event.TCPResetSent, Transport: "tcp", SrcAddress: "fd00::1", SrcPort: 80,
+			DstAddress: "fd00::2", DstPort: 5000, CommunityID: "1:P8rC/OhoM9wI549ouPldUnZ5UzM=", TCPState: "CLOSE_WAIT"},
+			"TCP RST sent [fd00::1]:80 -> [fd00::2]:5000 (CLOSE_WAIT)",
+			"EVENT_NAME=tcp.reset_sent NETWORK_TRANSPORT=tcp SOURCE_ADDRESS=fd00::1 SOURCE_PORT=80 " +
 				"DESTINATION_ADDRESS=fd00::2 DESTINATION_PORT=5000 COMMUNITY_ID=1:P8rC/OhoM9wI549ouPldUnZ5UzM= " +
-				"TCP_STATE=CLOSE_WAIT TCP_OLD_STATE=ESTABLISHED"},
+				"TCP_STATE=CLOSE_WAIT"},
 		{event.Event{EventName: event.SkbDrop, Transport: "tcp", SrcAddress: "10.0.0.2", SrcPort: 80,
 			DstAddress: "10.0.0.1", DropReason: "NO_SOCKET"},
 			"kernel drop TCP 10.0.0.2:80 -> 10.0.0.1: NO_SOCKET (no socket for the port)",
@@ -239,6 +238,27 @@ func TestForward(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestEventAnnotatorSkipsTCPState(t *testing.T) {
+	s := &Server{Faults: fault.New(nil, nil), Events: event.NewHub()}
+	a := s.eventAnnotator("demo/a")
+	defer a.Close()
+	out := make(chan inspect.Note, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Events(ctx, out)
+	for _, name := range []string{event.TCPState, event.TCPRetransmit} {
+		s.Events.Publish(&event.Event{Pod: "demo/a", EventName: name, Transport: "tcp", SrcAddress: "10.0.0.1", SrcPort: 1})
+	}
+	select {
+	case n := <-out:
+		if n.Message != "TCP retransmit 10.0.0.1:1 -> *" {
+			t.Errorf("note %q", n.Message)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no note")
+	}
 }
 
 func TestAnnotatorStart(t *testing.T) {
