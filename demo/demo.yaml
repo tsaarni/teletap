@@ -1,5 +1,6 @@
 # Demo for teletap: clients sending steady load to echoserver.
-#   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive)
+#   client     -> Service echo:80  -> echoserver:8080 (HTTP, keep-alive), one
+#                 pod on each worker node
 #   tls-client -> Service echo:443 -> echoserver:8443 (HTTPS, a new connection
 #                 per request, reset when closed: RSTs alone do not show that
 #                 a close="reset" fault acted)
@@ -87,7 +88,7 @@ metadata:
   name: client
   namespace: demo
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: client
@@ -96,6 +97,15 @@ spec:
       labels:
         app: client
     spec:
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: client
+        # Without it, pods of the old ReplicaSet count in a rollout.
+        matchLabelKeys: [pod-template-hash]
       containers:
       - name: client
         image: teletap-demo-client:latest

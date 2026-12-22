@@ -30,6 +30,6 @@ teletap has a REST API on each node ([API reference](https://editor.swagger.io/?
 make cluster deploy demo
 ```
 
-This creates a kind cluster with teletap and a small demo application. The scripts in [demo/](demo/) show the features step by step: run `python3 demo/network.py`, `demo/cgroup.py`, `demo/files.py` or `demo/capture.py`.
+This creates a kind cluster with teletap and a small demo application. The scripts in [demo/](demo/) show the features step by step: run `python3 demo/network.py`, `demo/nodes.py`, `demo/cgroup.py`, `demo/files.py` or `demo/capture.py`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development.

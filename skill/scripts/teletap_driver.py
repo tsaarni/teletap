@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures as _futures
 import contextlib as _contextlib
 import functools as _functools
+import http.client as _httpclient
 import io as _io
 import json as _json
 import os as _os
@@ -39,7 +40,7 @@ class TeletapError(Exception):
         self.status = status
 
 
-class _ConnectionLost(Exception):
+class _ConnectionLost(TeletapError):
     pass
 
 
@@ -47,18 +48,24 @@ Column = tuple[str, "str | Callable[[dict], Any]"]
 
 
 class Table(list):
-    def __init__(self, rows: Any = (), columns: tuple[Column, ...] = ()):
+    """Rows as dicts. errors has "node: error" for each node whose rows are missing."""
+
+    def __init__(self, rows: Any = (), columns: tuple[Column, ...] = (), errors: Any = ()):
         super().__init__(rows)
         self.columns = columns
+        self.errors: list[str] = list(errors)
 
     def __getitem__(self, i: Any) -> Any:
         v = super().__getitem__(i)
-        return Table(v, self.columns) if isinstance(i, slice) else v
+        return Table(v, self.columns, self.errors) if isinstance(i, slice) else v
 
     def where(self, **match: Any) -> Table:
-        return Table((r for r in self if _matches(r, match)), self.columns)
+        return Table((r for r in self if _matches(r, match)), self.columns, self.errors)
 
     def __repr__(self) -> str:
+        return "\n".join([self._rows_text(), *(f"ERROR {e}" for e in self.errors)])
+
+    def _rows_text(self) -> str:
         if not self:
             return "(no rows)"
         cols = self.columns or tuple(
@@ -449,13 +456,14 @@ class Recording(dict):
         return "\n".join(lines)
 
     def _query(self, path: str, last_s: float | None, from_: Any, to: Any, pods: Any,
-               containers: Any, fields: Any) -> list:  # fmt: skip
+               containers: Any, fields: Any) -> Table:  # fmt: skip
         assert self._tt
         params = _params(last_s=last_s, pods=pods, containers=containers, fields=fields,
                          **{"from": _time_param(from_), "to": _time_param(to)})  # fmt: skip
         url = "/recordings/" + _urlparse.quote(self["name"], safe="") + path
-        rows = []
-        for n, rs in self._tt._each("GET", url, params=params, missing_ok=True):
+        per_node, errors = self._tt._each("GET", url, params=params, missing_ok=True)
+        rows = Table(errors=_error_list(errors))
+        for n, rs in per_node:
             for p in rs:
                 for c in p["containers"]:
                     row = {k: v for k, v in p.items() if k != "containers"}
@@ -469,14 +477,17 @@ class Recording(dict):
         The window is last_s or from_/to (datetime or RFC 3339)."""
         rows = self._query("/samples", last_s, from_, to, pods, containers, fields)
         return Table(
-            sorted(rows, key=lambda r: (r["time"], r["pod"], r["container"])), SAMPLE_COLUMNS
+            sorted(rows, key=lambda r: (r["time"], r["pod"], r["container"])),
+            SAMPLE_COLUMNS,
+            rows.errors,
         )
 
     def summary(self, last_s: float | None = None, from_: Any = None, to: Any = None,
                 pods: Any = None, containers: Any = None, fields: Any = None) -> Table:  # fmt: skip
         """Per container over the window: gauges as {min, avg, max, p95, last}, counters {delta}."""
         rows = self._query("/summary", last_s, from_, to, pods, containers, fields)
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["container"])), SUMMARY_COLUMNS)
+        rows_by_pod = sorted(rows, key=lambda r: (r["pod"], r["container"]))
+        return Table(rows_by_pod, SUMMARY_COLUMNS, rows.errors)
 
     def refresh(self) -> Recording:
         """The recording as it is now."""
@@ -567,9 +578,40 @@ def _time_param(t: Any) -> Any:
     return t.isoformat()
 
 
-class Faults(list):
+class _PerNode(list):
+    """Items merged over the nodes. errors has "node: error" for each node that failed."""
+
+    _empty = "(none)"
+
+    def __init__(self, items: Any = (), errors: Any = ()):
+        super().__init__(items)
+        self.errors: list[str] = list(errors)
+
     def __repr__(self) -> str:
-        return "\n".join(map(repr, self)) or "(no faults)"
+        items = list(map(repr, self)) or [self._empty]
+        return "\n".join([*items, *(f"ERROR {e}" for e in self.errors)])
+
+
+class Faults(_PerNode):
+    _empty = "(no faults)"
+
+
+class Recordings(_PerNode):
+    _empty = "(no recordings)"
+
+
+_P = TypeVar("_P", bound=_PerNode)
+
+
+def _error_list(errors: dict[str, str]) -> list[str]:
+    return [f"{node}: {e}" for node, e in errors.items()]
+
+
+def _all_nodes(result: _P) -> _P:
+    """Returns result, or raises if a node failed: for calls that must take effect everywhere."""
+    if result.errors:
+        raise TeletapError(", ".join(result.errors))
+    return result
 
 
 def fault_spec(name: str, pods: Any = None, peers: Any = None, *, ports: Any = None,
@@ -615,15 +657,73 @@ def _spec(f: dict) -> dict:
 
 
 class Node:
-    def __init__(self, name: str, url: str, proc: _subprocess.Popen | None = None):
-        self.name, self.url, self.proc = name, url.rstrip("/"), proc
+    """The daemon of one node. forward starts a port-forward to it, again whenever it is lost."""
+
+    def __init__(
+        self,
+        name: str,
+        url: str | None = None,
+        forward: Callable[[str], tuple[str, _subprocess.Popen]] | None = None,
+    ):
+        self.name, self.url = name, url.rstrip("/") if url else None
+        self.proc: _subprocess.Popen | None = None
+        self._forward, self._lock = forward, _threading.Lock()
+        self._error, self._retry_at = "not connected", 0.0
 
     def __repr__(self) -> str:
-        return f"<Node {self.name} {self.url}>"
+        return f"<Node {self.name} {self.url or 'down: ' + self._error}>"
+
+    def connect(self, lost: str | None = None) -> str:
+        """Returns the URL of a port-forward other than the lost one, which it replaces.
+
+        Raises when the node cannot be reached, for a while without trying again."""
+        with self._lock:
+            if self._forward is None:
+                return self.url or ""
+            if self.url and self.url != lost:
+                return self.url
+            self.close()
+            start = _time.monotonic()
+            if start < self._retry_at:
+                raise _ConnectionLost(f"{self.name}: {self._error}")
+            try:
+                self.url, self.proc = self._forward(self.name)
+            except TeletapError as e:
+                # Waiting for a dead node takes long: do not let every call pay for it.
+                now = _time.monotonic()
+                self._error, self._retry_at = str(e), now + 2 * (now - start)
+                raise _ConnectionLost(f"{self.name}: {e}") from None
+            return self.url
+
+    def _retry(self, call: Callable[[str], Any]) -> Any:
+        url = self.url or self.connect()
+        try:
+            return call(url)
+        except _ConnectionLost:
+            return call(self.connect(url))
 
     def open(self, method: str, path: str, body: Any = None, params: Any = None,
              timeout: float | None = 30, headers: dict | None = None) -> Any:  # fmt: skip
-        url = self.url + path
+        return self._retry(
+            lambda url: self._open(url, method, path, body, params, timeout, headers)
+        )
+
+    def json(self, method: str, path: str, body: Any = None, params: Any = None,
+             timeout: float = 30) -> Any:  # fmt: skip
+        def call(url: str) -> Any:
+            try:
+                with self._open(url, method, path, body, params, timeout) as resp:
+                    return _json.load(resp)
+            except TimeoutError:
+                raise TeletapError(f"{self.name}: {method} {path}: timed out") from None
+            except (_httpclient.HTTPException, ConnectionError) as e:
+                raise _ConnectionLost(f"{self.name}: {e}") from None
+
+        return self._retry(call)
+
+    def _open(self, url: str, method: str, path: str, body: Any, params: Any,
+              timeout: float | None, headers: dict | None = None) -> Any:  # fmt: skip
+        url += path
         if params:
             url += "?" + _urlparse.urlencode([(k, v) for k, v in params if v is not None])
         data, ctype = body, "application/octet-stream"
@@ -641,20 +741,16 @@ class Node:
             with _contextlib.suppress(ValueError, KeyError):
                 msg = _json.loads(msg)["error"]
             raise TeletapError(f"{self.name}: {method} {path}: {msg}", e.code) from None
-        except (_urlerror.URLError, ConnectionError) as e:
+        except TimeoutError:
+            raise TeletapError(f"{self.name}: {method} {path}: timed out") from None
+        except (_urlerror.URLError, _httpclient.HTTPException, ConnectionError) as e:
             raise _ConnectionLost(f"{self.name}: {e}") from None
-
-    def json(self, method: str, path: str, body: Any = None, params: Any = None,
-             timeout: float = 30) -> Any:  # fmt: skip
-        with self.open(method, path, body, params, timeout) as resp:
-            return _json.load(resp)
 
     def close(self) -> None:
         if self.proc:
-            with _contextlib.suppress(OSError):
-                self.proc.stdin.close()  # type: ignore[union-attr]
-            self.proc.wait()
-            self.proc = None
+            _stop_forward(self.proc)
+            # Another node's port-forward may get the port.
+            self.proc = self.url = None
 
 
 _FORWARD = """"$@" >/dev/null 2>&1 &
@@ -662,6 +758,12 @@ k=$!
 read _
 kill $k 2>/dev/null
 """
+
+
+def _stop_forward(proc: _subprocess.Popen) -> None:
+    with _contextlib.suppress(OSError):
+        proc.stdin.close()  # type: ignore[union-attr]
+    proc.wait()
 
 
 class Teletap:
@@ -675,7 +777,8 @@ class Teletap:
         self._connect()
 
     def __repr__(self) -> str:
-        return f"<Teletap {self.context or '(current context)'}: {[n.name for n in self.nodes]}>"
+        nodes = [n.name if n.url else f"{n.name} (down)" for n in self.nodes]
+        return f"<Teletap {self.context or '(current context)'}: {nodes}>"
 
     def close(self) -> None:
         """Stops the running event streams and captures of this Teletap, and the port-forwards."""
@@ -703,99 +806,140 @@ class Teletap:
         return ["kubectl", *(["--context", self.context] if self.context else []),
                 "-n", self.namespace]  # fmt: skip
 
+    def _running(self, *args: str) -> list[tuple[str, str]]:
+        """The node and name of each running teletap pod, narrowed by kubectl args."""
+        out = _subprocess.run([*self._kubectl(), "get", "pods", "-l", self.selector, "-o", "json",
+                               *args], capture_output=True, text=True)  # fmt: skip
+        if out.returncode != 0:
+            raise TeletapError(f"kubectl get pods: {out.stderr.strip()}")
+        return sorted(
+            (p["spec"].get("nodeName", "?"), p["metadata"]["name"])
+            for p in _json.loads(out.stdout)["items"]
+            if p["status"].get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")
+        )
+
     def _connect(self) -> None:
-        self._close_nodes()
         if self.urls:
             self.nodes = [Node(u, u) for u in self.urls]
             return
-        out = _subprocess.run([*self._kubectl(), "get", "pods", "-l", self.selector, "-o", "json"],
-                              capture_output=True, text=True)  # fmt: skip
-        if out.returncode != 0:
-            raise TeletapError(f"kubectl get pods: {out.stderr.strip()}")
-        pods = sorted(
-            (p["spec"].get("nodeName", "?"), p["metadata"]["name"])
-            for p in _json.loads(out.stdout)["items"]
-            if p["status"].get("phase") == "Running"
-        )
+        names = sorted({node for node, _ in self._running()})
         if self.only:
-            pods = [p for p in pods if p[0] in self.only]
-        if not pods:
+            names = [n for n in names if n in self.only]
+        if not names:
             raise TeletapError(
                 f"no running pods with labels {self.selector!r} in namespace {self.namespace!r}"
             )
-        for node, pod in pods:
-            with _socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
-            cmd = [*self._kubectl(), "port-forward", f"pod/{pod}", f"{port}:{self.port}"]
-            proc = _subprocess.Popen(["sh", "-c", _FORWARD, "sh", *cmd], stdin=_subprocess.PIPE)
-            self.nodes.append(Node(node, f"http://127.0.0.1:{port}", proc))
-        for n in self.nodes:
-            _wait_port(n)
+        self.nodes = [Node(n, forward=self._forward) for n in names]
+
+        def connect(n: Node) -> TeletapError | None:
+            try:
+                n.connect()
+            except TeletapError as e:
+                return e
+            return None
+
+        with _futures.ThreadPoolExecutor(len(self.nodes)) as ex:
+            errors = list(ex.map(connect, self.nodes))
+        # The nodes that are down report it in every call.
+        if all(errors):
+            raise TeletapError(", ".join(map(str, errors)))
+
+    def _forward(self, node: str) -> tuple[str, _subprocess.Popen]:
+        """Starts a port-forward to the teletap pod now on node. Returns its URL and process."""
+        pods = self._running(f"--field-selector=spec.nodeName={node}")
+        if not pods:
+            raise TeletapError("no running teletap pod on this node")
+        with _socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        cmd = [*self._kubectl(), "port-forward", f"pod/{pods[0][1]}", f"{port}:{self.port}"]
+        proc = _subprocess.Popen(["sh", "-c", _FORWARD, "sh", *cmd], stdin=_subprocess.PIPE)
+        try:
+            _wait_port(port)
+        except TeletapError:
+            _stop_forward(proc)
+            raise
+        return f"http://127.0.0.1:{port}", proc
 
     def _each(self, method: str, path: str, body: Any = None, params: Any = None,
-              missing_ok: bool = False, timeout: float = 30) -> list:  # fmt: skip
-        """Call every node. With missing_ok, skip nodes answering 404; raise if all do."""
+              missing_ok: bool = False,
+              timeout: float = 30) -> tuple[list[tuple[Node, Any]], dict[str, str]]:  # fmt: skip
+        """Calls every node. Returns the answers, and the errors by name of the nodes that failed.
+
+        Raises if no node answers. With missing_ok, a node answering 404 is left out."""
 
         def call(n: Node) -> Any:
             try:
                 return n.json(method, path, body, params, timeout)
             except TeletapError as e:
-                if missing_ok and e.status == 404:
-                    return None
-                raise
+                return e
 
-        def all_nodes() -> list:
-            with _futures.ThreadPoolExecutor(len(self.nodes)) as ex:
-                fs = [ex.submit(call, n) for n in self.nodes]
-                out = [(n, f.result()) for n, f in zip(self.nodes, fs, strict=True)]
-            found = [(n, r) for n, r in out if r is not None]
-            if missing_ok and not found:
+        with _futures.ThreadPoolExecutor(len(self.nodes)) as ex:
+            answers = list(zip(self.nodes, ex.map(call, self.nodes), strict=True))
+        found = [(n, a) for n, a in answers if not isinstance(a, TeletapError)]
+        failed = [(n, a) for n, a in answers if isinstance(a, TeletapError)]
+        if missing_ok:
+            failed = [(n, e) for n, e in failed if e.status != 404]
+        errors = {n.name: str(e).removeprefix(f"{n.name}: ") for n, e in failed}
+        if not found:
+            if not failed:
                 raise TeletapError(f"{path}: not found", 404)
-            return found
-
-        try:
-            return all_nodes()
-        except _ConnectionLost:
-            self._connect()
-            return all_nodes()
+            # Nodes refusing a request for the same reason make one message.
+            by_text = {text: f"{node}: {text}" for node, text in reversed(errors.items())}
+            status = next((e.status for _, e in failed if e.status), None)
+            raise TeletapError(", ".join(reversed(by_text.values())), status)
+        return found, errors
 
     def _one(self, method: str, path: str, body: Any = None, params: Any = None) -> Any:
-        try:
-            return self.nodes[0].json(method, path, body, params)
-        except _ConnectionLost:
-            self._connect()
-            return self.nodes[0].json(method, path, body, params)
+        """Calls the first node that can be reached, for what every node knows."""
+        errors = []
+        for n in self.nodes:
+            try:
+                return n.json(method, path, body, params)
+            except TeletapError as e:
+                if e.status is not None:
+                    raise
+                errors.append(str(e))
+        raise TeletapError(", ".join(errors))
 
     def _rows(self, method: str, path: str, body: Any = None, params: Any = None,
-              timeout: float = 30) -> list:  # fmt: skip
-        return [dict(r, node=n.name) for n, rs in self._each(method, path, body, params,
-                                                             timeout=timeout)
-                for r in rs]  # fmt: skip
+              timeout: float = 30) -> Table:  # fmt: skip
+        per_node, errors = self._each(method, path, body, params, timeout=timeout)
+        rows = (dict(r, node=n.name) for n, rs in per_node for r in rs)
+        return Table(rows, errors=_error_list(errors))
 
-    def _faults(self, per_node: Any) -> Faults:
-        merged: dict[str, Fault] = {}
-        for node, faults in per_node:
-            for f in faults:
-                status = f.pop("status")
-                m = merged.setdefault(f["name"], Fault({**f, "status": {}}))
+    def _faults(self, per_node: Any, errors: dict[str, str]) -> Faults:
+        return Faults(self._merge(Fault, per_node, errors), _error_list(errors))
+
+    def _merge(self, kind: Any, per_node: Any, errors: dict[str, str]) -> list:
+        """One item per name, with the status of each node, or its error if the node failed."""
+        merged: dict[str, Any] = {}
+        for node, items in per_node:
+            for i in items:
+                status = i.pop("status")
+                m = merged.setdefault(i["name"], kind({**i, "status": {}}))
                 m._tt = self
                 m["status"][node.name] = status
-        return Faults(merged.values())
+        for m in merged.values():
+            m["status"].update({node: {"error": e} for node, e in errors.items()})
+        return list(merged.values())
 
     @staticmethod
     def _check(faults: Faults) -> Faults:
-        errors = [f"{f['name']} on {e}" for f in faults for e in f.errors()]
+        errors = faults.errors + [f"{f['name']} on {e}" for f in faults for e in f.errors()
+                                  if e not in faults.errors]  # fmt: skip
         if errors:
             raise TeletapError(", ".join(errors))
         return faults
 
     def info(self) -> Table:
-        return Table((r for _, r in self._each("GET", "/")), INFO_COLUMNS)
+        per_node, errors = self._each("GET", "/")
+        return Table((r for _, r in per_node), INFO_COLUMNS, _error_list(errors))
 
     def pods(self, pods: Any = None) -> Table:
         rows = self._rows("GET", "/pods", params=_params(pods=pods))
-        return Table(sorted(rows, key=lambda p: (p["namespace"], p["name"])), POD_COLUMNS)
+        return Table(sorted(rows, key=lambda p: (p["namespace"], p["name"])), POD_COLUMNS,
+                     rows.errors)  # fmt: skip
 
     def services(self, services: Any = None) -> Table:
         rows = self._one("GET", "/services", params=_params(services=services))
@@ -818,41 +962,35 @@ class Teletap:
         return names
 
     def faults(self) -> Faults:
-        return self._faults(self._each("GET", "/faults"))
+        return self._faults(*self._each("GET", "/faults"))
 
     def get(self, name: str) -> Fault:
-        for f in self.faults():
+        faults = self.faults()
+        for f in faults:
             if f["name"] == name:
                 return f
-        raise TeletapError(f"fault {name!r} not found")
+        raise TeletapError(", ".join([f"fault {name!r} not found", *faults.errors]))
 
     def set(self, name: str, pods: Any, peers: Any = None, *, check: bool = True,
             **params: Any) -> Fault:  # fmt: skip
         spec = fault_spec(name, pods, peers, **params)
         path = "/faults/" + _urlparse.quote(name, safe="")
-        faults = self._faults((n, [f]) for n, f in self._each("PUT", path, spec))
+        per_node, errors = self._each("PUT", path, spec)
+        faults = self._faults([(n, [f]) for n, f in per_node], errors)
         return (self._check(faults) if check else faults)[0]
 
     def apply(self, faults: list[dict], check: bool = True) -> Faults:
         specs = [_spec(f) for f in faults]
-        merged = self._faults(self._each("PUT", "/faults", specs))
+        merged = self._faults(*self._each("PUT", "/faults", specs))
         return self._check(merged) if check else merged
 
     def delete(self, name: str) -> Fault:
         path = "/faults/" + _urlparse.quote(name, safe="")
-        removed = []
-        for n in self.nodes:
-            try:
-                removed.append((n, [n.json("DELETE", path)]))
-            except TeletapError as e:
-                if e.status != 404:
-                    raise
-        if not removed:
-            raise TeletapError(f"fault {name!r} not found")
-        return self._faults(removed)[0]
+        per_node, errors = self._each("DELETE", path, missing_ok=True)
+        return _all_nodes(self._faults([(n, [f]) for n, f in per_node], errors))[0]
 
     def clear(self) -> Faults:
-        return self._faults(self._each("DELETE", "/faults"))
+        return _all_nodes(self._faults(*self._each("DELETE", "/faults")))
 
     @_contextlib.contextmanager
     def scenario(self, *faults: dict) -> Iterator[Faults]:
@@ -860,17 +998,15 @@ class Teletap:
         try:
             yield self.apply(list(faults))
         finally:
-            self.apply(previous, check=False)
+            _all_nodes(self.apply(previous, check=False))
 
-    def _recordings(self, per_node: Any) -> list[Recording]:
-        merged: dict[str, Recording] = {}
-        for node, recs in per_node:
-            for r in recs:
-                status = r.pop("status")
-                m = merged.setdefault(r["name"], Recording({**r, "status": {}}))
-                m._tt = self
-                m["status"][node.name] = status
-        return list(merged.values())
+    def _recordings(self, per_node: Any, errors: dict[str, str]) -> Recordings:
+        return Recordings(self._merge(Recording, per_node, errors), _error_list(errors))
+
+    def _recording(self, method: str, name: str, spec: dict | None = None) -> Recordings:
+        path = "/recordings/" + _urlparse.quote(name, safe="")
+        per_node, errors = self._each(method, path, spec, missing_ok=method != "PUT")
+        return self._recordings([(n, [r]) for n, r in per_node], errors)
 
     def record(self, name: str, pods: Any, containers: Any = None, *, interval_s: float = 1,
                ttl_s: float | None = None, processes: Any = None, smaps: str | None = None,
@@ -885,29 +1021,26 @@ class Teletap:
                 "files": _as_list(files), "perf": perf or None,
                 "thresholds": thresholds}  # fmt: skip
         spec = {k: v for k, v in spec.items() if v not in (None, [])}
-        path = "/recordings/" + _urlparse.quote(name, safe="")
-        return self._recordings((n, [r]) for n, r in self._each("PUT", path, spec))[0]
+        return _all_nodes(self._recording("PUT", name, spec))[0]
 
-    def recordings(self) -> list[Recording]:
-        return self._recordings(self._each("GET", "/recordings"))
+    def recordings(self) -> Recordings:
+        return self._recordings(*self._each("GET", "/recordings"))
 
     def recording(self, name: str) -> Recording:
-        path = "/recordings/" + _urlparse.quote(name, safe="")
-        return self._recordings((n, [r]) for n, r in self._each("GET", path, missing_ok=True))[0]
+        return self._recording("GET", name)[0]
 
     def delete_recording(self, name: str) -> Recording:
-        path = "/recordings/" + _urlparse.quote(name, safe="")
-        return self._recordings((n, [r]) for n, r in self._each("DELETE", path, missing_ok=True))[0]
+        return _all_nodes(self._recording("DELETE", name))[0]
 
-    def clear_recordings(self) -> list[Recording]:
-        return self._recordings(self._each("DELETE", "/recordings"))
+    def clear_recordings(self) -> Recordings:
+        return _all_nodes(self._recordings(*self._each("DELETE", "/recordings")))
 
     def kill(self, pods: Any, peers: Any = None, ports: Any = None, fin: bool = False) -> Table:
         body = {"pods": _as_list(pods), "peers": _as_list(peers), "ports": _as_list(ports)}
         if fin:
             body["fin"] = True
         rows = self._rows("POST", "/kill", body)
-        return Table(rows, KILL_COLUMNS)
+        return Table(rows, KILL_COLUMNS, rows.errors)
 
     def sockets(self, pods: Any = None, peers: Any = None, ports: Any = None,
                 proto: str | None = None, states: Any = None,
@@ -920,7 +1053,8 @@ class Teletap:
                 rip = (r.get("remote") or {}).get("ip")
                 if rip and rip in names:
                     r["remote_name"] = names[rip]
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["pid"], r["fd"])), SOCKET_COLUMNS)
+        return Table(sorted(rows, key=lambda r: (r["pod"], r["pid"], r["fd"])), SOCKET_COLUMNS,
+                     rows.errors)  # fmt: skip
 
     def conntrack(self, pods: Any = None, peers: Any = None, ports: Any = None,
                   flush: bool = False, resolve: bool = True) -> Table:  # fmt: skip
@@ -936,7 +1070,7 @@ class Teletap:
                 nip = (r.get("dnat") or {}).get("ip")
                 if nip and nip in names:
                     r["dnat_name"] = names[nip]
-        return Table(rows, CONNTRACK_COLUMNS)
+        return Table(rows, CONNTRACK_COLUMNS, rows.errors)
 
     def stats(self, pods: Any = None, containers: Any = None, *, window_s: float = 1,
               processes: Any = None, smaps: str | None = None, threads: Any = None,
@@ -949,7 +1083,8 @@ class Teletap:
                          smaps=smaps, threads=threads, mountpoints=mountpoints, files=files,
                          perf="true" if perf else None, fields=fields)  # fmt: skip
         rows = []
-        for p in self._rows("GET", "/stats", params=params, timeout=window_s + 30):
+        per_pod = self._rows("GET", "/stats", params=params, timeout=window_s + 30)
+        for p in per_pod:
             for c in p["containers"]:
                 row = {"pod": p["pod"], "node": p["node"], "time": p["time"],
                        "window_s": p["window_s"], **c}  # fmt: skip
@@ -961,7 +1096,8 @@ class Teletap:
             cols = (*cols[:-1], ("FILESYSTEMS", _filesystems), cols[-1])
         if perf:
             cols = (*cols[:-1], *PERF_COLUMNS, cols[-1])
-        return Table(sorted(rows, key=lambda r: (r["pod"], r["container"])), cols)
+        rows.sort(key=lambda r: (r["pod"], r["container"]))
+        return Table(rows, cols, per_pod.errors)
 
     def wait_running(self, pods: Any, containers: Any = None, timeout: float = 30) -> None:
         """Waits until teletap sees the named containers (or any container) of the pods running.
@@ -994,7 +1130,8 @@ class Teletap:
         params = _params(pods=pods, containers=containers, duration_s=duration_s,
                          processes=processes, frequency_hz=frequency_hz, top=top)  # fmt: skip
         rows = []
-        for p in self._rows("GET", "/profile", params=params, timeout=duration_s + 30):
+        per_pod = self._rows("GET", "/profile", params=params, timeout=duration_s + 30)
+        for p in per_pod:
             for c in p["containers"]:
                 for proc in c.get("processes", []):
                     rows.append({"pod": p["pod"], "node": p["node"], "container": c["container"],
@@ -1003,7 +1140,7 @@ class Teletap:
                                  "functions": Table(proc["functions"], FUNCTION_COLUMNS),
                                  "stacks": Table(proc["stacks"], STACK_COLUMNS)})  # fmt: skip
         rows.sort(key=lambda r: (r["pod"], r["container"], -r["samples"]))
-        return Table(rows, PROFILE_COLUMNS)
+        return Table(rows, PROFILE_COLUMNS, per_pod.errors)
 
     def events(self, pods: Any = None, peers: Any = None, ports: Any = None,
                event_names: Any = None, duration_s: float = 0, containers: Any = None,
@@ -1015,16 +1152,22 @@ class Teletap:
         names = self.ip_names() if resolve else {}
         return self._track(Events(self.nodes, params, names))
 
+    def _find_pod(self, pod: str) -> tuple[Node, dict]:
+        """The one pod that pod selects over all nodes, and its node."""
+        rows = self.pods(pod)
+        if not rows:
+            missing = f"no pod matching {pod!r} on any node"
+            raise TeletapError(", ".join([missing, *rows.errors]), None if rows.errors else 404)
+        if len(rows) > 1:
+            names = [f"{p['namespace']}/{p['name']}" for p in rows]
+            raise TeletapError(f"{pod!r} matches {len(rows)} pods: {names}")
+        for e in rows.errors:
+            print(f"teletap_driver: {pod!r} may match more pods: {e}", file=_sys.stderr)
+        return next(n for n in self.nodes if n.name == rows[0]["node"]), rows[0]
+
     def _pod_file(self, pod: str, container: str | None) -> tuple[Node, str]:
         """The node of the one pod that pod selects, and the URL path of its container's files."""
-        found = [(n, p) for n, ps in self._each("GET", "/pods", params=_params(pods=pod))
-                 for p in ps]  # fmt: skip
-        if not found:
-            raise TeletapError(f"no pod matching {pod!r} on any node", 404)
-        if len(found) > 1:
-            names = [f"{p['namespace']}/{p['name']}" for _, p in found]
-            raise TeletapError(f"{pod!r} matches {len(found)} pods: {names}")
-        node, p = found[0]
+        node, p = self._find_pod(pod)
         names = [c["name"] for c in p["containers"]]
         if container is None:
             if len(names) != 1:
@@ -1159,6 +1302,10 @@ class Teletap:
              proto: str | None = None, duration_s: float = 60, count: int | None = None,
              format: str = "pcapng", snaplen: int | None = None,
              tls_keys: bool = False) -> Capture:  # fmt: skip
+        """Captures the packets of one pod to local file path in the background.
+
+        Raises if pod selects no pod, or several on any nodes."""
+        node, _ = self._find_pod(pod)
         params = _params(pod=pod, peers=peers, ports=ports, proto=proto, duration_s=duration_s,
                          count=count, format=format, snaplen=snaplen,
                          tls_keys="true" if tls_keys else None)  # fmt: skip
@@ -1168,19 +1315,17 @@ class Teletap:
         if old is not None and old.running:
             print(f"teletap_driver: stopping {old!r}", file=_sys.stderr)
             old.stop()
-        cap = _captures[real] = self._track(Capture(self.nodes, pod, path, params))
+        cap = _captures[real] = self._track(Capture(node, pod, path, params))
         return cap
 
 
-def _wait_port(node: Node, timeout: float = 15) -> None:
-    port = int(node.url.rsplit(":", 1)[1])
+def _wait_port(port: int, timeout: float = 15) -> None:
     deadline = _time.monotonic() + timeout
     while _time.monotonic() < deadline:
         with _contextlib.suppress(OSError), _socket.create_connection(("127.0.0.1", port), 0.5):
             return
         _time.sleep(0.1)
-    node.close()
-    raise TeletapError(f"port-forward to teletap on {node.name} did not come up")
+    raise TeletapError("port-forward to teletap did not come up")
 
 
 def _feature(info: dict, name: str) -> str:
@@ -1326,35 +1471,26 @@ class Events(_Stream):
 
 
 class Capture(_Stream):
-    def __init__(self, nodes: list[Node], pod: str, path: str, params: list) -> None:
+    def __init__(self, node: Node, pod: str, path: str, params: list) -> None:
         super().__init__()
-        self.pod, self.path, self.bytes, self.node = pod, path, 0, None
-        self._start(self._read, nodes, params)
+        self.pod, self.path, self.bytes, self.node = pod, path, 0, node.name
+        self._start(self._read, node, params)
 
-    def _read(self, nodes: list[Node], params: list) -> None:
-        for node in nodes:
-            try:
-                resp = node.open("GET", "/pcap", params=params, timeout=None)
-            except TeletapError as e:
-                if e.status == 404:
-                    continue
-                raise
-            self.node = node.name
-            # Only whole blocks go to the file, so readers never see a cut one.
-            buf, pcapng = b"", None
-            with self._keep(resp), open(self.path, "wb") as f:
-                while chunk := resp.read1(65536):
-                    buf += chunk
-                    if pcapng is None and len(buf) >= 4:
-                        pcapng = buf[:4] == b"\x0a\x0d\x0d\x0a"
-                    n = _whole_blocks(buf, pcapng, start=self.bytes == 0)
-                    if n:
-                        f.write(buf[:n])
-                        f.flush()
-                        self.bytes += n
-                        buf = buf[n:]
-            return
-        raise TeletapError(f"no pod matching {self.pod!r} on any node")
+    def _read(self, node: Node, params: list) -> None:
+        resp = node.open("GET", "/pcap", params=params, timeout=None)
+        # Only whole blocks go to the file, so readers never see a cut one.
+        buf, pcapng = b"", None
+        with self._keep(resp), open(self.path, "wb") as f:
+            while chunk := resp.read1(65536):
+                buf += chunk
+                if pcapng is None and len(buf) >= 4:
+                    pcapng = buf[:4] == b"\x0a\x0d\x0d\x0a"
+                n = _whole_blocks(buf, pcapng, start=self.bytes == 0)
+                if n:
+                    f.write(buf[:n])
+                    f.flush()
+                    self.bytes += n
+                    buf = buf[n:]
 
     def wait(self, timeout: float = 70) -> Capture:
         for t in self._threads:
@@ -1384,7 +1520,7 @@ class Capture(_Stream):
     def __repr__(self) -> str:
         state = "running" if self.running else "done"
         err = f" errors={self.errors}" if self.errors else ""
-        where = f"{self.pod} on {self.node or '?'} -> {self.path}"
+        where = f"{self.pod} on {self.node} -> {self.path}"
         return f"<Capture {where}: {state}, {self.bytes} bytes{err}>"
 
 

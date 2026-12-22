@@ -22,7 +22,7 @@ make logs                   # follow the teletap logs of all nodes
 make clean                  # delete the cluster
 ```
 
-The demo in namespace `demo`: `client` (HTTP to Service `echo`, keep-alive), `tls-client` (HTTPS, a connection per request) and `echoserver`. Certificates are generated into `demo/certs/` with [certyaml](https://github.com/tsaarni/certyaml).
+The demo in namespace `demo`: `client` (HTTP to Service `echo`, keep-alive, a pod on each worker), `tls-client` (HTTPS, a connection per request) and `echoserver`. Certificates are generated into `demo/certs/` with [certyaml](https://github.com/tsaarni/certyaml).
 
 Use teletap through the API (`internal/api/openapi.yaml`) or the Python driver for all nodes (`skill/SKILL.md`), from a script or a [pysess](https://github.com/tsaarni/pysess) session:
 

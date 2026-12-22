@@ -18,6 +18,7 @@ cap.tshark("-Y", "frame.comment or teletap or http2.headers", "-T", "fields",
            "-e", "http2.headers.status")
 ```
 
+- `pod` selects one pod: `tt.pcap()` raises if it matches none, or several on any nodes. For all replicas, start a capture per pod, each to its own file.
 - A new capture to the file of a running capture stops the running one, as two would mix their blocks. `tt.close()` stops the captures and event streams of `tt`.
 - Read captures with `cap.tshark(*args)`: it reads the file, turns on Community ID (`communityid.hash`) and adds the Wireshark plugin `wireshark/teletap.lua` in the skill's directory when `tshark -G plugins` does not list it (both at once fail with a duplicate registration). Without the plugin, tshark rejects `teletap.*` fields. In Wireshark, copy the plugin to its plugins folder. The driver writes whole blocks only, so a running capture can be read.
 
@@ -28,6 +29,8 @@ The pcapng file holds:
 - Events as systemd journal entries between the packets: the pod's TCP events except `tcp.state` (the TCP flags of the packets show state changes; stream them with `tt.events()`), container and process events, threshold events of recordings (see [events.md](events.md)), the injected faults on the pod, and `capture.stop`. Wireshark 5 has no journal dissector, the plugin parses them.
 - TLS keys (`tls_keys=True`) for handshakes in the capture: from Go programs (Go 1.18+, stripped binaries too) with no setup, taken from `crypto/tls` by a uprobe set when the capture starts or the process starts; from other programs through the `SSLKEYLOGFILE` (absolute path) of the process owning the socket. Java (JSSE) writes no key log: start the JVM with the agent [extract-tls-secrets](https://github.com/neykov/extract-tls-secrets) (tested with 4.0.0), `-javaagent:/path/extract-tls-secrets-4.0.0.jar=/tmp/keys.log`, and set `SSLKEYLOGFILE=/tmp/keys.log` to the same path for teletap; with the agent attached to a running JVM there is no `SSLKEYLOGFILE`. The `tls keys:` line of the stop summary counts the handshakes with keys per source and says why the others have none; Go binaries that could not be probed are listed with the reason.
 - tshark and Wireshark automatically decrypt TLS on any port with the keys in the file.
+- Start the capture before the clients connect; keep one capture across test steps.
+- Client on the host: write a key log (`SSLKEYLOGFILE`, Python `SSLContext.keylog_filename`) and add it with `editcap`.
 
 Plugin fields are `teletap.` and the journal field name in lower case without `TELETAP_`. A field without a value is left out.
 

@@ -40,7 +40,9 @@ EOF
 - One `Teletap` is all nodes: each node's daemon acts only on its own pods, and the driver calls every node in parallel. Faults and kills go to all nodes, so they apply wherever the selected pods run (also after they move). Results are merged: rows carry `node`, faults their status per node.
 - `ttd.Teletap(context, nodes=[...])` limits to some nodes; `urls=[...]` talks to daemons directly.
 - Nodes are found as the running pods with label `app=teletap` in namespace `teletap`, port 9050. For a customized deployment: `ttd.Teletap(context, namespace="tools", selector="app.kubernetes.io/name=teletap", port=9051)`.
-- The port-forwards reconnect by themselves after a redeploy, and stop when the session ends. `tt.close()` stops them now, with the event streams and captures of `tt`.
+- When a node fails, the others still answer. Calls that read keep their rows and list the failed nodes in `.errors` (`ERROR node: ...` when printed): check it before concluding that something is missing. Calls that change faults or recordings (`set`, `apply`, `delete`, `clear`, `record`, ...) try every node and then raise if one failed, so the change is in place on the others; `set` and `apply` with `check=False` return it with the errors in the node's status. A call raises when no node answers.
+- A `Teletap` keeps the nodes it found at the start. Make a new one after adding or removing nodes, and set the faults again: a new node or a restarted daemon has none.
+- The port-forward of a node reconnects by itself when lost, as after a redeploy, without disturbing the other nodes. Event streams and captures on the lost node end. All port-forwards stop when the session ends. `tt.close()` stops them now, with the event streams and captures of `tt`.
 - A pysess session exits after an hour without use: start it again with the same commands. Faults and recordings stay on the nodes.
 - Tables (`pods`, `stats`, `sockets`, `conntrack`, `kill`, events, packets) print aligned as the last expression of a step, and are lists of dicts for code: `t.where(state="ESTABLISHED")`, `t[0]["tcp"]`.
 - Addresses are `{"ip": ..., "port": ...}` in the rows (`None` when not connected); tables print them as `ip:port`.
@@ -103,7 +105,7 @@ For all of them:
 - Faults are declarative: they are kept and reconciled, so they apply to pods, containers, processes and connections that appear later. `kill` acts once, on the connections that exist.
 - Faults are ordered: where two faults act on the same packet, file or syscall, the first one in order acts and the later one does not. Each reference says how that shows.
 - `ttl_s=` removes the fault after that many seconds; no default lifetime. `disabled=True` keeps it without installing.
-- `set()` raises if a node cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
+- `set()` raises if a node cannot be reached or cannot resolve the selectors (`check=False` returns the fault with its errors). A fault matching no pods on a node is not an error there: the pods may be on another node.
 - `ttd.fault_spec(...)` builds the JSON the REST API takes (`pods`, `peers`, `ports`, `containers`, `direction`, `match`, `action`); `apply` also takes that nested form.
 
 ## Inspection

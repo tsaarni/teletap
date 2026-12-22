@@ -1,8 +1,10 @@
-# The kind cluster for development and the demo (make cluster).
+# The kind cluster for development and the demo (make cluster). Two workers, so that demo/nodes.py
+# has pods on several nodes.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
+- role: worker
 - role: worker
 kubeadmConfigPatches:
 # Restart crashed containers within a second, without the growing back-off (10 s up to 5 min), so
