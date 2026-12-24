@@ -52,6 +52,8 @@ def main() -> int:
         ct = tt.conntrack("demo/app=client", "demo/echo")
         print(ct)
         check("conntrack shows the Service DNAT", any(e.get("dnat") for e in ct))
+        flushed = tt.conntrack("demo/app=client", "demo/echo", flush=True)
+        check("conntrack entries deleted", len(flushed) > 0 and not flushed.errors, flushed.errors)
 
         step("kill: reset client's connections to echo once")
         killed = tt.kill("demo/app=client", "demo/echo")

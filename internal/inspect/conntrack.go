@@ -1,11 +1,14 @@
 package inspect
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
 
 	"github.com/ti-mo/conntrack"
+	"golang.org/x/sys/unix"
 
 	"github.com/tsaarni/teletap/internal/netinfo"
 	"github.com/tsaarni/teletap/internal/pods"
@@ -34,7 +37,8 @@ type Directions struct {
 var conntrackTCPStates = []string{"NONE", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "FIN_WAIT",
 	"CLOSE_WAIT", "LAST_ACK", "TIME_WAIT", "CLOSE", "SYN_SENT2"}
 
-// Conntrack lists conntrack entries that match mt and, if onlyPods, involve one of the pods. With del it also deletes them.
+// Conntrack lists conntrack entries that match mt and, if onlyPods, involve one of the pods. With del it
+// also deletes them, and returns the first error after trying all.
 func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]ConntrackRow, error) {
 	podByIP := map[netip.Addr]string{}
 	for _, p := range ps {
@@ -53,6 +57,7 @@ func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]Conntr
 	if err != nil {
 		return nil, err
 	}
+	var failed error
 	rows := []ConntrackRow{}
 	for _, f := range flows {
 		o, rp := f.TupleOrig, f.TupleReply
@@ -81,11 +86,22 @@ func Conntrack(ps []*pods.Pod, onlyPods bool, mt pods.Match, del bool) ([]Conntr
 			continue
 		}
 		if del {
-			if err := c.Delete(f); err != nil {
+			err := c.Delete(f)
+			// The entry expired since the dump.
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			if err != nil {
+				if failed == nil {
+					failed = fmt.Errorf("delete conntrack entry: %w", err)
+				}
 				continue
 			}
 		}
 		rows = append(rows, conntrackRow(f, involved))
+	}
+	if failed != nil {
+		return nil, failed
 	}
 	return rows, nil
 }

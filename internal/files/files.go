@@ -394,7 +394,6 @@ func (r *Root) mkdirAll(dir int, name string, resolve uint64, a Attrs) (*os.File
 	return d, nil
 }
 
-// mkdir creates directory name in directory dir with the attributes of a, or the defaults.
 func (r *Root) mkdir(dir int, name string, a Attrs) error {
 	if err := unix.Mkdirat(dir, name, 0o700); err != nil {
 		return &os.PathError{Op: "mkdir", Path: name, Err: err}

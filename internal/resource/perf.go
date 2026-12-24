@@ -2,6 +2,7 @@ package resource
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -61,6 +62,9 @@ func openPerf(dir string) (*perfCounter, error) {
 			if err != nil {
 				p.groups = append(p.groups, group)
 				p.close()
+				if errors.Is(err, unix.ENOENT) {
+					return nil, fmt.Errorf("no hardware PMU for CPU %d, common in VMs: %w", c.cpu, err)
+				}
 				return nil, fmt.Errorf("perf_event_open on CPU %d: %w", c.cpu, err)
 			}
 			group = append(group, fd)

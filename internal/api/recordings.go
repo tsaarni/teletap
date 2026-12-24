@@ -163,17 +163,22 @@ func (s *Server) podFilter(ctx context.Context, selectors []string) (func(string
 	if err != nil {
 		return nil, err
 	}
+	local, err := s.Pods.List(ctx)
+	if err != nil {
+		return nil, err
+	}
 	refs := map[string]bool{}
 	for _, sel := range sels {
 		if sel.Labels == nil && sel.Net == nil {
 			refs[sel.Namespace+"/"+sel.Name] = true
 		}
-	}
-	if local, err := s.Pods.List(ctx); err == nil {
-		if ps, err := s.Pods.Local(ctx, sels, local); err == nil {
-			for _, p := range ps {
-				refs[p.Ref()] = true
-			}
+		// One by one, so that the name of a pod that is gone does not hide the pods of the other selectors.
+		ps, err := s.Pods.Local(ctx, []pods.Selector{sel}, local)
+		if err != nil && !errors.Is(err, pods.ErrNoSuchName) {
+			return nil, err
+		}
+		for _, p := range ps {
+			refs[p.Ref()] = true
 		}
 	}
 	return func(ref string) bool { return refs[ref] }, nil

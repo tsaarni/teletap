@@ -246,11 +246,13 @@ func (t *Tracer) watchProcessPod(p *pods.Pod) {
 	pp := &procPod{sandbox: sandbox, ref: p.Ref(), cgroupID: st.Ino, names: pods.NewCgroupNames(p.PID, containers)}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.procPods[st.Ino] = pp
 	one := uint8(1)
 	if err := t.maps.PodCgroups.Put(st.Ino, one); err != nil {
 		slog.Warn("cannot watch pod processes", "pod", p.Ref(), "err", err)
+		// Left out of t.procPods, so that the next Watch tries again.
+		return
 	}
+	t.procPods[st.Ino] = pp
 }
 
 // processRecord publishes the event of one process ring buffer record. Exec records are longer: they
@@ -324,7 +326,6 @@ func splitArgs(b []byte) []string {
 	return strings.Split(string(b), "\x00")
 }
 
-// cString returns the NUL-terminated string at the start of b.
 func cString(b []int8) string {
 	raw := int8Bytes(b)
 	if i := bytes.IndexByte(raw, 0); i >= 0 {

@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(ROOT, "skill", "scripts"))
 CONTEXT = os.environ.get("TELETAP_CONTEXT", "kind-teletap")
 KUBECTL = ["kubectl", "--context", CONTEXT, "-n", "demo"]
 failures: list[str] = []
+skipped: list[str] = []
 
 
 def kubectl(*args: str) -> subprocess.CompletedProcess:
@@ -56,10 +57,18 @@ def check(what: str, ok: bool, detail: object = "") -> None:
         failures.append(what)
 
 
+def skip(what: str, why: object) -> None:
+    """Reports checks that this environment cannot run. They do not fail the script."""
+    print(f"SKIP  {what}: {why}")
+    skipped.append(what)
+
+
 def done() -> int:
-    """Prints the failed checks and returns the exit code."""
+    """Prints the skipped and failed checks and returns the exit code."""
+    if skipped:
+        print(f"\n{len(skipped)} skipped: {', '.join(skipped)}")
     if failures:
         print(f"\n{len(failures)} failed: {', '.join(failures)}")
         return 1
-    print("\nall checks passed")
+    print("\nall other checks passed" if skipped else "\nall checks passed")
     return 0

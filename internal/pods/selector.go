@@ -104,9 +104,12 @@ func (r *Resolver) checkNamespace(ctx context.Context, sel Selector) error {
 	return err
 }
 
+// ErrNoSuchName is the error for a selector with a name that is neither a Service nor a Pod.
+var ErrNoSuchName = errors.New("no such Service or Pod")
+
 // Local returns the pods from the list that the selectors select, sorted by name. A Service name
 // selects its backing pods. Address selectors are ignored. A namespace that does not exist, or a
-// name that is neither a Service nor a Pod, is an error.
+// name that is neither a Service nor a Pod (ErrNoSuchName), is an error.
 func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*Pod, error) {
 	set := map[*Pod]bool{}
 	for _, sel := range sels {
@@ -151,7 +154,7 @@ func (r *Resolver) Local(ctx context.Context, sels []Selector, pods []*Pod) ([]*
 				return nil, err
 			}
 			if _, err := r.kube.pod(ctx, sel.Namespace, sel.Name); errors.Is(err, errNotFound) {
-				return nil, fmt.Errorf("%s: no such Service or Pod", sel.Raw)
+				return nil, fmt.Errorf("%s: %w", sel.Raw, ErrNoSuchName)
 			} else if err != nil {
 				return nil, err
 			}
@@ -255,9 +258,15 @@ func (r *Resolver) Resolve(ctx context.Context, s Selection, local []*Pod) ([]*P
 		var maps []portMap
 		for _, sel := range podSels {
 			if sel.Labels == nil {
-				if svc, err := r.kube.service(ctx, sel.Namespace, sel.Name); err == nil {
-					maps = append(maps, svc.Ports...)
+				svc, err := r.kube.service(ctx, sel.Namespace, sel.Name)
+				// The name of a pod.
+				if errors.Is(err, errNotFound) {
+					continue
 				}
+				if err != nil {
+					return nil, Match{}, err
+				}
+				maps = append(maps, svc.Ports...)
 			}
 		}
 		mt.Ports = expandPorts(mt.Ports, maps)
@@ -316,7 +325,7 @@ func (r *Resolver) Peers(ctx context.Context, sels []Selector, ports []uint16) (
 		}
 		pod, err := r.kube.pod(ctx, sel.Namespace, sel.Name)
 		if errors.Is(err, errNotFound) {
-			return Match{}, fmt.Errorf("%s: no such Service or Pod", sel.Raw)
+			return Match{}, fmt.Errorf("%s: %w", sel.Raw, ErrNoSuchName)
 		} else if err != nil {
 			return Match{}, err
 		}

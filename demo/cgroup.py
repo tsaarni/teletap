@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-from common import CONTEXT, check, done, run_in, start_in, step, wait_ready
+from common import CONTEXT, check, done, run_in, skip, start_in, step, wait_ready
 from teletap_driver import Teletap
 
 MIB = 1 << 20
@@ -182,26 +182,34 @@ def main() -> int:
             print(perf)
             return secs, perf["instructions"]["delta"]
 
-        free_s, free = loop_work()
-        with (
-            tt.set("demo-pin", "demo/app=tls-client", containers="hog", cpuset_cpus="0"),
-            tt.set("demo-cpu", "demo/app=tls-client", containers="hog", cpu_max_cores=0.2),
-        ):
-            slow_s, slow = loop_work()
-        check(
-            "the loop takes 3 times longer", slow_s > 3 * free_s, f"{free_s:.1f} -> {slow_s:.1f} s"
-        )
-        change = abs(slow - free) / free * 100
-        check("it retires the same instructions", change < 5,
-              f"{free / 1e9:.2f}G -> {slow / 1e9:.2f}G, {change:.1f}%")  # fmt: skip
+        perf = tt.stats("demo/app=tls-client", "hog", window_s=1, perf=True)[0]["perf"]
+        if "no hardware PMU" in perf.get("error", ""):
+            skip("instruction counts", perf["error"])
+        else:
+            free_s, free = loop_work()
+            with (
+                tt.set("demo-pin", "demo/app=tls-client", containers="hog", cpuset_cpus="0"),
+                tt.set("demo-cpu", "demo/app=tls-client", containers="hog", cpu_max_cores=0.2),
+            ):
+                slow_s, slow = loop_work()
+            check(
+                "the loop takes 3 times longer",
+                slow_s > 3 * free_s,
+                f"{free_s:.1f} -> {slow_s:.1f} s",
+            )
+            change = abs(slow - free) / free * 100
+            check("it retires the same instructions", change < 5,
+                  f"{free / 1e9:.2f}G -> {slow / 1e9:.2f}G, {change:.1f}%")  # fmt: skip
 
         step("wait for hog's CPU burn to end with a threshold held for 2 s")
         busy = dict(name="busy", metric="cpu.usage_cores", above=0.5, for_s=2)
         events = tt.events("demo/app=tls-client", containers="hog",
                            event_names=["threshold.crossed", "threshold.cleared"])  # fmt: skip
         with tt.record("demo-busy", "demo/app=tls-client", "hog", interval_s=0.5, ttl_s=60,
-                       thresholds=[busy]):  # fmt: skip
+                       thresholds=[busy]) as rec:  # fmt: skip
             time.sleep(1)
+            rows = rec.samples(pods=["demo/gone", "demo/app=tls-client"])
+            check("the name of a gone pod does not hide the other selectors", len(rows) > 0)
             run_in("tls-client", "hog", "timeout", "1", "sh", "-c", "while :; do :; done")
             spike = events.wait(event_name="threshold.crossed", timeout=3)
             start = time.monotonic()

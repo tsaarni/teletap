@@ -454,7 +454,6 @@ func (t *Tracer) handle(tid int, ws unix.WaitStatus) {
 	}
 }
 
-// next resumes the thread, or detaches it if it is being detached.
 func (t *Tracer) next(th *thread, sig unix.Signal) {
 	if th.detaching {
 		t.detach(th, sig)

@@ -241,10 +241,12 @@ func dropReasons() map[uint32]string {
 	out := map[uint32]string{}
 	spec, err := btf.LoadKernelSpec()
 	if err != nil {
+		slog.Warn("no kernel BTF, drop reasons are shown as numbers", "err", err)
 		return out
 	}
 	var enum *btf.Enum
 	if err := spec.TypeByName("skb_drop_reason", &enum); err != nil {
+		slog.Warn("no drop reasons in kernel BTF, they are shown as numbers", "err", err)
 		return out
 	}
 	for _, v := range enum.Values {
@@ -285,11 +287,17 @@ func (t *Tracer) Watch(local []*pods.Pod) {
 	t.mu.Lock()
 	added := false
 	one := uint8(1)
-	for ns := range want {
-		if _, ok := t.pods[ns]; !ok {
-			t.maps.Watched.Put(ns, one)
-			added = true
+	for ns, ref := range want {
+		if _, ok := t.pods[ns]; ok {
+			continue
 		}
+		if err := t.maps.Watched.Put(ns, one); err != nil {
+			slog.Warn("cannot trace pod", "pod", ref, "err", err)
+			// Left out of t.pods, so that the next Watch tries again.
+			delete(want, ns)
+			continue
+		}
+		added = true
 	}
 	for ns := range t.pods {
 		if _, ok := want[ns]; !ok {
@@ -320,7 +328,10 @@ func (t *Tracer) WatchPod(p *pods.Pod) {
 	defer t.mu.Unlock()
 	if _, ok := t.pods[ns]; !ok {
 		one := uint8(1)
-		t.maps.Watched.Put(ns, one)
+		if err := t.maps.Watched.Put(ns, one); err != nil {
+			slog.Warn("cannot trace pod", "pod", p.Ref(), "err", err)
+			return
+		}
 	}
 	t.pods[ns] = p.Ref()
 }
@@ -338,7 +349,7 @@ func (t *Tracer) Run() {
 	})
 }
 
-// readRing calls fn with each record of a BPF ring buffer until the buffer is closed.
+// readRing calls fn with each record of a BPF ring buffer until the buffer is closed or a read fails.
 func readRing(m *ebpf.Map, fn func([]byte)) {
 	rd, err := ringbuf.NewReader(m)
 	if err != nil {
@@ -351,9 +362,11 @@ func readRing(m *ebpf.Map, fn func([]byte)) {
 		if errors.Is(err, os.ErrClosed) {
 			return
 		}
-		if err == nil {
-			fn(rec.RawSample)
+		if err != nil {
+			slog.Error("ringbuf read, no more events", "err", err)
+			return
 		}
+		fn(rec.RawSample)
 	}
 }
 
